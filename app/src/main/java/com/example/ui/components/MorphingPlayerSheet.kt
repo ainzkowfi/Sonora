@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -74,6 +74,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -101,8 +102,14 @@ import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.state.RepeatModeState
 import com.example.ui.theme.ThemeTokens
+import com.styropyr0.prismal.PrismalBackdrop
+import com.styropyr0.prismal.drawPrismalGlass
+import com.styropyr0.prismal.effects.prismalBlur
+import com.styropyr0.prismal.effects.prismalLens
+import com.styropyr0.prismal.shapes.PrismalCapsule
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,6 +118,7 @@ fun MorphingPlayerSheet(
     callbacks: PlayerCallbacks,
     positionProvider: () -> Long,
     expandProgress: Animatable<Float, *>,
+    backdrop: PrismalBackdrop? = null,
     modifier: Modifier = Modifier,
 ) {
     val activeTrack = state.currentTrack ?: return
@@ -119,9 +127,16 @@ fun MorphingPlayerSheet(
     val haptic = LocalHapticFeedback.current
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
+    var showLyricOffsetBar by remember { mutableStateOf(false) }
 
     val progress = expandProgress.value.coerceIn(0f, 1f)
     val isExpanded = progress > 0.5f
+
+    LaunchedEffect(state.isLyricsExpanded, activeTrack.id) {
+        if (!state.isLyricsExpanded) {
+            showLyricOffsetBar = false
+        }
+    }
 
     BackHandler(enabled = progress > 0.05f) {
         if (state.isLyricsExpanded) {
@@ -137,17 +152,26 @@ fun MorphingPlayerSheet(
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     val collapsedBottomOffset =
-        navBottomPadding + ThemeTokens.NavBarHeight + ThemeTokens.BottomDockGap + 6.dp
+        navBottomPadding + ThemeTokens.NavBarHeight + ThemeTokens.BottomDockGap + 8.dp
+
+    val capsuleShape = remember { PrismalCapsule() }
+    val glassBlurPx = with(density) { 24.dp.toPx() }
+    val glassRefractionHeightPx = with(density) { 12.dp.toPx() }
+    val glassRefractionAmountPx = with(density) { 26.dp.toPx() }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val totalHeight = maxHeight
         val totalWidth = maxWidth
-        val dragRangePx = with(density) { (totalHeight - collapsedBottomOffset - ThemeTokens.MiniPlayerHeight).toPx().coerceAtLeast(1f) }
+        val dragRangePx = with(density) {
+            (totalHeight - collapsedBottomOffset - ThemeTokens.MiniPlayerHeight)
+                .toPx()
+                .coerceAtLeast(1f)
+        }
 
         val horizontalPadding = lerp(ThemeTokens.MiniPlayerHorizontalMargin, 0.dp, progress)
         val sheetHeight = lerp(ThemeTokens.MiniPlayerHeight, totalHeight, progress)
         val bottomOffset = lerp(collapsedBottomOffset, 0.dp, progress)
-        val cornerRadius = lerp(18.dp, 0.dp, progress)
+        val cornerRadius = lerp(ThemeTokens.MiniPlayerHeight / 2f, 0.dp, progress)
 
         var miniSwipeTranslationPx by remember { mutableFloatStateOf(0f) }
         var swipeHapticFired by remember { mutableStateOf(false) }
@@ -158,6 +182,9 @@ fun MorphingPlayerSheet(
             label = "mini_swipe_x",
         )
 
+        val miniAlpha = (1f - progress * 2.5f).coerceIn(0f, 1f)
+        val ambientAlpha = (progress * 2.4f).coerceIn(0f, 1f)
+
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -165,11 +192,6 @@ fun MorphingPlayerSheet(
                 .fillMaxWidth()
                 .height(sheetHeight)
                 .clip(RoundedCornerShape(cornerRadius))
-                .border(
-                    width = if (progress < 0.95f) 0.75.dp else 0.dp,
-                    color = ThemeTokens.GlassBorderHighlight.copy(alpha = (1f - progress).coerceAtLeast(0f)),
-                    shape = RoundedCornerShape(cornerRadius),
-                )
                 .pointerInput(dragRangePx) {
                     detectVerticalDragGestures(
                         onDragEnd = {
@@ -194,15 +216,58 @@ fun MorphingPlayerSheet(
                 }
                 .testTag("morphing_player_sheet"),
         ) {
-            // Live 120Hz cover-art ambient lighting backdrop (shared between Mini-Player and Full-Screen)
-            MovingAmbientBackground(
-                track = activeTrack,
-                isPlaying = state.isPlaying,
-                modifier = Modifier.fillMaxSize(),
-            )
+            // Collapsed Mini-Player frosted PrismalAGSL glass capsule matching bottom navbar
+            if (miniAlpha > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = miniAlpha }
+                        .then(
+                            if (backdrop != null) {
+                                Modifier.drawPrismalGlass(
+                                    backdrop = backdrop,
+                                    shape = { capsuleShape },
+                                    effects = {
+                                        prismalBlur(glassBlurPx)
+                                        prismalLens(
+                                            refractionHeight = glassRefractionHeightPx,
+                                            refractionAmount = glassRefractionAmountPx,
+                                            depthEffect = true,
+                                            chromaticAberration = 0.015f,
+                                        )
+                                    },
+                                    onDrawSurface = {
+                                        drawRect(Color(0x9A161618))
+                                    },
+                                )
+                            } else {
+                                Modifier.background(Color(0xCC161618))
+                            }
+                        ),
+                )
+            }
 
-            // Collapsed Mini-Player Content (visible 0f .. 0.45f)
-            val miniAlpha = ((1f - progress * 2.5f)).coerceIn(0f, 1f)
+            // Live 120Hz cover-art ambient lighting backdrop + adaptive 0.52f dark readability scrim
+            if (ambientAlpha > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = ambientAlpha },
+                ) {
+                    MovingAmbientBackground(
+                        track = activeTrack,
+                        isPlaying = state.isPlaying,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.52f)),
+                    )
+                }
+            }
+
+            // Collapsed 60.dp CircleShape Mini-Player Content
             if (miniAlpha > 0.01f) {
                 Row(
                     modifier = Modifier
@@ -225,7 +290,7 @@ fun MorphingPlayerSheet(
                                     val next = (miniSwipeTranslationPx + dragAmount)
                                         .coerceIn(-swipeThresholdPx * 1.4f, swipeThresholdPx * 1.4f)
                                     miniSwipeTranslationPx = next
-                                    if (!swipeHapticFired && kotlin.math.abs(next) >= swipeThresholdPx) {
+                                    if (!swipeHapticFired && abs(next) >= swipeThresholdPx) {
                                         swipeHapticFired = true
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
@@ -244,11 +309,10 @@ fun MorphingPlayerSheet(
                                 },
                             )
                         }
-                        .padding(horizontal = 10.dp)
+                        .padding(start = 10.dp, end = 6.dp)
                         .testTag("mini_player_bar"),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Inner swiping artwork + title/artist
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -257,15 +321,15 @@ fun MorphingPlayerSheet(
                     ) {
                         CoverArtBox(
                             track = activeTrack,
-                            size = ThemeTokens.ThumbSize,
-                            cornerRadius = ThemeTokens.ThumbCornerRadius,
+                            size = 42.dp,
+                            cornerRadius = 8.dp,
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = activeTrack.title,
                                 color = ThemeTokens.TextPrimary,
-                                fontSize = 15.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -291,7 +355,7 @@ fun MorphingPlayerSheet(
                             imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (state.isPlaying) "Pause" else "Play",
                             tint = ThemeTokens.TextPrimary,
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(24.dp),
                         )
                     }
 
@@ -306,7 +370,7 @@ fun MorphingPlayerSheet(
                             imageVector = Icons.Rounded.SkipNext,
                             contentDescription = "Next track",
                             tint = ThemeTokens.TextPrimary,
-                            modifier = Modifier.size(26.dp),
+                            modifier = Modifier.size(24.dp),
                         )
                     }
                 }
@@ -320,19 +384,22 @@ fun MorphingPlayerSheet(
                     animationSpec = ThemeTokens.fluidSpring(),
                     label = "hero_cover_play_scale",
                 )
+                val fullWidthHeroSize = (totalWidth - 48.dp).coerceAtLeast(220.dp)
+                val maxSafeHeightHero = (totalHeight - statusTopPadding - navBottomPadding - 300.dp)
+                    .coerceAtLeast(220.dp)
                 val targetCoverSize = if (state.isLyricsExpanded) {
                     ThemeTokens.DockedLyricsCoverSize
                 } else {
-                    minOf(totalWidth - 56.dp, ThemeTokens.ExpandedCoverMaxSize)
+                    minOf(fullWidthHeroSize, maxSafeHeightHero)
                 }
                 val animatedCoverSize by animateDpAsState(
-                    targetValue = lerp(ThemeTokens.ThumbSize, targetCoverSize, progress),
+                    targetValue = lerp(42.dp, targetCoverSize, progress),
                     animationSpec = ThemeTokens.fluidSpring(),
                     label = "morph_cover_size",
                 )
                 val animatedCoverRadius by animateDpAsState(
                     targetValue = lerp(
-                        ThemeTokens.ThumbCornerRadius,
+                        8.dp,
                         if (state.isLyricsExpanded) 8.dp else ThemeTokens.ExpandedCoverCornerRadius,
                         progress,
                     ),
@@ -388,7 +455,15 @@ fun MorphingPlayerSheet(
                     }
 
                     if (state.isLyricsExpanded) {
-                        // Compact 44dp docked header + Zero-Wrap Synced Lyrics
+                        // Compact 44dp docked header + offset sync button + Zero-Wrap Synced Lyrics
+                        val offsetSec = state.activeLyricOffsetMs / 1000f
+                        val offsetButtonText = when {
+                            state.activeLyricOffsetMs > 0L -> String.format(Locale.US, "+%.1fs", offsetSec)
+                            state.activeLyricOffsetMs < 0L -> String.format(Locale.US, "%.1fs", offsetSec)
+                            else -> "0.0s"
+                        }
+                        val hasSyncedLyrics = state.lyrics?.isSynced == true
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -418,16 +493,47 @@ fun MorphingPlayerSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            if (hasSyncedLyrics) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = offsetButtonText,
+                                    color = if (showLyricOffsetBar || state.activeLyricOffsetMs != 0L) {
+                                        ThemeTokens.CrimsonAccent
+                                    } else {
+                                        ThemeTokens.TextSecondary
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (showLyricOffsetBar) {
+                                                Color.White.copy(alpha = 0.16f)
+                                            } else {
+                                                Color.White.copy(alpha = 0.08f)
+                                            }
+                                        )
+                                        .border(
+                                            width = 0.5.dp,
+                                            color = Color.White.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(14.dp),
+                                        )
+                                        .tactilePress { showLyricOffsetBar = !showLyricOffsetBar }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("lyric_offset_toggle_button"),
+                                )
+                            }
                         }
 
                         LyricsView(
                             lyrics = state.lyrics,
                             isLoading = state.isLoadingLyrics,
                             isPlaying = state.isPlaying,
-                            durationMs = state.durationMs,
                             positionProvider = positionProvider,
                             onSeekToLine = { ts -> callbacks.onSeekTo(ts) },
                             lyricOffsetMs = state.activeLyricOffsetMs,
+                            showOffsetControls = showLyricOffsetBar && hasSyncedLyrics,
                             onAdjustOffset = { deltaMs -> callbacks.adjustLyricOffset(activeTrack.id, deltaMs) },
                             onResetOffset = { callbacks.resetLyricOffset(activeTrack.id) },
                             modifier = Modifier
@@ -435,26 +541,39 @@ fun MorphingPlayerSheet(
                                 .fillMaxWidth(),
                         )
                     } else {
-                        Spacer(modifier = Modifier.weight(0.6f))
+                        Spacer(modifier = Modifier.weight(0.5f))
 
-                        // Hero Cover Art (0.86f paused <-> 1.0f playing)
+                        // Full-width Hero Cover Art with soft drop shadow (0.86f paused <-> 1.0f playing)
+                        val coverModifier = if (progress > 0.99f && fullWidthHeroSize <= maxSafeHeightHero) {
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                        } else {
+                            Modifier.size(animatedCoverSize)
+                        }
                         Box(
-                            modifier = Modifier
-                                .size(animatedCoverSize)
+                            modifier = coverModifier
                                 .graphicsLayer {
                                     scaleX = playScale
                                     scaleY = playScale
-                                },
+                                }
+                                .shadow(
+                                    elevation = (24f * progress).dp,
+                                    shape = RoundedCornerShape(animatedCoverRadius),
+                                    ambientColor = Color.Black.copy(alpha = 0.65f),
+                                    spotColor = Color.Black.copy(alpha = 0.75f),
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             CoverArtBox(
                                 track = activeTrack,
                                 size = animatedCoverSize,
                                 cornerRadius = animatedCoverRadius,
+                                fillParent = progress > 0.99f && fullWidthHeroSize <= maxSafeHeightHero,
                             )
                         }
 
-                        Spacer(modifier = Modifier.weight(0.7f))
+                        Spacer(modifier = Modifier.weight(0.6f))
 
                         // Title, Artist, Favorite, and Lossless Audio Spec (Expanded view ONLY)
                         Row(
@@ -589,7 +708,7 @@ fun MorphingPlayerSheet(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Bottom Utility Bar: Lyrics Toggle + Queue Trigger (with Shuffle/Repeat inside sheet)
+                    // Bottom Utility Bar: Lyrics Toggle + Sleep Timer + Queue Trigger
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -741,11 +860,12 @@ private fun CoverArtBox(
     track: AudioTrack,
     size: Dp,
     cornerRadius: Dp,
+    fillParent: Boolean = false,
 ) {
     val context = LocalContext.current
+    val sizeMod = if (fillParent) Modifier.fillMaxSize() else Modifier.size(size)
     Box(
-        modifier = Modifier
-            .size(size)
+        modifier = sizeMod
             .clip(RoundedCornerShape(cornerRadius))
             .background(ThemeTokens.ElevatedSurface),
         contentAlignment = Alignment.Center,

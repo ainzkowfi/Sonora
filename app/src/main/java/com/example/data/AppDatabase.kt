@@ -26,6 +26,13 @@ data class FavoriteTrackEntity(
 )
 
 @Immutable
+@Entity(tableName = "hidden_tracks")
+data class HiddenTrackEntity(
+    @PrimaryKey val trackId: Long,
+    val hiddenAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
 @Entity(tableName = "hidden_folders")
 data class HiddenFolderEntity(
     @PrimaryKey val folderPath: String,
@@ -118,6 +125,18 @@ interface FavoriteDao {
 
     @Query("DELETE FROM favorite_tracks WHERE trackId = :trackId")
     suspend fun deleteFavorite(trackId: Long)
+}
+
+@Dao
+interface HiddenTrackDao {
+    @Query("SELECT trackId FROM hidden_tracks ORDER BY hiddenAtMs DESC")
+    fun observeHiddenTrackIds(): Flow<List<Long>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHiddenTrack(entity: HiddenTrackEntity)
+
+    @Query("DELETE FROM hidden_tracks WHERE trackId = :trackId")
+    suspend fun deleteHiddenTrack(trackId: Long)
 }
 
 @Dao
@@ -311,6 +330,7 @@ interface TrackLyricOffsetDao {
 @Database(
     entities = [
         FavoriteTrackEntity::class,
+        HiddenTrackEntity::class,
         HiddenFolderEntity::class,
         ExcludedFolderEntity::class,
         PlaylistEntity::class,
@@ -320,11 +340,12 @@ interface TrackLyricOffsetDao {
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun favoriteDao(): FavoriteDao
+    abstract fun hiddenTrackDao(): HiddenTrackDao
     abstract fun hiddenFolderDao(): HiddenFolderDao
     abstract fun excludedFolderDao(): ExcludedFolderDao
     abstract fun playlistDao(): PlaylistDao
@@ -436,6 +457,20 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `hidden_tracks` (
+                        `trackId` INTEGER NOT NULL,
+                        `hiddenAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -443,7 +478,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "sonora_library.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }
@@ -453,6 +488,7 @@ abstract class AppDatabase : RoomDatabase() {
 
 class LibraryPreferencesRepository(database: AppDatabase) {
     private val favoriteDao = database.favoriteDao()
+    private val hiddenTrackDao = database.hiddenTrackDao()
     private val hiddenFolderDao = database.hiddenFolderDao()
     private val excludedFolderDao = database.excludedFolderDao()
     private val playlistDao = database.playlistDao()
@@ -463,6 +499,9 @@ class LibraryPreferencesRepository(database: AppDatabase) {
 
     val favoriteTrackIds: Flow<Set<Long>> =
         favoriteDao.observeFavoriteTrackIds().map { it.toSet() }
+
+    val hiddenTrackIds: Flow<Set<Long>> =
+        hiddenTrackDao.observeHiddenTrackIds().map { it.toSet() }
 
     val excludedFolders: Flow<List<ExcludedFolderEntity>> =
         excludedFolderDao.observeExcludedFolders()
@@ -493,6 +532,14 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         } else {
             favoriteDao.deleteFavorite(trackId = trackId)
         }
+    }
+
+    suspend fun hideTrack(trackId: Long) {
+        hiddenTrackDao.insertHiddenTrack(HiddenTrackEntity(trackId = trackId))
+    }
+
+    suspend fun unhideTrack(trackId: Long) {
+        hiddenTrackDao.deleteHiddenTrack(trackId = trackId)
     }
 
     suspend fun excludeFolder(folderPath: String, folderName: String) {

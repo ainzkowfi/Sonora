@@ -322,6 +322,7 @@ private fun SonoraMainShell(
                 callbacks = callbacks,
                 positionProvider = positionProvider,
                 expandProgress = expandProgress,
+                backdrop = glassLayer,
             )
         }
     }

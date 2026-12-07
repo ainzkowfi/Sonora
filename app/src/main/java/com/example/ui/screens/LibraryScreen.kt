@@ -1,6 +1,11 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -118,9 +123,22 @@ fun LibraryScreen(
     bottomDockClearance: Dp,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var showSortMenu by remember { mutableStateOf(false) }
     var trackForPlaylistSheet by remember { mutableStateOf<AudioTrack?>(null) }
+    var pendingDeleteTrack by remember { mutableStateOf<AudioTrack?>(null) }
     val subTabGlassLayer = rememberPrismalGlassLayer()
+
+    val deleteRequestLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            pendingDeleteTrack?.let { deleted ->
+                callbacks.onTrackDeletedFromDevice(deleted.id)
+            }
+        }
+        pendingDeleteTrack = null
+    }
 
     Column(
         modifier = modifier
@@ -389,6 +407,18 @@ fun LibraryScreen(
             onAddToQueue = callbacks::addToQueue,
             onAddToPlaylist = callbacks::addTrackToPlaylist,
             onCreatePlaylistAndAdd = callbacks::createPlaylistAndAddTrack,
+            onHideSong = { track -> callbacks.hideTrack(track.id) },
+            onDeleteFromDevice = { track ->
+                pendingDeleteTrack = track
+                trackForPlaylistSheet = null
+                val deletePendingIntent = MediaStore.createDeleteRequest(
+                    context.contentResolver,
+                    listOf(track.contentUri),
+                )
+                deleteRequestLauncher.launch(
+                    IntentSenderRequest.Builder(deletePendingIntent.intentSender).build()
+                )
+            },
         )
     }
 }
@@ -443,8 +473,8 @@ private fun SongsSubTabContent(
                         showDivider = index < state.filteredTracks.lastIndex,
                         onClick = { callbacks.onPlayTrack(track, state.filteredTracks) },
                         onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
-                        onMoreClick = { onOpenPlaylistSheet(track) },
-                        endPadding = if (showRail) ThemeTokens.TrackRowEndPaddingForRail else 10.dp,
+                        onLongPress = { onOpenPlaylistSheet(track) },
+                        endPadding = ThemeTokens.TrackRowEndPaddingForRail,
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -1189,8 +1219,8 @@ private fun PlaylistDrillDownView(
                                     showDivider = index < playlist.tracks.lastIndex,
                                     onClick = { callbacks.onPlayTrack(track, playlist.tracks) },
                                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
-                                    onMoreClick = { onOpenPlaylistSheet(track) },
-                                    endPadding = 10.dp,
+                                    onLongPress = { onOpenPlaylistSheet(track) },
+                                    endPadding = 16.dp,
                                 )
                             }
                         }
@@ -1632,8 +1662,8 @@ private fun ArtistDetailView(
                     showDivider = index < tracks.lastIndex,
                     onClick = { callbacks.onPlayTrack(track, tracks) },
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
-                    onMoreClick = { onOpenPlaylistSheet(track) },
-                    endPadding = 10.dp,
+                    onLongPress = { onOpenPlaylistSheet(track) },
+                    endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -1805,8 +1835,8 @@ private fun AlbumDetailView(
                     showDivider = index < tracks.lastIndex,
                     onClick = { callbacks.onPlayTrack(track, tracks) },
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
-                    onMoreClick = { onOpenPlaylistSheet(track) },
-                    endPadding = 10.dp,
+                    onLongPress = { onOpenPlaylistSheet(track) },
+                    endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
             }
@@ -1966,8 +1996,8 @@ private fun DrillDownTrackList(
                     showDivider = index < tracks.lastIndex,
                     onClick = { callbacks.onPlayTrack(track, tracks) },
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
-                    onMoreClick = { onOpenPlaylistSheet(track) },
-                    endPadding = 10.dp,
+                    onLongPress = { onOpenPlaylistSheet(track) },
+                    endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
             }

@@ -69,6 +69,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var allScannedTracks: List<AudioTrack> = emptyList()
     private var allDeviceFoldersCache: List<AudioFolder> = emptyList()
     private var excludedFolderPaths: Set<String> = emptySet()
+    private var hiddenTrackIdsSet: Set<Long> = emptySet()
     private var statsMap: Map<Long, TrackPlaybackStatsEntity> = emptyMap()
     private var rawPlaylists: List<PlaylistEntity> = emptyList()
     private var rawPlaylistRefs: List<PlaylistTrackCrossRef> = emptyList()
@@ -189,6 +190,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 repository.appSettings,
                 repository.trackLyricOffsets,
                 PlaybackService.runtimeInfo,
+                repository.hiddenTrackIds,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 PreferencesBundle(
@@ -201,6 +203,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     settings = values[6] as AppSettingsEntity,
                     lyricOffsets = values[7] as Map<Long, Long>,
                     runtimeInfo = values[8] as PlaybackRuntimeInfo,
+                    hiddenTracks = values[9] as Set<Long>,
                 )
             }.collect { bundle ->
                 val newExcludedSet = bundle.excluded.map {
@@ -208,6 +211,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 }.toSet()
                 val excludedChanged = newExcludedSet != excludedFolderPaths
                 excludedFolderPaths = newExcludedSet
+                hiddenTrackIdsSet = bundle.hiddenTracks
                 statsMap = bundle.stats.associateBy { it.trackId }
                 rawPlaylists = bundle.playlists
                 rawPlaylistRefs = bundle.playlistRefs
@@ -215,11 +219,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 _uiState.update { state ->
                     val visibleTracks = if (allScannedTracks.isEmpty()) {
                         state.tracks.filterNot {
-                            MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                            it.id in bundle.hiddenTracks ||
+                                MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
                         }
                     } else {
                         allScannedTracks.filterNot {
-                            MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                            it.id in bundle.hiddenTracks ||
+                                MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
                         }
                     }
                     val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
@@ -254,6 +260,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             activeReplayGainDb = bundle.runtimeInfo.activeReplayGainDb,
                             trackLyricOffsets = bundle.lyricOffsets,
                             activeLyricOffsetMs = activeOffset,
+                            hiddenTrackIds = bundle.hiddenTracks,
                         )
                     )
                 }
@@ -377,14 +384,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             val result = MediaStoreScanner.scanLibrary(appContext, excludedFolderPaths)
             allScannedTracks = result.allScannedTracks
             allDeviceFoldersCache = result.allDeviceFolders
+            val visibleTracks = result.tracks.filterNot { it.id in hiddenTrackIdsSet }
+            val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
             _uiState.update { state ->
-                val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, result.tracks)
-                val homeStats = buildHomeStats(result.tracks, statsMap)
+                val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, visibleTracks)
+                val homeStats = buildHomeStats(visibleTracks, statsMap)
                 recomputeFilteredCollections(
                     state.copy(
                         isScanning = false,
-                        tracks = result.tracks,
-                        folders = result.folders,
+                        tracks = visibleTracks,
+                        folders = visibleFolders,
                         allDeviceFolders = result.allDeviceFolders,
                         playlists = resolvedPlaylists,
                         homeStats = homeStats,
@@ -624,6 +633,60 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         controller.addMediaItem(track.toMediaItem())
         _uiState.update { state ->
             state.copy(queue = state.queue + track)
+        }
+    }
+
+    override fun hideTrack(trackId: Long) {
+        viewModelScope.launch {
+            repository.hideTrack(trackId)
+        }
+        removeTrackFromActiveQueue(trackId)
+    }
+
+    override fun onTrackDeletedFromDevice(trackId: Long) {
+        allScannedTracks = allScannedTracks.filterNot { it.id == trackId }
+        removeTrackFromActiveQueue(trackId)
+        _uiState.update { state ->
+            val remainingTracks = state.tracks.filterNot { it.id == trackId }
+            val remainingFolders = MediaStoreScanner.buildFoldersFromTracks(remainingTracks)
+            val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, remainingTracks)
+            val homeStats = buildHomeStats(remainingTracks, statsMap)
+            recomputeFilteredCollections(
+                state.copy(
+                    tracks = remainingTracks,
+                    folders = remainingFolders,
+                    playlists = resolvedPlaylists,
+                    homeStats = homeStats,
+                )
+            )
+        }
+        onRefreshLibrary()
+    }
+
+    private fun removeTrackFromActiveQueue(trackId: Long) {
+        val controller = mediaController
+        if (controller != null && controller.mediaItemCount > 0) {
+            for (idx in (controller.mediaItemCount - 1) downTo 0) {
+                if (controller.getMediaItemAt(idx).mediaId.toLongOrNull() == trackId) {
+                    controller.removeMediaItem(idx)
+                }
+            }
+        }
+        _uiState.update { state ->
+            val updatedQueue = state.queue.filterNot { it.id == trackId }
+            val activeId = controller?.currentMediaItem?.mediaId?.toLongOrNull()
+            val newIndex = if (activeId != null) {
+                updatedQueue.indexOfFirst { it.id == activeId }
+            } else {
+                -1
+            }
+            val newCurrent = updatedQueue.getOrNull(newIndex)
+                ?: if (state.currentTrack?.id == trackId) null else state.currentTrack
+            state.copy(
+                queue = updatedQueue,
+                currentQueueIndex = newIndex,
+                currentTrack = newCurrent,
+            )
         }
     }
 
@@ -1153,6 +1216,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val settings: AppSettingsEntity,
         val lyricOffsets: Map<Long, Long>,
         val runtimeInfo: PlaybackRuntimeInfo,
+        val hiddenTracks: Set<Long>,
     )
 
     companion object {

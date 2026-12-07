@@ -161,6 +161,7 @@ data class PlayerUiState(
     val activeReplayGainDb: Float? = null,
     val trackLyricOffsets: Map<Long, Long> = emptyMap(),
     val activeLyricOffsetMs: Long = 0L,
+    val hiddenTrackIds: Set<Long> = emptySet(),
 )
 
 @Immutable
@@ -191,6 +192,8 @@ interface PlayerCallbacks {
     fun onPlayQueueIndex(index: Int)
     fun playNext(track: AudioTrack)
     fun addToQueue(track: AudioTrack)
+    fun hideTrack(trackId: Long)
+    fun onTrackDeletedFromDevice(trackId: Long)
     fun onTogglePlayPause()
     fun onSkipNext()
     fun onSkipPrevious()

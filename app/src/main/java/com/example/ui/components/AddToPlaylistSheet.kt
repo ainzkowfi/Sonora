@@ -20,14 +20,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -75,6 +79,8 @@ fun AddToPlaylistSheet(
     onAddToQueue: (AudioTrack) -> Unit,
     onAddToPlaylist: (playlistId: Long, trackId: Long) -> Unit,
     onCreatePlaylistAndAdd: (name: String, trackId: Long) -> Unit,
+    onHideSong: (AudioTrack) -> Unit,
+    onDeleteFromDevice: (AudioTrack) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptic = LocalHapticFeedback.current
@@ -98,7 +104,8 @@ fun AddToPlaylistSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(bottom = 16.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 18.dp),
         ) {
             // Selected track preview header
             Row(
@@ -135,7 +142,7 @@ fun AddToPlaylistSheet(
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
                         color = ThemeTokens.TextPrimary,
@@ -145,7 +152,7 @@ fun AddToPlaylistSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = track.artist,
+                        text = "${track.artist} • ${track.album}",
                         color = ThemeTokens.TextSecondary,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -226,7 +233,7 @@ fun AddToPlaylistSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Text(
                 text = "ADD TO PLAYLIST",
@@ -245,13 +252,13 @@ fun AddToPlaylistSheet(
                     .clip(RoundedCornerShape(14.dp))
                     .background(ThemeTokens.ElevatedSurfaceSecondary)
                     .tactilePress { showNewPlaylistDialog = true }
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .padding(horizontal = 16.dp, vertical = 13.dp)
                     .testTag("add_to_playlist_new_button"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(30.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(ThemeTokens.CrimsonAccent),
                     contentAlignment = Alignment.Center,
@@ -260,39 +267,24 @@ fun AddToPlaylistSheet(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = null,
                         tint = ThemeTokens.TextPrimary,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = "New Playlist",
                     color = ThemeTokens.CrimsonAccent,
-                    fontSize = 16.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            if (playlists.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 28.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "No offline playlists yet. Tap New Playlist to create one.",
-                        color = ThemeTokens.TextSecondary,
-                        fontSize = 14.sp,
-                    )
-                }
-            } else {
+            if (playlists.isNotEmpty()) {
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 320.dp),
-                    contentPadding = PaddingValues(bottom = 8.dp),
+                        .heightIn(max = 220.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     itemsIndexed(
                         items = playlists,
@@ -310,20 +302,20 @@ fun AddToPlaylistSheet(
                                     onAddToPlaylist(playlist.id, track.id)
                                     onDismiss()
                                 }
-                                .padding(horizontal = 20.dp, vertical = 10.dp)
+                                .padding(horizontal = 20.dp, vertical = 9.dp)
                                 .testTag("sheet_playlist_row_${playlist.id}"),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PlaylistCoverCollage(
                                 artworks = playlist.collageArtworks,
-                                size = 46.dp,
+                                size = 42.dp,
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = playlist.name,
                                     color = ThemeTokens.TextPrimary,
-                                    fontSize = 16.sp,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -331,7 +323,7 @@ fun AddToPlaylistSheet(
                                 Text(
                                     text = "${playlist.trackCount} ${if (playlist.trackCount == 1) "song" else "songs"}",
                                     color = ThemeTokens.TextSecondary,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
                                 )
                             }
                             if (alreadyAdded) {
@@ -345,12 +337,90 @@ fun AddToPlaylistSheet(
                         }
                         if (index < playlists.lastIndex) {
                             HorizontalDivider(
-                                modifier = Modifier.padding(start = 78.dp, end = 20.dp),
+                                modifier = Modifier.padding(start = 74.dp, end = 20.dp),
                                 thickness = ThemeTokens.DividerThickness,
                                 color = ThemeTokens.HairlineDivider,
                             )
                         }
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "LIBRARY & FILE",
+                color = ThemeTokens.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+                modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp),
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ThemeTokens.ElevatedSurfaceSecondary),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tactilePress {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onHideSong(track)
+                            onDismiss()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("track_action_hide_song"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.VisibilityOff,
+                        contentDescription = null,
+                        tint = ThemeTokens.TextPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Hide Song",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 48.dp),
+                    thickness = ThemeTokens.DividerThickness,
+                    color = ThemeTokens.HairlineDivider,
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tactilePress {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onDeleteFromDevice(track)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("track_action_delete_from_device"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        tint = ThemeTokens.CrimsonAccent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Delete from Device",
+                        color = ThemeTokens.CrimsonAccent,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }
@@ -465,7 +535,7 @@ fun PlaylistCoverCollage(
         when {
             artworks.isEmpty() -> {
                 Icon(
-                    imageVector = Icons.Rounded.QueueMusic,
+                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
                     contentDescription = null,
                     tint = ThemeTokens.CrimsonAccent,
                     modifier = Modifier.size(size * 0.45f),
@@ -484,7 +554,7 @@ fun PlaylistCoverCollage(
                     modifier = Modifier.fillMaxSize(),
                     error = {
                         Icon(
-                            imageVector = Icons.Rounded.QueueMusic,
+                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
                             contentDescription = null,
                             tint = ThemeTokens.CrimsonAccent,
                             modifier = Modifier.size(size * 0.45f),

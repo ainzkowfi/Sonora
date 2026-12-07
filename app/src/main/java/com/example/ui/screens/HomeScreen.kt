@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -402,7 +403,9 @@ private fun HomeTrackStatRow(
                     },
                     contentDescription = "${track.album} artwork",
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = if (isActive) 0.55f else 1.0f },
                     error = {
                         Icon(
                             imageVector = Icons.Rounded.MusicNote,
@@ -416,7 +419,7 @@ private fun HomeTrackStatRow(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(ThemeTokens.OledBlack.copy(alpha = 0.45f)),
+                            .background(ThemeTokens.OledBlack.copy(alpha = 0.35f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         AnimatedEqualizerBars(isPlaying = isPlaying)
@@ -448,9 +451,9 @@ private fun HomeTrackStatRow(
 
             Text(
                 text = trailingStat,
-                color = ThemeTokens.TextSecondary,
+                color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                 style = TextStyle(fontFeatureSettings = "tnum"),
             )
         }

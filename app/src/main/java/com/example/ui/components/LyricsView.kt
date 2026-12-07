@@ -1,6 +1,11 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,10 +40,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -57,7 +59,6 @@ import androidx.compose.ui.unit.sp
 import com.example.data.LyricLine
 import com.example.data.LyricsContent
 import com.example.ui.theme.ThemeTokens
-import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -65,10 +66,10 @@ fun LyricsView(
     lyrics: LyricsContent?,
     isLoading: Boolean,
     isPlaying: Boolean,
-    durationMs: Long,
     positionProvider: () -> Long,
     onSeekToLine: (Long) -> Unit,
     lyricOffsetMs: Long = 0L,
+    showOffsetControls: Boolean = false,
     onAdjustOffset: (Long) -> Unit = {},
     onResetOffset: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -185,23 +186,11 @@ fun LyricsView(
                         ) { index, line ->
                             val isPast = activeIndex >= 0 && index < activeIndex
                             val isActive = index == activeIndex
-                            val lineStartMs = line.timestampMs ?: 0L
-                            val lineEndMs = lyrics.lines.getOrNull(index + 1)?.timestampMs
-                                ?: durationMs.takeIf { it > lineStartMs }
-                                ?: (lineStartMs + 4_000L)
-                            val lineDurationMs = (lineEndMs - lineStartMs).coerceAtLeast(300L)
-                            val lineProgress = if (isActive) {
-                                ((effectivePositionMs - lineStartMs).toFloat() / lineDurationMs.toFloat())
-                                    .coerceIn(0f, 1f)
-                            } else {
-                                0f
-                            }
 
                             SyncedLyricLineItem(
                                 text = line.text,
                                 isActive = isActive,
                                 isPast = isPast,
-                                lineProgress = lineProgress,
                                 onClick = {
                                     line.timestampMs?.let { ts ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -212,22 +201,29 @@ fun LyricsView(
                         }
                     }
 
-                    LyricSyncOffsetPill(
-                        offsetMs = lyricOffsetMs,
-                        onAdjustOffset = { delta ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onAdjustOffset(delta)
-                        },
-                        onResetOffset = {
-                            if (lyricOffsetMs != 0L) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onResetOffset()
-                            }
-                        },
+                    // Compact offset stepper tucked right below the docked top header inside the faded zone
+                    AnimatedVisibility(
+                        visible = showOffsetControls,
+                        enter = expandVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeIn(),
+                        exit = shrinkVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeOut(),
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = 10.dp),
-                    )
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp),
+                    ) {
+                        LyricSyncOffsetBar(
+                            offsetMs = lyricOffsetMs,
+                            onAdjustOffset = { delta ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onAdjustOffset(delta)
+                            },
+                            onResetOffset = {
+                                if (lyricOffsetMs != 0L) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onResetOffset()
+                                }
+                            },
+                        )
+                    }
                 }
             }
 
@@ -283,7 +279,6 @@ private fun SyncedLyricLineItem(
     text: String,
     isActive: Boolean,
     isPast: Boolean,
-    lineProgress: Float,
     onClick: () -> Unit,
 ) {
     // Pre-measure at final 26.sp Bold size and animate only GPU scale/alpha with TransformOrigin(0f, 0.5f)
@@ -310,7 +305,13 @@ private fun SyncedLyricLineItem(
         label = "lyric_line_alpha",
     )
 
-    Column(
+    Text(
+        text = text,
+        color = ThemeTokens.TextPrimary,
+        fontSize = 26.sp,
+        fontWeight = FontWeight.Bold,
+        lineHeight = 34.sp,
+        textAlign = TextAlign.Start,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(
@@ -324,58 +325,20 @@ private fun SyncedLyricLineItem(
                 scaleY = scale
                 this.alpha = alpha
             },
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(
-            text = text,
-            color = ThemeTokens.TextPrimary,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 34.sp,
-            textAlign = TextAlign.Start,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (isActive) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.32f)
-                    .height(2.5.dp)
-                    .clip(RoundedCornerShape(1.5.dp))
-                    .drawBehind {
-                        drawRoundRect(
-                            color = Color.White.copy(alpha = 0.18f),
-                            cornerRadius = CornerRadius(4f, 4f),
-                        )
-                        drawRoundRect(
-                            color = ThemeTokens.CrimsonAccent,
-                            size = Size(size.width * lineProgress, size.height),
-                            cornerRadius = CornerRadius(4f, 4f),
-                        )
-                    },
-            )
-        }
-    }
+    )
 }
 
 @Composable
-private fun LyricSyncOffsetPill(
+private fun LyricSyncOffsetBar(
     offsetMs: Long,
     onAdjustOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val offsetSec = offsetMs / 1000f
-    val label = when {
-        offsetMs > 0L -> String.format(Locale.US, "+%.1fs", offsetSec)
-        offsetMs < 0L -> String.format(Locale.US, "%.1fs", offsetSec)
-        else -> "0.0s"
-    }
-
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(Color.Black.copy(alpha = 0.56f))
+            .background(Color.Black.copy(alpha = 0.64f))
             .border(
                 width = 0.6.dp,
                 color = Color.White.copy(alpha = 0.16f),
@@ -398,12 +361,18 @@ private fun LyricSyncOffsetPill(
                 .testTag("lyric_offset_minus"),
         )
 
+        Box(
+            modifier = Modifier
+                .height(14.dp)
+                .padding(horizontal = 2.dp)
+                .background(Color.White.copy(alpha = 0.14f)),
+        )
+
         Text(
-            text = label,
+            text = "Reset",
             color = if (offsetMs != 0L) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
-            style = TextStyle(fontFeatureSettings = "tnum"),
             modifier = Modifier
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(
@@ -411,7 +380,7 @@ private fun LyricSyncOffsetPill(
                     indication = null,
                     onClick = onResetOffset,
                 )
-                .padding(horizontal = 8.dp, vertical = 7.dp)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
                 .testTag("lyric_offset_reset"),
         )
 

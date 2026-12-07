@@ -41,8 +41,8 @@ object ThemeTokens {
     val DividerIndent = 76.dp
     val DividerThickness = 0.5.dp
     val TrackRowEndPaddingForRail = 28.dp
-    val MiniPlayerHeight = 64.dp
-    val MiniPlayerHorizontalMargin = 12.dp
+    val MiniPlayerHeight = 60.dp
+    val MiniPlayerHorizontalMargin = 20.dp
     val NavBarHeight = 62.dp
     val NavBarHorizontalMargin = 20.dp
     val BottomDockGap = 10.dp

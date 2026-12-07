@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -7,8 +8,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,24 +30,29 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -52,7 +62,11 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
 import com.example.ui.theme.ThemeTokens
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackRow(
     track: AudioTrack,
@@ -62,151 +76,228 @@ fun TrackRow(
     showDivider: Boolean,
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
-    onMoreClick: () -> Unit = {},
+    onLongPress: () -> Unit = {},
     endPadding: Dp = ThemeTokens.TrackRowEndPaddingForRail,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    val swipeThresholdPx = with(density) { 72.dp.toPx() }
+    val maxSwipePx = with(density) { 108.dp.toPx() }
+    val swipeOffsetX = remember(track.id) { Animatable(0f) }
+    var thresholdHapticFired by remember(track.id) { mutableStateOf(false) }
+
     val coverAlpha by animateFloatAsState(
         targetValue = if (isActive) 0.55f else 1.0f,
         animationSpec = ThemeTokens.fluidSpring(),
         label = "track_cover_dim",
     )
 
-    Column(
+    val formattedDuration = remember(track.durationMs) {
+        formatTrackDuration(track.durationMs)
+    }
+
+    val dragState = rememberDraggableState { delta ->
+        val rawNext = swipeOffsetX.value + delta
+        // Subtle resistance past the 72.dp threshold
+        val dampedDelta = if (abs(rawNext) > swipeThresholdPx) delta * 0.45f else delta
+        val clamped = (swipeOffsetX.value + dampedDelta).coerceIn(-maxSwipePx, maxSwipePx)
+        if (!thresholdHapticFired && abs(clamped) >= swipeThresholdPx) {
+            thresholdHapticFired = true
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        } else if (thresholdHapticFired && abs(clamped) < swipeThresholdPx * 0.85f) {
+            thresholdHapticFired = false
+        }
+        scope.launch {
+            swipeOffsetX.snapTo(clamped)
+        }
+    }
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
+            .draggable(
+                state = dragState,
+                orientation = Orientation.Horizontal,
+                onDragStarted = { thresholdHapticFired = false },
+                onDragStopped = {
+                    val triggered = abs(swipeOffsetX.value) >= swipeThresholdPx
+                    if (triggered) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onToggleFavorite()
+                    }
+                    thresholdHapticFired = false
+                    scope.launch {
+                        swipeOffsetX.animateTo(0f, ThemeTokens.fluidSpring())
+                    }
+                },
             )
             .testTag("track_row_${track.id}"),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(
-                    start = ThemeTokens.ScreenHorizontalPadding,
-                    end = endPadding,
-                    top = 9.dp,
-                    bottom = 9.dp,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        // Swipe-to-Favorite crimson backdrop revealed only while pulling
+        val currentOffset = swipeOffsetX.value
+        if (abs(currentOffset) > 0.5f) {
+            val pullFraction = (abs(currentOffset) / swipeThresholdPx).coerceIn(0f, 1f)
+            val willToggle = abs(currentOffset) >= swipeThresholdPx
+            val displayFilledHeart = if (willToggle) !isFavorite else isFavorite
+            val heartScale = 0.72f + (0.50f * pullFraction)
+
             Box(
                 modifier = Modifier
-                    .size(ThemeTokens.ThumbSize)
-                    .clip(RoundedCornerShape(ThemeTokens.ThumbCornerRadius))
-                    .background(ThemeTokens.ElevatedSurface),
-                contentAlignment = Alignment.Center,
+                    .matchParentSize()
+                    .background(ThemeTokens.CrimsonAccent)
+                    .padding(horizontal = 24.dp),
+                contentAlignment = if (currentOffset >= 0f) {
+                    Alignment.CenterStart
+                } else {
+                    Alignment.CenterEnd
+                },
             ) {
-                SubcomposeAsyncImage(
-                    model = remember(track.artworkUri) {
-                        ImageRequest.Builder(context)
-                            .data(track.artworkUri)
-                            .crossfade(true)
-                            .build()
+                Icon(
+                    imageVector = if (displayFilledHeart) {
+                        Icons.Filled.Favorite
+                    } else {
+                        Icons.Outlined.FavoriteBorder
                     },
-                    contentDescription = "${track.album} artwork",
-                    contentScale = ContentScale.Crop,
+                    contentDescription = if (isFavorite) "Remove favorite" else "Add favorite",
+                    tint = ThemeTokens.TextPrimary,
                     modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = coverAlpha },
-                    error = {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(ThemeTokens.ElevatedSurface)
-                                .graphicsLayer { alpha = coverAlpha },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MusicNote,
-                                contentDescription = null,
-                                tint = ThemeTokens.TextSecondary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                    },
-                )
-
-                if (isActive) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.25f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        AnimatedEqualizerBars(isPlaying = isPlaying)
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = track.title,
-                    color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "${track.artist} • ${track.album}",
-                    color = ThemeTokens.TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .tactilePress(onClick = onToggleFavorite)
-                    .testTag("favorite_button_${track.id}"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                    contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
-                    tint = if (isFavorite) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .tactilePress(onClick = onMoreClick)
-                    .testTag("track_more_button_${track.id}"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.MoreHoriz,
-                    contentDescription = "Add to playlist or options",
-                    tint = ThemeTokens.TextSecondary,
-                    modifier = Modifier.size(20.dp),
+                        .size(24.dp)
+                        .graphicsLayer {
+                            scaleX = heartScale
+                            scaleY = heartScale
+                            alpha = (0.35f + 0.65f * pullFraction).coerceIn(0f, 1f)
+                        },
                 )
             }
         }
 
-        if (showDivider) {
-            HorizontalDivider(
-                modifier = Modifier.padding(
-                    start = ThemeTokens.DividerIndent,
-                    end = endPadding,
+        // Foreground track row sliding smoothly with spring physics
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { translationX = currentOffset }
+                .background(ThemeTokens.OledBlack)
+                .combinedClickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick,
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongPress()
+                    },
                 ),
-                thickness = ThemeTokens.DividerThickness,
-                color = ThemeTokens.HairlineDivider,
-            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = ThemeTokens.ScreenHorizontalPadding,
+                        end = endPadding,
+                        top = 9.dp,
+                        bottom = 9.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(ThemeTokens.ThumbSize)
+                        .clip(RoundedCornerShape(ThemeTokens.ThumbCornerRadius))
+                        .background(ThemeTokens.ElevatedSurface),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SubcomposeAsyncImage(
+                        model = remember(track.artworkUri) {
+                            ImageRequest.Builder(context)
+                                .data(track.artworkUri)
+                                .crossfade(true)
+                                .build()
+                        },
+                        contentDescription = "${track.album} artwork",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = coverAlpha },
+                        error = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(ThemeTokens.ElevatedSurface)
+                                    .graphicsLayer { alpha = coverAlpha },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MusicNote,
+                                    contentDescription = null,
+                                    tint = ThemeTokens.TextSecondary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        },
+                    )
+
+                    if (isActive) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.32f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AnimatedEqualizerBars(isPlaying = isPlaying)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = track.title,
+                        color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${track.artist} • ${track.album}",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Text(
+                    text = formattedDuration,
+                    color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    modifier = Modifier.testTag("track_duration_${track.id}"),
+                )
+            }
+
+            if (showDivider) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(
+                        start = ThemeTokens.DividerIndent,
+                        end = endPadding,
+                    ),
+                    thickness = ThemeTokens.DividerThickness,
+                    color = ThemeTokens.HairlineDivider,
+                )
+            }
         }
     }
 }
@@ -268,5 +359,17 @@ fun AnimatedEqualizerBars(
                     .background(ThemeTokens.CrimsonAccent),
             )
         }
+    }
+}
+
+private fun formatTrackDuration(durationMs: Long): String {
+    val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%d:%02d", minutes, seconds)
     }
 }
