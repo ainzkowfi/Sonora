@@ -1,0 +1,1162 @@
+package com.example.ui.state
+
+import android.Manifest
+import android.app.Application
+import android.content.ComponentName
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionToken
+import com.example.data.AppDatabase
+import com.example.data.AppSettingsEntity
+import com.example.data.AudioFolder
+import com.example.data.AudioTrack
+import com.example.data.ExcludedFolderEntity
+import com.example.data.LibraryPreferencesRepository
+import com.example.data.LyricsLoader
+import com.example.data.MediaStoreScanner
+import com.example.data.PlaylistEntity
+import com.example.data.PlaylistTrackCrossRef
+import com.example.data.TrackPlaybackStatsEntity
+import com.example.playback.AudioEffectsManager
+import com.example.playback.AudioSpecReader
+import com.example.playback.EqState
+import com.example.playback.PlaybackRuntimeInfo
+import com.example.playback.PlaybackService
+import com.example.playback.SleepTimerOption
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+@OptIn(FlowPreview::class)
+class PlayerViewModel(application: Application) : AndroidViewModel(application), PlayerCallbacks {
+
+    private val appContext = application.applicationContext
+    private val repository = LibraryPreferencesRepository(AppDatabase.getInstance(appContext))
+    private val effectsManager = AudioEffectsManager.getInstance(appContext)
+
+    private val _searchQueryFlow = MutableStateFlow("")
+
+    private val _uiState = MutableStateFlow(
+        PlayerUiState(
+            hasAudioPermission = isAudioPermissionGranted(),
+            isIgnoringBatteryOptimizations = AudioEffectsManager.isIgnoringBatteryOptimizations(appContext),
+        )
+    )
+    val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
+
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var mediaController: MediaController? = null
+
+    private var allScannedTracks: List<AudioTrack> = emptyList()
+    private var allDeviceFoldersCache: List<AudioFolder> = emptyList()
+    private var excludedFolderPaths: Set<String> = emptySet()
+    private var statsMap: Map<Long, TrackPlaybackStatsEntity> = emptyMap()
+    private var rawPlaylists: List<PlaylistEntity> = emptyList()
+    private var rawPlaylistRefs: List<PlaylistTrackCrossRef> = emptyList()
+
+    private var activeTrackMetadataJob: Job? = null
+    private var positionTickerJob: Job? = null
+    private var attemptedColdRestore: Boolean = false
+
+    // Listening session tracking for >15s playCount & listeningDurationMs
+    private var sessionTrackId: Long? = null
+    private var sessionPlayedMs: Long = 0L
+    private var sessionUnflushedMs: Long = 0L
+    private var sessionQualifiedCounted: Boolean = false
+    private var lastTickElapsedMs: Long = 0L
+
+    @Volatile
+    private var anchorPositionMs: Long = 0L
+
+    @Volatile
+    private var anchorElapsedRealtimeMs: Long = 0L
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            syncAnchorFromPlayer()
+            if (isPlaying) {
+                lastTickElapsedMs = SystemClock.elapsedRealtime()
+            } else {
+                flushPendingListeningTime()
+            }
+            _uiState.update { it.copy(isPlaying = isPlaying) }
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            flushPendingListeningTime()
+            resetListeningSession()
+            syncActiveTrackFromPlayer()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            syncAnchorFromPlayer()
+            val player = mediaController ?: return
+            val duration = player.duration.takeIf { it > 0L } ?: _uiState.value.currentTrack?.durationMs ?: 0L
+            _uiState.update {
+                it.copy(
+                    durationMs = duration,
+                    positionMs = player.currentPosition.coerceAtLeast(0L),
+                )
+            }
+        }
+
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            _uiState.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _uiState.update { it.copy(repeatMode = mapRepeatMode(repeatMode)) }
+        }
+    }
+
+    init {
+        connectMediaController()
+        observeDebouncedSearch()
+        observePreferencesStatsPlaylistsAndEffects()
+        startPositionTicker()
+        if (_uiState.value.hasAudioPermission) {
+            onRefreshLibrary()
+        }
+    }
+
+    private fun isAudioPermissionGranted(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_MEDIA_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun connectMediaController() {
+        val sessionToken = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+        val future = MediaController.Builder(appContext, sessionToken).buildAsync()
+        controllerFuture = future
+        future.addListener(
+            {
+                runCatching { future.get() }.onSuccess { controller ->
+                    mediaController = controller
+                    controller.addListener(playerListener)
+                    syncFullControllerState(controller)
+                    maybeRestoreLastPlaybackSnapshot()
+                }
+            },
+            ContextCompat.getMainExecutor(appContext),
+        )
+    }
+
+    private fun observeDebouncedSearch() {
+        viewModelScope.launch {
+            _searchQueryFlow
+                .debounce(300L)
+                .distinctUntilChanged()
+                .collect { debouncedQuery ->
+                    _uiState.update { state ->
+                        recomputeFilteredCollections(
+                            state.copy(debouncedSearchQuery = debouncedQuery)
+                        )
+                    }
+                }
+        }
+    }
+
+    private fun observePreferencesStatsPlaylistsAndEffects() {
+        viewModelScope.launch {
+            combine(
+                repository.favoriteTrackIds,
+                repository.excludedFolders,
+                repository.playlists,
+                repository.playlistTrackRefs,
+                repository.trackStats,
+                effectsManager.state,
+                repository.appSettings,
+                repository.trackLyricOffsets,
+                PlaybackService.runtimeInfo,
+            ) { values ->
+                @Suppress("UNCHECKED_CAST")
+                PreferencesBundle(
+                    favorites = values[0] as Set<Long>,
+                    excluded = values[1] as List<ExcludedFolderEntity>,
+                    playlists = values[2] as List<PlaylistEntity>,
+                    playlistRefs = values[3] as List<PlaylistTrackCrossRef>,
+                    stats = values[4] as List<TrackPlaybackStatsEntity>,
+                    eq = values[5] as EqState,
+                    settings = values[6] as AppSettingsEntity,
+                    lyricOffsets = values[7] as Map<Long, Long>,
+                    runtimeInfo = values[8] as PlaybackRuntimeInfo,
+                )
+            }.collect { bundle ->
+                val newExcludedSet = bundle.excluded.map {
+                    MediaStoreScanner.normalizeFolderPath(it.folderPath)
+                }.toSet()
+                val excludedChanged = newExcludedSet != excludedFolderPaths
+                excludedFolderPaths = newExcludedSet
+                statsMap = bundle.stats.associateBy { it.trackId }
+                rawPlaylists = bundle.playlists
+                rawPlaylistRefs = bundle.playlistRefs
+
+                _uiState.update { state ->
+                    val visibleTracks = if (allScannedTracks.isEmpty()) {
+                        state.tracks.filterNot {
+                            MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                        }
+                    } else {
+                        allScannedTracks.filterNot {
+                            MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                        }
+                    }
+                    val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
+                    val deviceFolders = if (allDeviceFoldersCache.isNotEmpty()) {
+                        allDeviceFoldersCache
+                    } else {
+                        state.allDeviceFolders
+                    }
+                    val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, visibleTracks)
+                    val homeStats = buildHomeStats(visibleTracks, statsMap)
+                    val activeTrackId = state.currentTrack?.id
+                    val activeOffset = if (activeTrackId != null) {
+                        bundle.lyricOffsets[activeTrackId] ?: 0L
+                    } else {
+                        0L
+                    }
+
+                    recomputeFilteredCollections(
+                        state.copy(
+                            favoriteTrackIds = bundle.favorites,
+                            excludedFolders = bundle.excluded,
+                            allDeviceFolders = deviceFolders,
+                            playlists = resolvedPlaylists,
+                            eqState = bundle.eq,
+                            tracks = visibleTracks,
+                            folders = visibleFolders,
+                            homeStats = homeStats,
+                            replayGainEnabled = bundle.settings.replayGainEnabled,
+                            bluetoothAutoResumeEnabled = bundle.settings.bluetoothAutoResumeEnabled,
+                            sleepTimerOption = bundle.runtimeInfo.sleepTimerOption,
+                            sleepTimerRemainingMs = bundle.runtimeInfo.sleepTimerRemainingMs,
+                            activeReplayGainDb = bundle.runtimeInfo.activeReplayGainDb,
+                            trackLyricOffsets = bundle.lyricOffsets,
+                            activeLyricOffsetMs = activeOffset,
+                        )
+                    )
+                }
+
+                if (excludedChanged && _uiState.value.hasAudioPermission && allScannedTracks.isEmpty()) {
+                    onRefreshLibrary()
+                }
+            }
+        }
+    }
+
+    private fun startPositionTicker() {
+        positionTickerJob?.cancel()
+        positionTickerJob = viewModelScope.launch {
+            while (isActive) {
+                val player = mediaController
+                if (player != null && player.isPlaying) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    anchorPositionMs = pos
+                    anchorElapsedRealtimeMs = nowElapsed
+                    val dur = player.duration.takeIf { it > 0L } ?: _uiState.value.durationMs
+                    _uiState.update { it.copy(positionMs = pos, durationMs = dur) }
+
+                    val currentTrackId = _uiState.value.currentTrack?.id
+                    if (currentTrackId != null) {
+                        if (sessionTrackId != currentTrackId) {
+                            sessionTrackId = currentTrackId
+                            sessionPlayedMs = 0L
+                            sessionUnflushedMs = 0L
+                            sessionQualifiedCounted = false
+                            lastTickElapsedMs = nowElapsed
+                        } else if (lastTickElapsedMs > 0L) {
+                            val delta = (nowElapsed - lastTickElapsedMs).coerceIn(0L, 1_500L)
+                            lastTickElapsedMs = nowElapsed
+                            sessionPlayedMs += delta
+                            sessionUnflushedMs += delta
+
+                            if (!sessionQualifiedCounted && sessionPlayedMs > QUALIFIED_PLAY_THRESHOLD_MS) {
+                                sessionQualifiedCounted = true
+                                val flushDelta = sessionUnflushedMs
+                                sessionUnflushedMs = 0L
+                                val playedAt = System.currentTimeMillis()
+                                viewModelScope.launch {
+                                    repository.recordQualifiedPlay(currentTrackId, playedAt, flushDelta)
+                                }
+                            } else if (sessionQualifiedCounted && sessionUnflushedMs >= DURATION_FLUSH_INTERVAL_MS) {
+                                val flushDelta = sessionUnflushedMs
+                                sessionUnflushedMs = 0L
+                                val playedAt = System.currentTimeMillis()
+                                viewModelScope.launch {
+                                    repository.addListeningDuration(currentTrackId, flushDelta, playedAt)
+                                }
+                            }
+                        } else {
+                            lastTickElapsedMs = nowElapsed
+                        }
+                    }
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private fun flushPendingListeningTime() {
+        val trackId = sessionTrackId ?: return
+        val delta = sessionUnflushedMs
+        if (sessionQualifiedCounted && delta > 0L) {
+            sessionUnflushedMs = 0L
+            val playedAt = System.currentTimeMillis()
+            viewModelScope.launch {
+                repository.addListeningDuration(trackId, delta, playedAt)
+            }
+        }
+    }
+
+    private fun resetListeningSession() {
+        sessionTrackId = _uiState.value.currentTrack?.id
+        sessionPlayedMs = 0L
+        sessionUnflushedMs = 0L
+        sessionQualifiedCounted = false
+        lastTickElapsedMs = SystemClock.elapsedRealtime()
+    }
+
+    fun currentPlaybackPositionMs(): Long {
+        val state = _uiState.value
+        val player = mediaController
+        val basePos = if (player != null) anchorPositionMs else state.positionMs
+        if (!state.isPlaying) return basePos
+        val delta = (SystemClock.elapsedRealtime() - anchorElapsedRealtimeMs).coerceAtLeast(0L)
+        val maxDur = state.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        return (basePos + delta).coerceIn(0L, maxDur)
+    }
+
+    override fun onAudioPermissionResult(granted: Boolean) {
+        val wasGranted = _uiState.value.hasAudioPermission
+        _uiState.update { it.copy(hasAudioPermission = granted) }
+        if (granted && (!wasGranted || allScannedTracks.isEmpty())) {
+            onRefreshLibrary()
+        }
+    }
+
+    override fun onSelectTab(tab: AppTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    override fun onSelectLibrarySubTab(subTab: LibrarySubTab) {
+        _uiState.update { it.copy(selectedLibrarySubTab = subTab) }
+    }
+
+    override fun onSelectSortOption(sortOption: SortOption) {
+        _uiState.update { state ->
+            recomputeFilteredCollections(state.copy(sortOption = sortOption))
+        }
+    }
+
+    override fun onRefreshLibrary() {
+        if (!_uiState.value.hasAudioPermission) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isScanning = true) }
+            val result = MediaStoreScanner.scanLibrary(appContext, excludedFolderPaths)
+            allScannedTracks = result.allScannedTracks
+            allDeviceFoldersCache = result.allDeviceFolders
+            _uiState.update { state ->
+                val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, result.tracks)
+                val homeStats = buildHomeStats(result.tracks, statsMap)
+                recomputeFilteredCollections(
+                    state.copy(
+                        isScanning = false,
+                        tracks = result.tracks,
+                        folders = result.folders,
+                        allDeviceFolders = result.allDeviceFolders,
+                        playlists = resolvedPlaylists,
+                        homeStats = homeStats,
+                    )
+                )
+            }
+            maybeRestoreLastPlaybackSnapshot()
+        }
+    }
+
+    override fun onToggleSearch() {
+        val nextVisible = !_uiState.value.isSearchVisible
+        if (!nextVisible) {
+            _searchQueryFlow.value = ""
+            _uiState.update { state ->
+                recomputeFilteredCollections(
+                    state.copy(
+                        isSearchVisible = false,
+                        searchQuery = "",
+                        debouncedSearchQuery = "",
+                    )
+                )
+            }
+        } else {
+            _uiState.update { it.copy(isSearchVisible = true) }
+        }
+    }
+
+    override fun onSearchQueryChange(query: String) {
+        _searchQueryFlow.value = query
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    override fun onToggleFavoritesFilter() {
+        _uiState.update { state ->
+            recomputeFilteredCollections(
+                state.copy(showFavoritesOnly = !state.showFavoritesOnly)
+            )
+        }
+    }
+
+    override fun onToggleFavorite(trackId: Long) {
+        viewModelScope.launch {
+            val isCurrentlyFav = trackId in _uiState.value.favoriteTrackIds
+            repository.setFavorite(trackId, !isCurrentlyFav)
+        }
+    }
+
+    override fun onOpenArtist(artistName: String?) {
+        _uiState.update { state ->
+            val artistTracks = if (artistName != null) {
+                state.tracks.filter { it.artist.equals(artistName, ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+            state.copy(
+                selectedArtistName = artistName,
+                selectedArtistTracks = artistTracks,
+            )
+        }
+    }
+
+    override fun onOpenAlbum(albumName: String?) {
+        _uiState.update { state ->
+            val albumTracks = if (albumName != null) {
+                state.tracks.filter { it.album.equals(albumName, ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+            state.copy(
+                selectedAlbumName = albumName,
+                selectedAlbumTracks = albumTracks,
+            )
+        }
+    }
+
+    override fun onOpenFolder(folderPath: String?, folderName: String) {
+        _uiState.update { state ->
+            val normalized = folderPath?.let { MediaStoreScanner.normalizeFolderPath(it) }
+            val folderTracks = if (normalized != null) {
+                state.tracks.filter { MediaStoreScanner.normalizeFolderPath(it.folderPath) == normalized }
+            } else {
+                emptyList()
+            }
+            state.copy(
+                selectedFolderPath = normalized,
+                selectedFolderName = folderName,
+                selectedFolderTracks = folderTracks,
+            )
+        }
+    }
+
+    override fun onOpenPlaylist(playlistId: Long?) {
+        _uiState.update { state ->
+            val playlist = playlistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+            state.copy(
+                selectedPlaylistId = playlistId,
+                selectedPlaylist = playlist,
+            )
+        }
+    }
+
+    override fun createPlaylist(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            repository.createPlaylist(trimmed)
+        }
+    }
+
+    override fun createPlaylistAndAddTrack(name: String, trackId: Long) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            val newId = repository.createPlaylist(trimmed)
+            if (newId > 0L) {
+                repository.addTrackToPlaylist(newId, trackId)
+            }
+        }
+    }
+
+    override fun deletePlaylist(playlistId: Long) {
+        viewModelScope.launch {
+            if (_uiState.value.selectedPlaylistId == playlistId) {
+                onOpenPlaylist(null)
+            }
+            repository.deletePlaylist(playlistId)
+        }
+    }
+
+    override fun addTrackToPlaylist(playlistId: Long, trackId: Long) {
+        viewModelScope.launch {
+            repository.addTrackToPlaylist(playlistId, trackId)
+        }
+    }
+
+    override fun removeTrackFromPlaylist(playlistId: Long, trackId: Long) {
+        viewModelScope.launch {
+            repository.removeTrackFromPlaylist(playlistId, trackId)
+        }
+    }
+
+    override fun reorderPlaylistTracks(playlistId: Long, fromIndex: Int, toIndex: Int) {
+        viewModelScope.launch {
+            repository.reorderPlaylistTracks(playlistId, fromIndex, toIndex)
+        }
+    }
+
+    override fun excludeFolder(folderPath: String, folderName: String) {
+        val normalized = MediaStoreScanner.normalizeFolderPath(folderPath)
+        val resolvedName = folderName.ifBlank {
+            allDeviceFoldersCache.firstOrNull {
+                MediaStoreScanner.normalizeFolderPath(it.path) == normalized
+            }?.name ?: normalized.substringAfterLast('/').ifBlank { "Folder" }
+        }
+        viewModelScope.launch {
+            repository.excludeFolder(normalized, resolvedName)
+            if (_uiState.value.selectedFolderPath == normalized) {
+                onOpenFolder(null, "")
+            }
+        }
+    }
+
+    override fun includeFolder(folderPath: String) {
+        val normalized = MediaStoreScanner.normalizeFolderPath(folderPath)
+        viewModelScope.launch {
+            repository.includeFolder(normalized)
+        }
+    }
+
+    override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {
+        flushPendingListeningTime()
+        val queue = sourceList.ifEmpty { listOf(track) }
+        val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        val controller = mediaController ?: return
+
+        val mediaItems = queue.map { it.toMediaItem() }
+        controller.setMediaItems(mediaItems, startIndex, 0L)
+        controller.prepare()
+        controller.play()
+
+        anchorPositionMs = 0L
+        anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+
+        _uiState.update {
+            it.copy(
+                queue = queue,
+                currentQueueIndex = startIndex,
+                currentTrack = queue[startIndex],
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = queue[startIndex].durationMs,
+                activeLyricOffsetMs = it.trackLyricOffsets[queue[startIndex].id] ?: 0L,
+            )
+        }
+        resetListeningSession()
+        loadActiveTrackDetails(queue[startIndex])
+    }
+
+    override fun onPlayShuffled(sourceList: List<AudioTrack>) {
+        if (sourceList.isEmpty()) return
+        val shuffled = sourceList.shuffled()
+        onPlayTrack(shuffled.first(), shuffled)
+    }
+
+    override fun onPlayQueueIndex(index: Int) {
+        val queue = _uiState.value.queue
+        if (index !in queue.indices) return
+        val controller = mediaController ?: return
+        controller.seekToDefaultPosition(index)
+        controller.play()
+    }
+
+    override fun playNext(track: AudioTrack) {
+        val controller = mediaController ?: return
+        if (controller.mediaItemCount == 0) {
+            onPlayTrack(track, listOf(track))
+            return
+        }
+        val currentIdx = controller.currentMediaItemIndex.takeIf { it in 0 until controller.mediaItemCount } ?: 0
+        val insertIdx = (currentIdx + 1).coerceIn(0, controller.mediaItemCount)
+        controller.addMediaItem(insertIdx, track.toMediaItem())
+        _uiState.update { state ->
+            val updatedQueue = state.queue.toMutableList()
+            val safeIdx = insertIdx.coerceIn(0, updatedQueue.size)
+            updatedQueue.add(safeIdx, track)
+            state.copy(queue = updatedQueue)
+        }
+    }
+
+    override fun addToQueue(track: AudioTrack) {
+        val controller = mediaController ?: return
+        if (controller.mediaItemCount == 0) {
+            onPlayTrack(track, listOf(track))
+            return
+        }
+        controller.addMediaItem(track.toMediaItem())
+        _uiState.update { state ->
+            state.copy(queue = state.queue + track)
+        }
+    }
+
+    override fun onTogglePlayPause() {
+        val controller = mediaController ?: return
+        if (controller.isPlaying) {
+            controller.pause()
+        } else {
+            if (controller.playbackState == Player.STATE_IDLE && _uiState.value.queue.isNotEmpty()) {
+                controller.prepare()
+            }
+            controller.play()
+        }
+    }
+
+    override fun onSkipNext() {
+        val controller = mediaController ?: return
+        if (controller.hasNextMediaItem()) {
+            controller.seekToNextMediaItem()
+            controller.play()
+        } else if (controller.mediaItemCount > 0) {
+            controller.seekToDefaultPosition(0)
+            controller.play()
+        }
+    }
+
+    override fun onSkipPrevious() {
+        val controller = mediaController ?: return
+        if (controller.currentPosition > 3_500L) {
+            controller.seekTo(0L)
+            anchorPositionMs = 0L
+            anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+            _uiState.update { it.copy(positionMs = 0L) }
+        } else if (controller.hasPreviousMediaItem()) {
+            controller.seekToPreviousMediaItem()
+            controller.play()
+        } else {
+            controller.seekTo(0L)
+        }
+    }
+
+    override fun onSeekTo(positionMs: Long) {
+        val controller = mediaController ?: return
+        val target = positionMs.coerceAtLeast(0L)
+        controller.seekTo(target)
+        anchorPositionMs = target
+        anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+        _uiState.update { it.copy(positionMs = target) }
+    }
+
+    override fun onToggleShuffle() {
+        val controller = mediaController ?: return
+        controller.shuffleModeEnabled = !controller.shuffleModeEnabled
+    }
+
+    override fun onCycleRepeatMode() {
+        val controller = mediaController ?: return
+        controller.repeatMode = when (controller.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+    }
+
+    override fun onToggleLyrics() {
+        _uiState.update { it.copy(isLyricsExpanded = !it.isLyricsExpanded) }
+    }
+
+    override fun onCloseLyrics() {
+        _uiState.update { it.copy(isLyricsExpanded = false) }
+    }
+
+    override fun adjustLyricOffset(trackId: Long, deltaMs: Long) {
+        val current = _uiState.value.trackLyricOffsets[trackId] ?: 0L
+        val next = (current + deltaMs).coerceIn(-10_000L, 10_000L)
+        viewModelScope.launch {
+            repository.setTrackLyricOffset(trackId, next)
+        }
+    }
+
+    override fun resetLyricOffset(trackId: Long) {
+        viewModelScope.launch {
+            repository.setTrackLyricOffset(trackId, 0L)
+        }
+    }
+
+    override fun setSleepTimer(option: SleepTimerOption) {
+        val controller = mediaController ?: return
+        val args = Bundle().apply {
+            putString(PlaybackService.ARG_SLEEP_TIMER_OPTION, option.name)
+        }
+        controller.sendCustomCommand(
+            SessionCommand(PlaybackService.CMD_SET_SLEEP_TIMER, Bundle.EMPTY),
+            args,
+        )
+    }
+
+    override fun setReplayGainEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setReplayGainEnabled(enabled)
+        }
+    }
+
+    override fun setBluetoothAutoResumeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setBluetoothAutoResumeEnabled(enabled)
+        }
+    }
+
+    override fun onSetEqEnabled(enabled: Boolean) {
+        effectsManager.setEnabled(enabled)
+    }
+
+    override fun onSetEqBandLevel(bandIndex: Short, levelMb: Short) {
+        effectsManager.setBandLevel(bandIndex, levelMb)
+    }
+
+    override fun onApplyEqPreset(presetIndex: Int) {
+        effectsManager.applyPreset(presetIndex)
+    }
+
+    override fun onSetBassBoost(strength: Short) {
+        effectsManager.setBassBoostStrength(strength)
+    }
+
+    override fun onResetEqFlat() {
+        effectsManager.resetFlat()
+    }
+
+    override fun onRefreshBatteryStatus() {
+        _uiState.update {
+            it.copy(
+                isIgnoringBatteryOptimizations = AudioEffectsManager.isIgnoringBatteryOptimizations(appContext)
+            )
+        }
+    }
+
+    override fun onRequestIgnoreBatteryOptimizations() {
+        AudioEffectsManager.requestIgnoreBatteryOptimizations(appContext)
+        onRefreshBatteryStatus()
+    }
+
+    private fun syncFullControllerState(controller: MediaController) {
+        syncAnchorFromPlayer()
+        _uiState.update {
+            it.copy(
+                isPlaying = controller.isPlaying,
+                shuffleEnabled = controller.shuffleModeEnabled,
+                repeatMode = mapRepeatMode(controller.repeatMode),
+                durationMs = controller.duration.takeIf { d -> d > 0L } ?: it.durationMs,
+                positionMs = controller.currentPosition.coerceAtLeast(0L),
+            )
+        }
+        syncActiveTrackFromPlayer()
+    }
+
+    private fun syncAnchorFromPlayer() {
+        val player = mediaController ?: return
+        anchorPositionMs = player.currentPosition.coerceAtLeast(0L)
+        anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun syncActiveTrackFromPlayer() {
+        val player = mediaController ?: return
+        syncAnchorFromPlayer()
+        val index = player.currentMediaItemIndex
+        val mediaId = player.currentMediaItem?.mediaId?.toLongOrNull()
+
+        val state = _uiState.value
+        val knownTracksById = allScannedTracks.ifEmpty { state.tracks }.associateBy { it.id }
+        val resolvedQueue = if (state.queue.isEmpty() && player.mediaItemCount > 0 && knownTracksById.isNotEmpty()) {
+            (0 until player.mediaItemCount).mapNotNull { i ->
+                player.getMediaItemAt(i).mediaId.toLongOrNull()?.let { knownTracksById[it] }
+            }
+        } else {
+            state.queue
+        }
+
+        val matchedTrack = resolvedQueue.getOrNull(index)
+            ?: state.tracks.firstOrNull { it.id == mediaId }
+            ?: allScannedTracks.firstOrNull { it.id == mediaId }
+
+        val duration = player.duration.takeIf { it > 0L } ?: matchedTrack?.durationMs ?: 0L
+        val resolvedOffset = matchedTrack?.let { state.trackLyricOffsets[it.id] ?: 0L } ?: 0L
+        _uiState.update {
+            it.copy(
+                queue = resolvedQueue,
+                currentTrack = matchedTrack ?: it.currentTrack,
+                currentQueueIndex = if (index in resolvedQueue.indices) index else it.currentQueueIndex,
+                positionMs = player.currentPosition.coerceAtLeast(0L),
+                durationMs = duration,
+                activeLyricOffsetMs = resolvedOffset,
+            )
+        }
+        if (matchedTrack != null) {
+            sessionTrackId = matchedTrack.id
+            loadActiveTrackDetails(matchedTrack)
+        }
+    }
+
+    private fun maybeRestoreLastPlaybackSnapshot() {
+        if (attemptedColdRestore) return
+        val controller = mediaController ?: return
+        val availableTracks = allScannedTracks.ifEmpty { _uiState.value.tracks }
+        if (availableTracks.isEmpty()) return
+
+        attemptedColdRestore = true
+        if (controller.mediaItemCount > 0) {
+            syncActiveTrackFromPlayer()
+            return
+        }
+
+        viewModelScope.launch {
+            val snapshot = repository.getPlaybackSnapshot() ?: return@launch
+            val trackById = availableTracks.associateBy { it.id }
+            val restoredQueue = snapshot.queueIds().mapNotNull { trackById[it] }
+                .ifEmpty {
+                    snapshot.lastTrackId?.let { trackById[it] }?.let { listOf(it) } ?: emptyList()
+                }
+            if (restoredQueue.isEmpty()) return@launch
+
+            val activeController = mediaController ?: return@launch
+            if (activeController.mediaItemCount > 0) {
+                syncActiveTrackFromPlayer()
+                return@launch
+            }
+
+            val startIndex = snapshot.lastTrackId?.let { targetId ->
+                restoredQueue.indexOfFirst { it.id == targetId }
+            }?.takeIf { it >= 0 } ?: 0
+
+            val targetTrack = restoredQueue[startIndex]
+            val clampedPos = snapshot.lastPositionMs.coerceIn(
+                0L,
+                targetTrack.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE,
+            )
+
+            activeController.setMediaItems(
+                restoredQueue.map { it.toMediaItem() },
+                startIndex,
+                clampedPos,
+            )
+            activeController.prepare()
+
+            anchorPositionMs = clampedPos
+            anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+
+            _uiState.update { state ->
+                state.copy(
+                    queue = restoredQueue,
+                    currentQueueIndex = startIndex,
+                    currentTrack = targetTrack,
+                    isPlaying = false,
+                    positionMs = clampedPos,
+                    durationMs = targetTrack.durationMs,
+                    activeLyricOffsetMs = state.trackLyricOffsets[targetTrack.id] ?: 0L,
+                )
+            }
+            loadActiveTrackDetails(targetTrack)
+        }
+    }
+
+    private fun loadActiveTrackDetails(track: AudioTrack) {
+        activeTrackMetadataJob?.cancel()
+        activeTrackMetadataJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    activeAudioSpec = null,
+                    lyrics = null,
+                    isLoadingLyrics = true,
+                )
+            }
+            val spec = AudioSpecReader.readActiveTrackSpec(
+                context = appContext,
+                uri = track.contentUri,
+                fileNameOrPath = track.fileName,
+            )
+            val lyrics = LyricsLoader.loadLyrics(appContext, track)
+            _uiState.update { state ->
+                if (state.currentTrack?.id == track.id) {
+                    state.copy(
+                        activeAudioSpec = spec,
+                        lyrics = lyrics,
+                        isLoadingLyrics = false,
+                    )
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    private fun buildPlaylists(
+        entities: List<PlaylistEntity>,
+        crossRefs: List<PlaylistTrackCrossRef>,
+        visibleTracks: List<AudioTrack>,
+    ): List<PlaylistWithTracks> {
+        val trackById = visibleTracks.associateBy { it.id }
+        val refsByPlaylist = crossRefs.groupBy { it.playlistId }
+        return entities.map { entity ->
+            val orderedTracks = refsByPlaylist[entity.id]
+                .orEmpty()
+                .sortedBy { it.position }
+                .mapNotNull { trackById[it.trackId] }
+            PlaylistWithTracks(
+                id = entity.id,
+                name = entity.name,
+                createdAt = entity.createdAt,
+                tracks = orderedTracks,
+            )
+        }
+    }
+
+    private fun recomputeFilteredCollections(state: PlayerUiState): PlayerUiState {
+        val q = state.debouncedSearchQuery.trim().lowercase()
+        val baseTracks = if (state.showFavoritesOnly) {
+            state.tracks.filter { it.id in state.favoriteTrackIds }
+        } else {
+            state.tracks
+        }
+
+        val matchingTracks = if (q.isEmpty()) {
+            baseTracks
+        } else {
+            baseTracks.filter { track ->
+                track.title.lowercase().contains(q) ||
+                    track.artist.lowercase().contains(q) ||
+                    track.album.lowercase().contains(q) ||
+                    track.folderName.lowercase().contains(q)
+            }
+        }
+
+        val sortedTracks = when (state.sortOption) {
+            SortOption.TITLE -> matchingTracks.sortedWith(
+                compareBy<AudioTrack> { it.indexLetter == '#' }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+            )
+            SortOption.ARTIST -> matchingTracks.sortedWith(
+                compareBy<AudioTrack, String>(String.CASE_INSENSITIVE_ORDER) { it.artist }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+            )
+            SortOption.RECENTLY_ADDED -> matchingTracks.sortedByDescending { it.dateAddedSec }
+            SortOption.MOST_PLAYED -> matchingTracks.sortedWith(
+                compareByDescending<AudioTrack> { statsMap[it.id]?.playCount ?: 0 }
+                    .thenByDescending { statsMap[it.id]?.totalListeningDurationMs ?: 0L }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+            )
+        }
+
+        val artists = baseTracks
+            .groupBy { it.artist }
+            .map { (artistName, groupTracks) ->
+                ArtistGroup(
+                    name = artistName,
+                    trackCount = groupTracks.size,
+                    albumCount = groupTracks.map { it.album }.distinct().size,
+                    artworkUri = groupTracks.firstOrNull()?.artworkUri,
+                    tracks = groupTracks.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title }),
+                )
+            }
+            .filter { artist ->
+                q.isEmpty() || artist.name.lowercase().contains(q)
+            }
+            .sortedWith(
+                compareBy<ArtistGroup> { it.indexLetter == '#' }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+            )
+
+        val albums = baseTracks
+            .groupBy { it.album to it.artist }
+            .map { (key, groupTracks) ->
+                AlbumGroup(
+                    name = key.first,
+                    artist = key.second,
+                    trackCount = groupTracks.size,
+                    artworkUri = groupTracks.firstOrNull()?.artworkUri,
+                    tracks = groupTracks.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title }),
+                )
+            }
+            .filter { album ->
+                q.isEmpty() ||
+                    album.name.lowercase().contains(q) ||
+                    album.artist.lowercase().contains(q)
+            }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+
+        val filteredFolders = state.folders.filter { folder ->
+            q.isEmpty() || folder.name.lowercase().contains(q) || folder.path.lowercase().contains(q)
+        }
+
+        val filteredPlaylists = state.playlists.filter { playlist ->
+            q.isEmpty() || playlist.name.lowercase().contains(q)
+        }
+
+        val artistTracks = if (state.selectedArtistName != null) {
+            state.tracks.filter { it.artist.equals(state.selectedArtistName, ignoreCase = true) }
+        } else {
+            emptyList()
+        }
+
+        val albumTracks = if (state.selectedAlbumName != null) {
+            state.tracks.filter { it.album.equals(state.selectedAlbumName, ignoreCase = true) }
+        } else {
+            emptyList()
+        }
+
+        val folderTracks = if (state.selectedFolderPath != null) {
+            state.tracks.filter {
+                MediaStoreScanner.normalizeFolderPath(it.folderPath) == state.selectedFolderPath
+            }
+        } else {
+            emptyList()
+        }
+
+        val selectedPlaylist = state.selectedPlaylistId?.let { id ->
+            state.playlists.firstOrNull { it.id == id }
+        }
+
+        return state.copy(
+            filteredTracks = sortedTracks,
+            filteredArtists = artists,
+            filteredAlbums = albums,
+            filteredFolders = filteredFolders,
+            filteredPlaylists = filteredPlaylists,
+            selectedArtistTracks = artistTracks,
+            selectedAlbumTracks = albumTracks,
+            selectedFolderTracks = folderTracks,
+            selectedPlaylistId = if (selectedPlaylist != null) state.selectedPlaylistId else null,
+            selectedPlaylist = selectedPlaylist,
+        )
+    }
+
+    private fun buildHomeStats(
+        tracks: List<AudioTrack>,
+        statsById: Map<Long, TrackPlaybackStatsEntity>,
+    ): HomeStats {
+        val trackById = tracks.associateBy { it.id }
+        val totalListeningMs = statsById.values.sumOf { it.totalListeningDurationMs }
+
+        val trackSummaries = statsById.values.mapNotNull { stat ->
+            val track = trackById[stat.trackId] ?: return@mapNotNull null
+            TrackPlaySummary(
+                track = track,
+                playCount = stat.playCount,
+                lastPlayedTimestamp = stat.lastPlayedTimestamp,
+                totalListeningDurationMs = stat.totalListeningDurationMs,
+            )
+        }
+
+        val mostPlayed = trackSummaries
+            .filter { it.playCount > 0 }
+            .sortedWith(
+                compareByDescending<TrackPlaySummary> { it.playCount }
+                    .thenByDescending { it.totalListeningDurationMs }
+            )
+            .take(5)
+
+        val recentlyPlayed = trackSummaries
+            .filter { it.lastPlayedTimestamp > 0L }
+            .sortedByDescending { it.lastPlayedTimestamp }
+            .take(8)
+
+        val favoriteArtist = trackSummaries
+            .filter { it.playCount > 0 || it.totalListeningDurationMs > 0L }
+            .groupBy { it.track.artist }
+            .map { (artistName, summaries) ->
+                FavoriteArtistSummary(
+                    artistName = artistName,
+                    totalPlays = summaries.sumOf { it.playCount },
+                    totalListeningDurationMs = summaries.sumOf { it.totalListeningDurationMs },
+                    trackCount = tracks.count { it.artist == artistName },
+                    artworkUri = summaries.firstOrNull()?.track?.artworkUri,
+                )
+            }
+            .maxWithOrNull(
+                compareBy<FavoriteArtistSummary> { it.totalListeningDurationMs }
+                    .thenBy { it.totalPlays }
+            )
+
+        return HomeStats(
+            totalTracks = tracks.size,
+            totalListeningDurationMs = totalListeningMs,
+            favoriteArtist = favoriteArtist,
+            mostPlayedTracks = mostPlayed,
+            recentlyPlayedTracks = recentlyPlayed,
+        )
+    }
+
+    private fun AudioTrack.toMediaItem(): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(title)
+            .setArtist(artist)
+            .setAlbumTitle(album)
+            .setArtworkUri(artworkUri)
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(id.toString())
+            .setUri(contentUri)
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun mapRepeatMode(mode: Int): RepeatModeState = when (mode) {
+        Player.REPEAT_MODE_ALL -> RepeatModeState.ALL
+        Player.REPEAT_MODE_ONE -> RepeatModeState.ONE
+        else -> RepeatModeState.OFF
+    }
+
+    override fun onCleared() {
+        flushPendingListeningTime()
+        positionTickerJob?.cancel()
+        activeTrackMetadataJob?.cancel()
+        mediaController?.removeListener(playerListener)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        mediaController = null
+        super.onCleared()
+    }
+
+    private data class PreferencesBundle(
+        val favorites: Set<Long>,
+        val excluded: List<ExcludedFolderEntity>,
+        val playlists: List<PlaylistEntity>,
+        val playlistRefs: List<PlaylistTrackCrossRef>,
+        val stats: List<TrackPlaybackStatsEntity>,
+        val eq: EqState,
+        val settings: AppSettingsEntity,
+        val lyricOffsets: Map<Long, Long>,
+        val runtimeInfo: PlaybackRuntimeInfo,
+    )
+
+    companion object {
+        private const val QUALIFIED_PLAY_THRESHOLD_MS = 15_000L
+        private const val DURATION_FLUSH_INTERVAL_MS = 5_000L
+    }
+}

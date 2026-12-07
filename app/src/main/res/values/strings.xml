@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Sonora</string>
+    <string name="home_tab_label">Home</string>
+    <string name="library_tab_label">Library</string>
+    <string name="folders_tab_label">Folders</string>
+    <string name="equalizer_tab_label">Equalizer</string>
+    <string name="settings_tab_label">Settings</string>
+    <string name="permission_audio_title">Local Music Access</string>
+    <string name="permission_audio_rationale">Sonora needs audio library access to discover and play your lossless music files offline.</string>
+    <string name="permission_grant_action">Grant Access</string>
+</resources>

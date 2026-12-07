@@ -1,0 +1,6 @@
+{
+  "name": "Sonora",
+  "description": "Offline-first local lossless music player with Liquid Glass UI, Media3 FFmpeg decoding, and 120Hz/144Hz fluid physics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,214 @@
+package com.example.ui.state
+
+import android.net.Uri
+import androidx.compose.runtime.Immutable
+import com.example.data.AudioFolder
+import com.example.data.AudioTrack
+import com.example.data.ExcludedFolderEntity
+import com.example.data.LyricsContent
+import com.example.playback.AudioSpec
+import com.example.playback.EqState
+import com.example.playback.SleepTimerOption
+
+enum class AppTab(val index: Int) {
+    HOME(0),
+    LIBRARY(1),
+    EQUALIZER(2),
+    SETTINGS(3);
+
+    companion object {
+        fun fromIndex(index: Int): AppTab = entries.firstOrNull { it.index == index } ?: HOME
+    }
+}
+
+enum class LibrarySubTab(val index: Int, val label: String) {
+    SONGS(0, "Songs"),
+    ARTISTS(1, "Artists"),
+    ALBUMS(2, "Albums"),
+    FOLDERS(3, "Folders"),
+    PLAYLISTS(4, "Playlists");
+
+    companion object {
+        fun fromIndex(index: Int): LibrarySubTab = entries.firstOrNull { it.index == index } ?: SONGS
+    }
+}
+
+enum class SortOption(val label: String) {
+    TITLE("Title"),
+    ARTIST("Artist"),
+    RECENTLY_ADDED("Recently Added"),
+    MOST_PLAYED("Most Played"),
+}
+
+enum class RepeatModeState {
+    OFF,
+    ALL,
+    ONE,
+}
+
+@Immutable
+data class ArtistGroup(
+    val name: String,
+    val trackCount: Int,
+    val albumCount: Int,
+    val artworkUri: Uri?,
+    val tracks: List<AudioTrack>,
+) {
+    val indexLetter: Char
+        get() {
+            val first = name.trim().firstOrNull()?.uppercaseChar() ?: return '#'
+            return if (first in 'A'..'Z') first else '#'
+        }
+}
+
+@Immutable
+data class AlbumGroup(
+    val name: String,
+    val artist: String,
+    val trackCount: Int,
+    val artworkUri: Uri?,
+    val tracks: List<AudioTrack>,
+)
+
+@Immutable
+data class PlaylistWithTracks(
+    val id: Long,
+    val name: String,
+    val createdAt: Long,
+    val tracks: List<AudioTrack>,
+) {
+    val trackCount: Int get() = tracks.size
+    val collageArtworks: List<Uri>
+        get() = tracks.map { it.artworkUri }.distinct().take(4)
+}
+
+@Immutable
+data class TrackPlaySummary(
+    val track: AudioTrack,
+    val playCount: Int,
+    val lastPlayedTimestamp: Long,
+    val totalListeningDurationMs: Long,
+)
+
+@Immutable
+data class FavoriteArtistSummary(
+    val artistName: String,
+    val totalPlays: Int,
+    val totalListeningDurationMs: Long,
+    val trackCount: Int,
+    val artworkUri: Uri?,
+)
+
+@Immutable
+data class HomeStats(
+    val totalTracks: Int = 0,
+    val totalListeningDurationMs: Long = 0L,
+    val favoriteArtist: FavoriteArtistSummary? = null,
+    val mostPlayedTracks: List<TrackPlaySummary> = emptyList(),
+    val recentlyPlayedTracks: List<TrackPlaySummary> = emptyList(),
+)
+
+@Immutable
+data class PlayerUiState(
+    val hasAudioPermission: Boolean = false,
+    val isScanning: Boolean = false,
+    val selectedTab: AppTab = AppTab.HOME,
+    val selectedLibrarySubTab: LibrarySubTab = LibrarySubTab.SONGS,
+    val sortOption: SortOption = SortOption.TITLE,
+    val tracks: List<AudioTrack> = emptyList(),
+    val filteredTracks: List<AudioTrack> = emptyList(),
+    val filteredArtists: List<ArtistGroup> = emptyList(),
+    val filteredAlbums: List<AlbumGroup> = emptyList(),
+    val filteredFolders: List<AudioFolder> = emptyList(),
+    val filteredPlaylists: List<PlaylistWithTracks> = emptyList(),
+    val searchQuery: String = "",
+    val debouncedSearchQuery: String = "",
+    val isSearchVisible: Boolean = false,
+    val showFavoritesOnly: Boolean = false,
+    val folders: List<AudioFolder> = emptyList(),
+    val allDeviceFolders: List<AudioFolder> = emptyList(),
+    val excludedFolders: List<ExcludedFolderEntity> = emptyList(),
+    val playlists: List<PlaylistWithTracks> = emptyList(),
+    val selectedArtistName: String? = null,
+    val selectedArtistTracks: List<AudioTrack> = emptyList(),
+    val selectedAlbumName: String? = null,
+    val selectedAlbumTracks: List<AudioTrack> = emptyList(),
+    val selectedFolderPath: String? = null,
+    val selectedFolderName: String = "",
+    val selectedFolderTracks: List<AudioTrack> = emptyList(),
+    val selectedPlaylistId: Long? = null,
+    val selectedPlaylist: PlaylistWithTracks? = null,
+    val favoriteTrackIds: Set<Long> = emptySet(),
+    val homeStats: HomeStats = HomeStats(),
+    val currentTrack: AudioTrack? = null,
+    val queue: List<AudioTrack> = emptyList(),
+    val currentQueueIndex: Int = -1,
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: RepeatModeState = RepeatModeState.OFF,
+    val activeAudioSpec: AudioSpec? = null,
+    val lyrics: LyricsContent? = null,
+    val isLoadingLyrics: Boolean = false,
+    val isLyricsExpanded: Boolean = false,
+    val eqState: EqState = EqState(),
+    val isIgnoringBatteryOptimizations: Boolean = true,
+    val replayGainEnabled: Boolean = true,
+    val bluetoothAutoResumeEnabled: Boolean = false,
+    val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
+    val sleepTimerRemainingMs: Long = 0L,
+    val activeReplayGainDb: Float? = null,
+    val trackLyricOffsets: Map<Long, Long> = emptyMap(),
+    val activeLyricOffsetMs: Long = 0L,
+)
+
+@Immutable
+interface PlayerCallbacks {
+    fun onAudioPermissionResult(granted: Boolean)
+    fun onSelectTab(tab: AppTab)
+    fun onSelectLibrarySubTab(subTab: LibrarySubTab)
+    fun onSelectSortOption(sortOption: SortOption)
+    fun onRefreshLibrary()
+    fun onToggleSearch()
+    fun onSearchQueryChange(query: String)
+    fun onToggleFavoritesFilter()
+    fun onToggleFavorite(trackId: Long)
+    fun onOpenArtist(artistName: String?)
+    fun onOpenAlbum(albumName: String?)
+    fun onOpenFolder(folderPath: String?, folderName: String = "")
+    fun onOpenPlaylist(playlistId: Long?)
+    fun createPlaylist(name: String)
+    fun createPlaylistAndAddTrack(name: String, trackId: Long)
+    fun deletePlaylist(playlistId: Long)
+    fun addTrackToPlaylist(playlistId: Long, trackId: Long)
+    fun removeTrackFromPlaylist(playlistId: Long, trackId: Long)
+    fun reorderPlaylistTracks(playlistId: Long, fromIndex: Int, toIndex: Int)
+    fun excludeFolder(folderPath: String, folderName: String = "")
+    fun includeFolder(folderPath: String)
+    fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>)
+    fun onPlayShuffled(sourceList: List<AudioTrack>)
+    fun onPlayQueueIndex(index: Int)
+    fun playNext(track: AudioTrack)
+    fun addToQueue(track: AudioTrack)
+    fun onTogglePlayPause()
+    fun onSkipNext()
+    fun onSkipPrevious()
+    fun onSeekTo(positionMs: Long)
+    fun onToggleShuffle()
+    fun onCycleRepeatMode()
+    fun onToggleLyrics()
+    fun onCloseLyrics()
+    fun adjustLyricOffset(trackId: Long, deltaMs: Long)
+    fun resetLyricOffset(trackId: Long)
+    fun setSleepTimer(option: SleepTimerOption)
+    fun setReplayGainEnabled(enabled: Boolean)
+    fun setBluetoothAutoResumeEnabled(enabled: Boolean)
+    fun onSetEqEnabled(enabled: Boolean)
+    fun onSetEqBandLevel(bandIndex: Short, levelMb: Short)
+    fun onApplyEqPreset(presetIndex: Int)
+    fun onSetBassBoost(strength: Short)
+    fun onResetEqFlat()
+    fun onRefreshBatteryStatus()
+    fun onRequestIgnoreBatteryOptimizations()
+}

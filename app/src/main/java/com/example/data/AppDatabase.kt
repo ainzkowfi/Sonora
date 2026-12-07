@@ -1,0 +1,588 @@
+package com.example.data
+
+import android.content.Context
+import androidx.compose.runtime.Immutable
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.Transaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+@Entity(tableName = "favorite_tracks")
+data class FavoriteTrackEntity(
+    @PrimaryKey val trackId: Long,
+    val addedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Entity(tableName = "hidden_folders")
+data class HiddenFolderEntity(
+    @PrimaryKey val folderPath: String,
+    val folderName: String,
+    val hiddenAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Entity(tableName = "excluded_folders")
+data class ExcludedFolderEntity(
+    @PrimaryKey val folderPath: String,
+    val folderName: String = "",
+    val excludedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Entity(tableName = "playlists")
+data class PlaylistEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Immutable
+@Entity(
+    tableName = "playlist_track_cross_ref",
+    primaryKeys = ["playlistId", "trackId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = PlaylistEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["playlistId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index(value = ["playlistId", "position"])],
+)
+data class PlaylistTrackCrossRef(
+    val playlistId: Long,
+    val trackId: Long,
+    val position: Int,
+)
+
+@Immutable
+@Entity(tableName = "track_playback_stats")
+data class TrackPlaybackStatsEntity(
+    @PrimaryKey val trackId: Long,
+    val playCount: Int = 0,
+    val lastPlayedTimestamp: Long = 0L,
+    val totalListeningDurationMs: Long = 0L,
+)
+
+@Immutable
+@Entity(tableName = "playback_snapshot")
+data class PlaybackSnapshotEntity(
+    @PrimaryKey val id: Int = 1,
+    val lastTrackId: Long? = null,
+    val lastQueueTrackIdsCsv: String = "",
+    val lastPositionMs: Long = 0L,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    fun queueIds(): List<Long> {
+        if (lastQueueTrackIdsCsv.isBlank()) return emptyList()
+        return lastQueueTrackIdsCsv.split(',').mapNotNull { it.toLongOrNull() }
+    }
+}
+
+@Immutable
+@Entity(tableName = "app_settings")
+data class AppSettingsEntity(
+    @PrimaryKey val id: Int = 1,
+    val replayGainEnabled: Boolean = true,
+    val bluetoothAutoResumeEnabled: Boolean = false,
+)
+
+@Immutable
+@Entity(tableName = "track_lyric_offsets")
+data class TrackLyricOffsetEntity(
+    @PrimaryKey val trackId: Long,
+    val offsetMs: Long = 0L,
+)
+
+@Dao
+interface FavoriteDao {
+    @Query("SELECT trackId FROM favorite_tracks ORDER BY addedAtMs DESC")
+    fun observeFavoriteTrackIds(): Flow<List<Long>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertFavorite(entity: FavoriteTrackEntity)
+
+    @Query("DELETE FROM favorite_tracks WHERE trackId = :trackId")
+    suspend fun deleteFavorite(trackId: Long)
+}
+
+@Dao
+interface HiddenFolderDao {
+    @Query("SELECT * FROM hidden_folders ORDER BY folderName COLLATE NOCASE ASC")
+    fun observeHiddenFolders(): Flow<List<HiddenFolderEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHiddenFolder(entity: HiddenFolderEntity)
+
+    @Query("DELETE FROM hidden_folders WHERE folderPath = :folderPath")
+    suspend fun deleteHiddenFolder(folderPath: String)
+}
+
+@Dao
+interface ExcludedFolderDao {
+    @Query("SELECT * FROM excluded_folders ORDER BY folderName COLLATE NOCASE ASC, folderPath COLLATE NOCASE ASC")
+    fun observeExcludedFolders(): Flow<List<ExcludedFolderEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertExcludedFolder(entity: ExcludedFolderEntity)
+
+    @Query("DELETE FROM excluded_folders WHERE folderPath = :folderPath")
+    suspend fun deleteExcludedFolder(folderPath: String)
+}
+
+@Dao
+interface PlaylistDao {
+    @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
+    fun observePlaylists(): Flow<List<PlaylistEntity>>
+
+    @Query("SELECT * FROM playlist_track_cross_ref ORDER BY playlistId ASC, position ASC")
+    fun observeAllCrossRefs(): Flow<List<PlaylistTrackCrossRef>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPlaylist(playlist: PlaylistEntity): Long
+
+    @Query("DELETE FROM playlists WHERE id = :playlistId")
+    suspend fun deletePlaylistById(playlistId: Long)
+
+    @Query("SELECT MAX(position) FROM playlist_track_cross_ref WHERE playlistId = :playlistId")
+    suspend fun getMaxPosition(playlistId: Long): Int?
+
+    @Query("SELECT * FROM playlist_track_cross_ref WHERE playlistId = :playlistId AND trackId = :trackId LIMIT 1")
+    suspend fun getCrossRef(playlistId: Long, trackId: Long): PlaylistTrackCrossRef?
+
+    @Query("SELECT * FROM playlist_track_cross_ref WHERE playlistId = :playlistId ORDER BY position ASC")
+    suspend fun getCrossRefsForPlaylist(playlistId: Long): List<PlaylistTrackCrossRef>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCrossRef(ref: PlaylistTrackCrossRef)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCrossRefs(refs: List<PlaylistTrackCrossRef>)
+
+    @Query("DELETE FROM playlist_track_cross_ref WHERE playlistId = :playlistId AND trackId = :trackId")
+    suspend fun deleteCrossRef(playlistId: Long, trackId: Long)
+
+    @Transaction
+    suspend fun addTrackIfNotPresent(playlistId: Long, trackId: Long) {
+        if (getCrossRef(playlistId, trackId) != null) return
+        val nextPos = (getMaxPosition(playlistId) ?: -1) + 1
+        insertCrossRef(
+            PlaylistTrackCrossRef(
+                playlistId = playlistId,
+                trackId = trackId,
+                position = nextPos,
+            )
+        )
+    }
+
+    @Transaction
+    suspend fun removeTrackAndCompact(playlistId: Long, trackId: Long) {
+        deleteCrossRef(playlistId, trackId)
+        val remaining = getCrossRefsForPlaylist(playlistId)
+        if (remaining.isNotEmpty()) {
+            insertCrossRefs(
+                remaining.mapIndexed { index, ref -> ref.copy(position = index) }
+            )
+        }
+    }
+
+    @Transaction
+    suspend fun reorderTracks(playlistId: Long, fromIndex: Int, toIndex: Int) {
+        val current = getCrossRefsForPlaylist(playlistId).toMutableList()
+        if (fromIndex !in current.indices || toIndex !in current.indices || fromIndex == toIndex) return
+        val moved = current.removeAt(fromIndex)
+        current.add(toIndex, moved)
+        insertCrossRefs(
+            current.mapIndexed { index, ref -> ref.copy(position = index) }
+        )
+    }
+}
+
+@Dao
+interface TrackStatsDao {
+    @Query("SELECT * FROM track_playback_stats")
+    fun observeAllStats(): Flow<List<TrackPlaybackStatsEntity>>
+
+    @Query("SELECT * FROM track_playback_stats WHERE trackId = :trackId LIMIT 1")
+    suspend fun getStatsForTrack(trackId: Long): TrackPlaybackStatsEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertStats(entity: TrackPlaybackStatsEntity)
+
+    @Transaction
+    suspend fun recordQualifiedPlay(
+        trackId: Long,
+        playedAtMs: Long,
+        listeningDeltaMs: Long,
+    ) {
+        val current = getStatsForTrack(trackId)
+        val updated = if (current == null) {
+            TrackPlaybackStatsEntity(
+                trackId = trackId,
+                playCount = 1,
+                lastPlayedTimestamp = playedAtMs,
+                totalListeningDurationMs = listeningDeltaMs.coerceAtLeast(0L),
+            )
+        } else {
+            current.copy(
+                playCount = current.playCount + 1,
+                lastPlayedTimestamp = playedAtMs,
+                totalListeningDurationMs = current.totalListeningDurationMs + listeningDeltaMs.coerceAtLeast(0L),
+            )
+        }
+        upsertStats(updated)
+    }
+
+    @Transaction
+    suspend fun addListeningDuration(
+        trackId: Long,
+        listeningDeltaMs: Long,
+        playedAtMs: Long,
+    ) {
+        if (listeningDeltaMs <= 0L) return
+        val current = getStatsForTrack(trackId)
+        val updated = if (current == null) {
+            TrackPlaybackStatsEntity(
+                trackId = trackId,
+                playCount = 0,
+                lastPlayedTimestamp = playedAtMs,
+                totalListeningDurationMs = listeningDeltaMs,
+            )
+        } else {
+            current.copy(
+                totalListeningDurationMs = current.totalListeningDurationMs + listeningDeltaMs,
+                lastPlayedTimestamp = maxOf(current.lastPlayedTimestamp, playedAtMs),
+            )
+        }
+        upsertStats(updated)
+    }
+}
+
+@Dao
+interface PlaybackSnapshotDao {
+    @Query("SELECT * FROM playback_snapshot WHERE id = 1 LIMIT 1")
+    fun observeSnapshot(): Flow<PlaybackSnapshotEntity?>
+
+    @Query("SELECT * FROM playback_snapshot WHERE id = 1 LIMIT 1")
+    suspend fun getSnapshot(): PlaybackSnapshotEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSnapshot(entity: PlaybackSnapshotEntity)
+}
+
+@Dao
+interface AppSettingsDao {
+    @Query("SELECT * FROM app_settings WHERE id = 1 LIMIT 1")
+    fun observeSettings(): Flow<AppSettingsEntity?>
+
+    @Query("SELECT * FROM app_settings WHERE id = 1 LIMIT 1")
+    suspend fun getSettings(): AppSettingsEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSettings(entity: AppSettingsEntity)
+}
+
+@Dao
+interface TrackLyricOffsetDao {
+    @Query("SELECT * FROM track_lyric_offsets")
+    fun observeAllOffsets(): Flow<List<TrackLyricOffsetEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOffset(entity: TrackLyricOffsetEntity)
+
+    @Query("DELETE FROM track_lyric_offsets WHERE trackId = :trackId")
+    suspend fun deleteOffset(trackId: Long)
+}
+
+@Database(
+    entities = [
+        FavoriteTrackEntity::class,
+        HiddenFolderEntity::class,
+        ExcludedFolderEntity::class,
+        PlaylistEntity::class,
+        PlaylistTrackCrossRef::class,
+        TrackPlaybackStatsEntity::class,
+        PlaybackSnapshotEntity::class,
+        AppSettingsEntity::class,
+        TrackLyricOffsetEntity::class,
+    ],
+    version = 4,
+    exportSchema = false,
+)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun favoriteDao(): FavoriteDao
+    abstract fun hiddenFolderDao(): HiddenFolderDao
+    abstract fun excludedFolderDao(): ExcludedFolderDao
+    abstract fun playlistDao(): PlaylistDao
+    abstract fun trackStatsDao(): TrackStatsDao
+    abstract fun playbackSnapshotDao(): PlaybackSnapshotDao
+    abstract fun appSettingsDao(): AppSettingsDao
+    abstract fun trackLyricOffsetDao(): TrackLyricOffsetDao
+
+    companion object {
+        @Volatile
+        private var instance: AppDatabase? = null
+
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_playback_stats` (
+                        `trackId` INTEGER NOT NULL,
+                        `playCount` INTEGER NOT NULL,
+                        `lastPlayedTimestamp` INTEGER NOT NULL,
+                        `totalListeningDurationMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `excluded_folders` (
+                        `folderPath` TEXT NOT NULL,
+                        `folderName` TEXT NOT NULL,
+                        `excludedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`folderPath`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `excluded_folders` (`folderPath`, `folderName`, `excludedAtMs`)
+                    SELECT `folderPath`, `folderName`, `hiddenAtMs` FROM `hidden_folders`
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playlists` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playlist_track_cross_ref` (
+                        `playlistId` INTEGER NOT NULL,
+                        `trackId` INTEGER NOT NULL,
+                        `position` INTEGER NOT NULL,
+                        PRIMARY KEY(`playlistId`, `trackId`),
+                        FOREIGN KEY(`playlistId`) REFERENCES `playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE INDEX IF NOT EXISTS `index_playlist_track_cross_ref_playlistId_position`
+                    ON `playlist_track_cross_ref` (`playlistId`, `position`)
+                    """.trimIndent()
+                )
+            }
+        }
+
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playback_snapshot` (
+                        `id` INTEGER NOT NULL,
+                        `lastTrackId` INTEGER,
+                        `lastQueueTrackIdsCsv` TEXT NOT NULL,
+                        `lastPositionMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `app_settings` (
+                        `id` INTEGER NOT NULL,
+                        `replayGainEnabled` INTEGER NOT NULL,
+                        `bluetoothAutoResumeEnabled` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_lyric_offsets` (
+                        `trackId` INTEGER NOT NULL,
+                        `offsetMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        fun getInstance(context: Context): AppDatabase {
+            return instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    AppDatabase::class.java,
+                    "sonora_library.db",
+                )
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .build()
+                    .also { instance = it }
+            }
+        }
+    }
+}
+
+class LibraryPreferencesRepository(database: AppDatabase) {
+    private val favoriteDao = database.favoriteDao()
+    private val hiddenFolderDao = database.hiddenFolderDao()
+    private val excludedFolderDao = database.excludedFolderDao()
+    private val playlistDao = database.playlistDao()
+    private val trackStatsDao = database.trackStatsDao()
+    private val playbackSnapshotDao = database.playbackSnapshotDao()
+    private val appSettingsDao = database.appSettingsDao()
+    private val trackLyricOffsetDao = database.trackLyricOffsetDao()
+
+    val favoriteTrackIds: Flow<Set<Long>> =
+        favoriteDao.observeFavoriteTrackIds().map { it.toSet() }
+
+    val excludedFolders: Flow<List<ExcludedFolderEntity>> =
+        excludedFolderDao.observeExcludedFolders()
+
+    val playlists: Flow<List<PlaylistEntity>> =
+        playlistDao.observePlaylists()
+
+    val playlistTrackRefs: Flow<List<PlaylistTrackCrossRef>> =
+        playlistDao.observeAllCrossRefs()
+
+    val trackStats: Flow<List<TrackPlaybackStatsEntity>> =
+        trackStatsDao.observeAllStats()
+
+    val playbackSnapshot: Flow<PlaybackSnapshotEntity?> =
+        playbackSnapshotDao.observeSnapshot()
+
+    val appSettings: Flow<AppSettingsEntity> =
+        appSettingsDao.observeSettings().map { it ?: AppSettingsEntity() }
+
+    val trackLyricOffsets: Flow<Map<Long, Long>> =
+        trackLyricOffsetDao.observeAllOffsets().map { list ->
+            list.associate { it.trackId to it.offsetMs }
+        }
+
+    suspend fun setFavorite(trackId: Long, isFavorite: Boolean) {
+        if (isFavorite) {
+            favoriteDao.insertFavorite(FavoriteTrackEntity(trackId = trackId))
+        } else {
+            favoriteDao.deleteFavorite(trackId = trackId)
+        }
+    }
+
+    suspend fun excludeFolder(folderPath: String, folderName: String) {
+        val normalized = folderPath.trimEnd('/')
+        val resolvedName = folderName.ifBlank {
+            normalized.substringAfterLast('/').ifBlank { "Folder" }
+        }
+        excludedFolderDao.insertExcludedFolder(
+            ExcludedFolderEntity(folderPath = normalized, folderName = resolvedName)
+        )
+    }
+
+    suspend fun includeFolder(folderPath: String) {
+        val normalized = folderPath.trimEnd('/')
+        excludedFolderDao.deleteExcludedFolder(normalized)
+        excludedFolderDao.deleteExcludedFolder(folderPath)
+        hiddenFolderDao.deleteHiddenFolder(normalized)
+        hiddenFolderDao.deleteHiddenFolder(folderPath)
+    }
+
+    suspend fun createPlaylist(name: String): Long {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return -1L
+        return playlistDao.insertPlaylist(PlaylistEntity(name = trimmed))
+    }
+
+    suspend fun deletePlaylist(playlistId: Long) {
+        playlistDao.deletePlaylistById(playlistId)
+    }
+
+    suspend fun addTrackToPlaylist(playlistId: Long, trackId: Long) {
+        playlistDao.addTrackIfNotPresent(playlistId, trackId)
+    }
+
+    suspend fun removeTrackFromPlaylist(playlistId: Long, trackId: Long) {
+        playlistDao.removeTrackAndCompact(playlistId, trackId)
+    }
+
+    suspend fun reorderPlaylistTracks(playlistId: Long, fromIndex: Int, toIndex: Int) {
+        playlistDao.reorderTracks(playlistId, fromIndex, toIndex)
+    }
+
+    suspend fun recordQualifiedPlay(trackId: Long, playedAtMs: Long, listeningDeltaMs: Long) {
+        trackStatsDao.recordQualifiedPlay(trackId, playedAtMs, listeningDeltaMs)
+    }
+
+    suspend fun addListeningDuration(trackId: Long, listeningDeltaMs: Long, playedAtMs: Long) {
+        trackStatsDao.addListeningDuration(trackId, listeningDeltaMs, playedAtMs)
+    }
+
+    suspend fun getPlaybackSnapshot(): PlaybackSnapshotEntity? {
+        return playbackSnapshotDao.getSnapshot()
+    }
+
+    suspend fun savePlaybackSnapshot(
+        lastTrackId: Long?,
+        queueTrackIds: List<Long>,
+        positionMs: Long,
+    ) {
+        playbackSnapshotDao.upsertSnapshot(
+            PlaybackSnapshotEntity(
+                id = 1,
+                lastTrackId = lastTrackId,
+                lastQueueTrackIdsCsv = queueTrackIds.joinToString(","),
+                lastPositionMs = positionMs.coerceAtLeast(0L),
+                updatedAtMs = System.currentTimeMillis(),
+            )
+        )
+    }
+
+    suspend fun getAppSettings(): AppSettingsEntity {
+        return appSettingsDao.getSettings() ?: AppSettingsEntity()
+    }
+
+    suspend fun setReplayGainEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(replayGainEnabled = enabled))
+    }
+
+    suspend fun setBluetoothAutoResumeEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(bluetoothAutoResumeEnabled = enabled))
+    }
+
+    suspend fun setTrackLyricOffset(trackId: Long, offsetMs: Long) {
+        val clamped = offsetMs.coerceIn(-10_000L, 10_000L)
+        if (clamped == 0L) {
+            trackLyricOffsetDao.deleteOffset(trackId)
+        } else {
+            trackLyricOffsetDao.upsertOffset(TrackLyricOffsetEntity(trackId = trackId, offsetMs = clamped))
+        }
+    }
+}

@@ -1,0 +1,492 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import com.example.ui.components.AnimatedEqualizerBars
+import com.example.ui.state.FavoriteArtistSummary
+import com.example.ui.state.PlayerCallbacks
+import com.example.ui.state.PlayerUiState
+import com.example.ui.state.TrackPlaySummary
+import com.example.ui.theme.ThemeTokens
+
+@Composable
+fun HomeScreen(
+    state: PlayerUiState,
+    callbacks: PlayerCallbacks,
+    bottomDockClearance: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val stats = state.homeStats
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .background(ThemeTokens.OledBlack)
+            .statusBarsPadding()
+            .testTag("home_screen"),
+        contentPadding = PaddingValues(bottom = bottomDockClearance + 12.dp),
+    ) {
+        item(key = "home_header") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 12.dp),
+            ) {
+                Text(
+                    text = "Home",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.5).sp,
+                )
+                Text(
+                    text = "Lossless listening stats",
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        // Summary Tiles
+        item(key = "summary_tiles") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                StatSummaryTile(
+                    icon = Icons.Rounded.LibraryMusic,
+                    label = "Total Songs",
+                    value = stats.totalTracks.toString(),
+                    modifier = Modifier.weight(1f),
+                )
+                StatSummaryTile(
+                    icon = Icons.Rounded.Headphones,
+                    label = "Listening Time",
+                    value = formatListeningDuration(stats.totalListeningDurationMs),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        // Favorite Artist Highlight
+        stats.favoriteArtist?.let { favArtist ->
+            item(key = "favorite_artist") {
+                FavoriteArtistCard(
+                    summary = favArtist,
+                    onClick = {
+                        val artistTracks = state.tracks.filter {
+                            it.artist.equals(favArtist.artistName, ignoreCase = true)
+                        }
+                        if (artistTracks.isNotEmpty()) {
+                            callbacks.onPlayTrack(artistTracks.first(), artistTracks)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
+                )
+                Spacer(modifier = Modifier.height(22.dp))
+            }
+        }
+
+        if (stats.mostPlayedTracks.isEmpty() && stats.recentlyPlayedTracks.isEmpty()) {
+            item(key = "empty_stats_hint") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 28.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(ThemeTokens.ElevatedSurface)
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = ThemeTokens.CrimsonAccent,
+                        modifier = Modifier.size(34.dp),
+                    )
+                    Text(
+                        text = "No Listening History Yet",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "Play any track for longer than 15 seconds to track your top songs, favorite artist, and listening time.",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+
+        // Most Played Section
+        if (stats.mostPlayedTracks.isNotEmpty()) {
+            item(key = "most_played_header") {
+                Text(
+                    text = "Most Played",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(
+                        horizontal = ThemeTokens.ScreenHorizontalPadding,
+                        vertical = 8.dp,
+                    ),
+                )
+            }
+            val mostPlayedQueue = stats.mostPlayedTracks.map { it.track }
+            itemsIndexed(
+                items = stats.mostPlayedTracks,
+                key = { _, item -> "most_${item.track.id}" },
+            ) { index, summary ->
+                HomeTrackStatRow(
+                    summary = summary,
+                    trailingStat = "${summary.playCount}×",
+                    isActive = state.currentTrack?.id == summary.track.id,
+                    isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
+                    showDivider = index < stats.mostPlayedTracks.lastIndex,
+                    onClick = { callbacks.onPlayTrack(summary.track, mostPlayedQueue) },
+                )
+            }
+            item(key = "most_played_spacer") {
+                Spacer(modifier = Modifier.height(18.dp))
+            }
+        }
+
+        // Recently Played Section
+        if (stats.recentlyPlayedTracks.isNotEmpty()) {
+            item(key = "recently_played_header") {
+                Text(
+                    text = "Recently Played",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(
+                        horizontal = ThemeTokens.ScreenHorizontalPadding,
+                        vertical = 8.dp,
+                    ),
+                )
+            }
+            val recentQueue = stats.recentlyPlayedTracks.map { it.track }
+            itemsIndexed(
+                items = stats.recentlyPlayedTracks,
+                key = { _, item -> "recent_${item.track.id}" },
+            ) { index, summary ->
+                HomeTrackStatRow(
+                    summary = summary,
+                    trailingStat = formatRelativeTime(summary.lastPlayedTimestamp),
+                    isActive = state.currentTrack?.id == summary.track.id,
+                    isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
+                    showDivider = index < stats.recentlyPlayedTracks.lastIndex,
+                    onClick = { callbacks.onPlayTrack(summary.track, recentQueue) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatSummaryTile(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(ThemeTokens.ElevatedSurface)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = ThemeTokens.CrimsonAccent,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = value,
+            color = ThemeTokens.TextPrimary,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+        )
+        Text(
+            text = label,
+            color = ThemeTokens.TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun FavoriteArtistCard(
+    summary: FavoriteArtistSummary,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(ThemeTokens.ElevatedSurface)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(58.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThemeTokens.ElevatedSurfaceSecondary),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (summary.artworkUri != null) {
+                SubcomposeAsyncImage(
+                    model = remember(summary.artworkUri) {
+                        ImageRequest.Builder(context)
+                            .data(summary.artworkUri)
+                            .crossfade(true)
+                            .build()
+                    },
+                    contentDescription = "${summary.artistName} artwork",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    error = {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = ThemeTokens.TextSecondary,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    },
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = null,
+                    tint = ThemeTokens.TextSecondary,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(14.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "FAVORITE ARTIST",
+                color = ThemeTokens.CrimsonAccent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+            )
+            Text(
+                text = summary.artistName,
+                color = ThemeTokens.TextPrimary,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${summary.totalPlays} plays • ${formatListeningDuration(summary.totalListeningDurationMs)} • ${summary.trackCount} tracks",
+                color = ThemeTokens.TextSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeTrackStatRow(
+    summary: TrackPlaySummary,
+    trailingStat: String,
+    isActive: Boolean,
+    isPlaying: Boolean,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val track = summary.track
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(ThemeTokens.ThumbSize)
+                    .clip(RoundedCornerShape(ThemeTokens.ThumbCornerRadius))
+                    .background(ThemeTokens.ElevatedSurface),
+                contentAlignment = Alignment.Center,
+            ) {
+                SubcomposeAsyncImage(
+                    model = remember(track.artworkUri) {
+                        ImageRequest.Builder(context)
+                            .data(track.artworkUri)
+                            .crossfade(true)
+                            .build()
+                    },
+                    contentDescription = "${track.album} artwork",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    error = {
+                        Icon(
+                            imageVector = Icons.Rounded.MusicNote,
+                            contentDescription = null,
+                            tint = ThemeTokens.TextSecondary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    },
+                )
+                if (isActive) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(ThemeTokens.OledBlack.copy(alpha = 0.45f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AnimatedEqualizerBars(isPlaying = isPlaying)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = track.title,
+                    color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = track.artist,
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Text(
+                text = trailingStat,
+                color = ThemeTokens.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+        }
+
+        if (showDivider) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = ThemeTokens.DividerIndent, end = 16.dp),
+                thickness = ThemeTokens.DividerThickness,
+                color = ThemeTokens.HairlineDivider,
+            )
+        }
+    }
+}
+
+private fun formatListeningDuration(durationMs: Long): String {
+    val totalMinutes = (durationMs / 60_000L).coerceAtLeast(0L)
+    val hours = totalMinutes / 60L
+    val mins = totalMinutes % 60L
+    return when {
+        hours > 0L -> "${hours}h ${mins}m"
+        totalMinutes > 0L -> "${totalMinutes}m"
+        durationMs > 0L -> "<1m"
+        else -> "0m"
+    }
+}
+
+private fun formatRelativeTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    val diffMs = (System.currentTimeMillis() - timestampMs).coerceAtLeast(0L)
+    val minutes = diffMs / 60_000L
+    val hours = minutes / 60L
+    val days = hours / 24L
+    return when {
+        minutes < 1L -> "Just now"
+        minutes < 60L -> "${minutes}m ago"
+        hours < 24L -> "${hours}h ago"
+        else -> "${days}d ago"
+    }
+}

@@ -1,0 +1,66 @@
+package com.example.ui.components
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import com.example.ui.theme.ThemeTokens
+
+fun Modifier.tactilePress(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.94f,
+    enableHaptics: Boolean = true,
+    onClick: () -> Unit,
+): Modifier = composed {
+    var isPressed by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed && enabled) pressedScale else 1.0f,
+        animationSpec = ThemeTokens.fluidSpring(),
+        label = "tactile_press_scale",
+    )
+
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .semantics(mergeDescendants = false) {
+            role = Role.Button
+            if (enabled) {
+                onClick {
+                    onClick()
+                    true
+                }
+            }
+        }
+        .pointerInput(enabled, onClick) {
+            if (!enabled) return@pointerInput
+            detectTapGestures(
+                onPress = {
+                    isPressed = true
+                    val released = tryAwaitRelease()
+                    isPressed = false
+                    if (released) {
+                        if (enableHaptics) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        onClick()
+                    }
+                },
+            )
+        }
+}

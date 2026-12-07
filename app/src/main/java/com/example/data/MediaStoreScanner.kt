@@ -1,0 +1,443 @@
+package com.example.data
+
+import android.content.ContentUris
+import android.content.Context
+import android.net.Uri
+import android.provider.MediaStore
+import android.util.LruCache
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+
+@Immutable
+data class AudioTrack(
+    val id: Long,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val albumId: Long,
+    val durationMs: Long,
+    val contentUri: Uri,
+    val artworkUri: Uri,
+    val folderPath: String,
+    val folderName: String,
+    val fileName: String,
+    val dateAddedSec: Long,
+) {
+    val indexLetter: Char
+        get() {
+            val first = title.trim().firstOrNull()?.uppercaseChar() ?: return '#'
+            return if (first in 'A'..'Z') first else '#'
+        }
+}
+
+@Immutable
+data class AudioFolder(
+    val path: String,
+    val name: String,
+    val trackCount: Int,
+    val artworkUri: Uri?,
+)
+
+data class MediaLibraryScanResult(
+    val tracks: List<AudioTrack>,
+    val folders: List<AudioFolder>,
+    val allScannedTracks: List<AudioTrack>,
+    val allDeviceFolders: List<AudioFolder>,
+)
+
+object MediaStoreScanner {
+
+    private const val MIN_TRACK_DURATION_MS = 15_000L
+    private val ALBUM_ART_URI = Uri.parse("content://media/external/audio/albumart")
+    private val REPLAY_GAIN_REGEX = Regex("""([+-]?\d+(?:\.\d+)?)""")
+
+    private sealed class CachedGain {
+        data class Value(val db: Float) : CachedGain()
+        data object None : CachedGain()
+    }
+
+    private val replayGainCache = LruCache<String, CachedGain>(64)
+
+    suspend fun scanLibrary(
+        context: Context,
+        excludedFolders: Set<String> = emptySet(),
+    ): MediaLibraryScanResult = withContext(Dispatchers.IO) {
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.ALBUM_ID,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.DATA,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.DATE_ADDED,
+        )
+
+        val selection = "${MediaStore.Audio.Media.DURATION} >= ?"
+        val selectionArgs = arrayOf(MIN_TRACK_DURATION_MS.toString())
+        val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
+
+        val scanned = mutableListOf<AudioTrack>()
+
+        context.contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            sortOrder,
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+            val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+            val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+            val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+            val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+            val displayNameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+            val dateAddedCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
+
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val duration = cursor.getLong(durationCol)
+                if (duration < MIN_TRACK_DURATION_MS) continue
+
+                val filePath = cursor.getString(dataCol).orEmpty()
+                if (isSystemTonePath(filePath)) continue
+
+                val file = File(filePath)
+                val folderPath = normalizeFolderPath(file.parent.orEmpty())
+                val folderName = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: "Music"
+                val fileName = cursor.getString(displayNameCol) ?: file.name
+
+                val rawTitle = cursor.getString(titleCol).orEmpty().trim()
+                val title = rawTitle.ifEmpty { fileName.substringBeforeLast('.') }.ifEmpty { "Unknown Track" }
+                val rawArtist = cursor.getString(artistCol).orEmpty().trim()
+                val artist = if (rawArtist.isEmpty() || rawArtist == "<unknown>") "Unknown Artist" else rawArtist
+                val rawAlbum = cursor.getString(albumCol).orEmpty().trim()
+                val album = if (rawAlbum.isEmpty() || rawAlbum == "<unknown>") "Unknown Album" else rawAlbum
+                val albumId = cursor.getLong(albumIdCol)
+
+                val contentUri = ContentUris.withAppendedId(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    id,
+                )
+                val artworkUri = ContentUris.withAppendedId(ALBUM_ART_URI, albumId)
+
+                scanned.add(
+                    AudioTrack(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        albumId = albumId,
+                        durationMs = duration,
+                        contentUri = contentUri,
+                        artworkUri = artworkUri,
+                        folderPath = folderPath,
+                        folderName = folderName,
+                        fileName = fileName,
+                        dateAddedSec = cursor.getLong(dateAddedCol),
+                    )
+                )
+            }
+        }
+
+        val sortedAll = scanned.sortedWith(
+            compareBy<AudioTrack> { it.indexLetter == '#' }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+        )
+
+        val normalizedExcluded = excludedFolders.mapTo(HashSet()) { normalizeFolderPath(it) }
+        val visibleTracks = if (normalizedExcluded.isEmpty()) {
+            sortedAll
+        } else {
+            sortedAll.filterNot { normalizeFolderPath(it.folderPath) in normalizedExcluded }
+        }
+
+        val allDeviceFolders = buildFoldersFromTracks(sortedAll)
+        val visibleFolders = buildFoldersFromTracks(visibleTracks)
+
+        MediaLibraryScanResult(
+            tracks = visibleTracks,
+            folders = visibleFolders,
+            allScannedTracks = sortedAll,
+            allDeviceFolders = allDeviceFolders,
+        )
+    }
+
+    /**
+     * Lazily reads REPLAYGAIN_TRACK_GAIN (in dB) from FLAC Vorbis comments, OGG/Opus tags,
+     * or ID3v2 TXXX frames when loading an active track.
+     */
+    suspend fun readReplayGainTrackDb(context: Context, uri: Uri): Float? {
+        val key = uri.toString()
+        when (val cached = replayGainCache.get(key)) {
+            is CachedGain.Value -> return cached.db
+            CachedGain.None -> return null
+            null -> Unit
+        }
+
+        return withContext(Dispatchers.IO) {
+            val parsed = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { raw ->
+                    val input = BufferedInputStream(raw, 65536)
+                    input.mark(16)
+                    val magic = ByteArray(12)
+                    val read = input.read(magic)
+                    input.reset()
+                    if (read < 4) return@use null
+
+                    val rawValue = when {
+                        magic[0] == 'f'.code.toByte() && magic[1] == 'L'.code.toByte() &&
+                            magic[2] == 'a'.code.toByte() && magic[3] == 'C'.code.toByte() ->
+                            extractFlacReplayGain(input)
+
+                        magic[0] == 'I'.code.toByte() && magic[1] == 'D'.code.toByte() &&
+                            magic[2] == '3'.code.toByte() ->
+                            extractId3ReplayGain(input)
+
+                        magic[0] == 'O'.code.toByte() && magic[1] == 'g'.code.toByte() &&
+                            magic[2] == 'g'.code.toByte() && magic[3] == 'S'.code.toByte() ->
+                            extractOggReplayGain(input)
+
+                        else -> null
+                    }
+                    rawValue?.let { parseDbValue(it) }
+                }
+            }.getOrNull()
+
+            replayGainCache.put(key, if (parsed != null) CachedGain.Value(parsed) else CachedGain.None)
+            parsed
+        }
+    }
+
+    private fun parseDbValue(raw: String): Float? {
+        val match = REPLAY_GAIN_REGEX.find(raw.trim()) ?: return null
+        return match.groupValues[1].toFloatOrNull()?.coerceIn(-24f, 12f)
+    }
+
+    private fun extractFlacReplayGain(input: InputStream): String? {
+        val magic = ByteArray(4)
+        if (input.readFullyBytes(magic) < 4) return null
+
+        val header = ByteArray(4)
+        var isLast = false
+        while (!isLast) {
+            if (input.readFullyBytes(header) < 4) break
+            val b0 = header[0].toInt() and 0xFF
+            isLast = (b0 and 0x80) != 0
+            val blockType = b0 and 0x7F
+            val length = ((header[1].toInt() and 0xFF) shl 16) or
+                ((header[2].toInt() and 0xFF) shl 8) or
+                (header[3].toInt() and 0xFF)
+
+            if (blockType == 4 && length in 8..2_097_152) {
+                val blockData = ByteArray(length)
+                if (input.readFullyBytes(blockData) == length) {
+                    return parseVorbisCommentReplayGain(blockData)
+                }
+            } else {
+                input.skipFullyBytes(length.toLong())
+            }
+        }
+        return null
+    }
+
+    private fun extractOggReplayGain(input: InputStream): String? {
+        val header = ByteArray(16384)
+        val read = input.read(header)
+        if (read <= 32) return null
+        val vorbisIdx = findSubarrayBytes(header, read, "vorbis".toByteArray(StandardCharsets.US_ASCII), 0x03)
+        if (vorbisIdx >= 0) {
+            return parseVorbisCommentReplayGain(header, vorbisIdx + 7)
+        }
+        val opusIdx = findSubarrayBytes(header, read, "OpusTags".toByteArray(StandardCharsets.US_ASCII))
+        if (opusIdx >= 0) {
+            return parseVorbisCommentReplayGain(header, opusIdx + 8)
+        }
+        return null
+    }
+
+    private fun parseVorbisCommentReplayGain(data: ByteArray, startOffset: Int = 0): String? {
+        if (data.size - startOffset < 8) return null
+        val buf = ByteBuffer.wrap(data, startOffset, data.size - startOffset).order(ByteOrder.LITTLE_ENDIAN)
+        val vendorLen = buf.int
+        if (vendorLen < 0 || buf.remaining() < vendorLen + 4) return null
+        buf.position(buf.position() + vendorLen)
+
+        val commentCount = buf.int
+        if (commentCount < 0 || commentCount > 10_000) return null
+
+        var albumGainFallback: String? = null
+        for (i in 0 until commentCount) {
+            if (buf.remaining() < 4) break
+            val len = buf.int
+            if (len < 0 || buf.remaining() < len) break
+            val bytes = ByteArray(len)
+            buf.get(bytes)
+            val entry = String(bytes, StandardCharsets.UTF_8)
+            val eqIdx = entry.indexOf('=')
+            if (eqIdx > 0) {
+                val key = entry.substring(0, eqIdx).trim().uppercase()
+                val value = entry.substring(eqIdx + 1).trim()
+                if (key == "REPLAYGAIN_TRACK_GAIN" && value.isNotEmpty()) {
+                    return value
+                } else if (key == "REPLAYGAIN_ALBUM_GAIN" && value.isNotEmpty()) {
+                    albumGainFallback = value
+                }
+            }
+        }
+        return albumGainFallback
+    }
+
+    private fun extractId3ReplayGain(input: InputStream): String? {
+        val tagHeader = ByteArray(10)
+        if (input.readFullyBytes(tagHeader) < 10) return null
+        val versionMajor = tagHeader[3].toInt() and 0xFF
+        val tagSize = ((tagHeader[6].toInt() and 0x7F) shl 21) or
+            ((tagHeader[7].toInt() and 0x7F) shl 14) or
+            ((tagHeader[8].toInt() and 0x7F) shl 7) or
+            (tagHeader[9].toInt() and 0x7F)
+        if (tagSize <= 0 || tagSize > 8_388_608) return null
+
+        val tagData = ByteArray(minOf(tagSize, 524_288))
+        val bytesRead = input.readFullyBytes(tagData)
+        var pos = 0
+        var albumGainFallback: String? = null
+
+        while (pos + 10 <= bytesRead) {
+            val frameId = String(tagData, pos, 4, StandardCharsets.ISO_8859_1)
+            if (frameId.all { it == '\u0000' }) break
+
+            val frameSize = if (versionMajor == 4) {
+                ((tagData[pos + 4].toInt() and 0x7F) shl 21) or
+                    ((tagData[pos + 5].toInt() and 0x7F) shl 14) or
+                    ((tagData[pos + 6].toInt() and 0x7F) shl 7) or
+                    (tagData[pos + 7].toInt() and 0x7F)
+            } else {
+                ((tagData[pos + 4].toInt() and 0xFF) shl 24) or
+                    ((tagData[pos + 5].toInt() and 0xFF) shl 16) or
+                    ((tagData[pos + 6].toInt() and 0xFF) shl 8) or
+                    (tagData[pos + 7].toInt() and 0xFF)
+            }
+            pos += 10
+            if (frameSize <= 0 || pos + frameSize > bytesRead) break
+
+            if (frameId == "TXXX") {
+                val decoded = decodeId3TxxxKeyValue(tagData, pos, frameSize)
+                if (decoded != null) {
+                    val (key, value) = decoded
+                    if (key == "REPLAYGAIN_TRACK_GAIN") return value
+                    if (key == "REPLAYGAIN_ALBUM_GAIN") albumGainFallback = value
+                }
+            }
+            pos += frameSize
+        }
+        return albumGainFallback
+    }
+
+    private fun decodeId3TxxxKeyValue(data: ByteArray, offset: Int, length: Int): Pair<String, String>? {
+        if (length < 3) return null
+        val encodingByte = data[offset].toInt() and 0xFF
+        val charset = when (encodingByte) {
+            1 -> StandardCharsets.UTF_16
+            2 -> StandardCharsets.UTF_16BE
+            3 -> StandardCharsets.UTF_8
+            else -> StandardCharsets.ISO_8859_1
+        }
+        val twoByte = encodingByte == 1 || encodingByte == 2
+        val end = offset + length
+        val descStart = offset + 1
+        var valueStart = end
+        var i = descStart
+        if (twoByte) {
+            while (i + 1 < end) {
+                if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                    valueStart = i + 2
+                    break
+                }
+                i += 2
+            }
+        } else {
+            while (i < end) {
+                if (data[i] == 0.toByte()) {
+                    valueStart = i + 1
+                    break
+                }
+                i++
+            }
+        }
+        val descEnd = if (twoByte) (valueStart - 2).coerceAtLeast(descStart) else (valueStart - 1).coerceAtLeast(descStart)
+        val desc = String(data, descStart, descEnd - descStart, charset).trim('\u0000', ' ').uppercase()
+        if (valueStart >= end) return null
+        val value = String(data, valueStart, end - valueStart, charset).trim('\u0000', ' ')
+        return if (desc.isNotEmpty() && value.isNotEmpty()) desc to value else null
+    }
+
+    private fun findSubarrayBytes(haystack: ByteArray, limit: Int, needle: ByteArray, prefixByte: Byte? = null): Int {
+        outer@ for (i in 0..(limit - needle.size)) {
+            if (prefixByte != null && (i == 0 || haystack[i - 1] != prefixByte)) continue
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return if (prefixByte != null) i - 1 else i
+        }
+        return -1
+    }
+
+    private fun InputStream.readFullyBytes(buffer: ByteArray): Int {
+        var offset = 0
+        while (offset < buffer.size) {
+            val count = read(buffer, offset, buffer.size - offset)
+            if (count <= 0) break
+            offset += count
+        }
+        return offset
+    }
+
+    private fun InputStream.skipFullyBytes(bytes: Long) {
+        var remaining = bytes
+        while (remaining > 0) {
+            val skipped = skip(remaining)
+            if (skipped <= 0) {
+                if (read() == -1) break
+                remaining--
+            } else {
+                remaining -= skipped
+            }
+        }
+    }
+
+    fun buildFoldersFromTracks(tracks: List<AudioTrack>): List<AudioFolder> {
+        return tracks
+            .groupBy { normalizeFolderPath(it.folderPath) }
+            .map { (path, groupTracks) ->
+                AudioFolder(
+                    path = path,
+                    name = groupTracks.first().folderName,
+                    trackCount = groupTracks.size,
+                    artworkUri = groupTracks.firstOrNull()?.artworkUri,
+                )
+            }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    }
+
+    fun normalizeFolderPath(path: String): String = path.trimEnd('/')
+
+    private fun isSystemTonePath(path: String): Boolean {
+        if (path.isEmpty()) return false
+        val lower = path.lowercase()
+        return lower.contains("/ringtones/") ||
+            lower.contains("/notifications/") ||
+            lower.contains("/alarms/") ||
+            lower.contains("/whatsapp/media/whatsapp voice notes/")
+    }
+}
