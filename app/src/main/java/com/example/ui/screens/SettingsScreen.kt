@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,35 +11,51 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -63,6 +80,7 @@ private data class FolderExclusionToggleItem(
     val isExcluded: Boolean,
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     state: PlayerUiState,
@@ -71,6 +89,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    var showExcludedFoldersSheet by remember { mutableStateOf(false) }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -99,7 +119,9 @@ fun SettingsScreen(
             }
             FolderExclusionToggleItem(
                 path = path,
-                name = deviceFolder?.name ?: excludedEntity?.folderName?.ifBlank { null } ?: path.substringAfterLast('/'),
+                name = deviceFolder?.name
+                    ?: excludedEntity?.folderName?.ifBlank { null }
+                    ?: path.substringAfterLast('/'),
                 trackCount = deviceFolder?.trackCount ?: 0,
                 isExcluded = path in excludedPaths,
             )
@@ -320,7 +342,7 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(20.dp))
         }
 
-        // Section 3: Local Storage Library Rescan
+        // Section 3: Local Library, Smart Auto-Ignore & Clean Excluded Folders Summary Row
         item(key = "storage_rescan_section") {
             SettingsSectionLabel(title = "LOCAL LIBRARY")
             Column(
@@ -343,11 +365,12 @@ fun SettingsScreen(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
+                        val minLenLabel = if (state.autoIgnoreSystemAudioEnabled) "30s+" else "15s+"
                         Text(
                             text = if (state.isScanning) {
                                 "Scanning audio files across device storage..."
                             } else {
-                                "${state.tracks.size} songs across ${state.folders.size} folders (15s+)"
+                                "${state.tracks.size} songs across ${state.folders.size} folders ($minLenLabel)"
                             },
                             color = ThemeTokens.TextSecondary,
                             fontSize = 13.sp,
@@ -392,121 +415,96 @@ fun SettingsScreen(
                         }
                     }
                 }
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-        }
 
-        // Section 3: Excluded Folders (Folder Auto-Exclusion Blacklist)
-        item(key = "excluded_folders_section") {
-            SettingsSectionLabel(
-                title = if (excludedCount == 0) {
-                    "EXCLUDED FOLDERS"
-                } else {
-                    "EXCLUDED FOLDERS ($excludedCount BLACKLISTED)"
-                },
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(ThemeTokens.ElevatedSurface),
-            ) {
-                if (folderToggleItems.isEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FolderOff,
-                            contentDescription = null,
-                            tint = ThemeTokens.TextSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "No Audio Folders Discovered",
-                                color = ThemeTokens.TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = "Toggle folders on to exclude unwanted audio from scans and library refreshes.",
-                                color = ThemeTokens.TextSecondary,
-                                fontSize = 13.sp,
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = "Turn on to auto-exclude a folder during scans and refreshes.",
-                        color = ThemeTokens.TextSecondary,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                SettingsInfoDivider()
+
+                // Smart Auto-Ignore Toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoFixHigh,
+                        contentDescription = null,
+                        tint = if (state.autoIgnoreSystemAudioEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        modifier = Modifier.size(20.dp),
                     )
-                    folderToggleItems.forEachIndexed { index, item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = if (item.isExcluded) Icons.Rounded.FolderOff else Icons.Rounded.Folder,
-                                contentDescription = null,
-                                tint = if (item.isExcluded) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.name,
-                                    color = ThemeTokens.TextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val subtitle = if (item.isExcluded) {
-                                    "Excluded • ${item.path}"
-                                } else {
-                                    "${item.trackCount} ${if (item.trackCount == 1) "song" else "songs"} • ${item.path}"
-                                }
-                                Text(
-                                    text = subtitle,
-                                    color = if (item.isExcluded) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Switch(
-                                checked = item.isExcluded,
-                                onCheckedChange = { shouldExclude ->
-                                    if (shouldExclude) {
-                                        callbacks.excludeFolder(item.path, item.name)
-                                    } else {
-                                        callbacks.includeFolder(item.path)
-                                    }
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = ThemeTokens.TextPrimary,
-                                    checkedTrackColor = ThemeTokens.CrimsonAccent,
-                                    uncheckedThumbColor = ThemeTokens.TextPrimary,
-                                    uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
-                                    uncheckedBorderColor = ThemeTokens.HairlineDivider,
-                                ),
-                                modifier = Modifier.testTag("exclude_folder_switch_${item.name}"),
-                            )
-                        }
-                        if (index < folderToggleItems.lastIndex) {
-                            SettingsInfoDivider()
-                        }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-Ignore System & App Audio",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Automatically hides .nomedia, Android/data, WhatsApp, Messenger, Recordings, Alerts & clips < 30s",
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 12.sp,
+                        )
                     }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Switch(
+                        checked = state.autoIgnoreSystemAudioEnabled,
+                        onCheckedChange = callbacks::setAutoIgnoreSystemAudioEnabled,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ThemeTokens.TextPrimary,
+                            checkedTrackColor = ThemeTokens.CrimsonAccent,
+                            uncheckedThumbColor = ThemeTokens.TextPrimary,
+                            uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
+                            uncheckedBorderColor = ThemeTokens.HairlineDivider,
+                        ),
+                        modifier = Modifier.testTag("settings_auto_ignore_switch"),
+                    )
+                }
+
+                SettingsInfoDivider()
+
+                // Single Clean Summary Row -> Opens Dedicated Excluded Folders Modal
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showExcludedFoldersSheet = true }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("settings_excluded_folders_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOff,
+                        contentDescription = null,
+                        tint = if (excludedCount > 0) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Excluded Folders",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Manage blacklisted directories",
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Text(
+                        text = "$excludedCount hidden",
+                        color = if (excludedCount > 0) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Manage excluded folders",
+                        tint = ThemeTokens.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
             Spacer(modifier = Modifier.height(20.dp))
@@ -568,6 +566,264 @@ fun SettingsScreen(
                     label = "Active Stream",
                     value = state.activeAudioSpec?.toDisplayLabel() ?: "No track playing",
                 )
+            }
+        }
+    }
+
+    if (showExcludedFoldersSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showExcludedFoldersSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ThemeTokens.ElevatedSurface,
+            contentColor = ThemeTokens.TextPrimary,
+        ) {
+            ExcludedFoldersManagerSheet(
+                items = folderToggleItems,
+                onExcludeFolder = { item -> callbacks.excludeFolder(item.path, item.name) },
+                onIncludeFolder = { item -> callbacks.includeFolder(item.path) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExcludedFoldersManagerSheet(
+    items: List<FolderExclusionToggleItem>,
+    onExcludeFolder: (FolderExclusionToggleItem) -> Unit,
+    onIncludeFolder: (FolderExclusionToggleItem) -> Unit,
+) {
+    var filterQuery by remember { mutableStateOf("") }
+    val filteredItems = remember(items, filterQuery) {
+        val q = filterQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            items
+        } else {
+            items.filter {
+                it.name.lowercase().contains(q) || it.path.lowercase().contains(q)
+            }
+        }
+    }
+    val excludedCount = remember(items) { items.count { it.isExcluded } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 20.dp)
+            .testTag("excluded_folders_modal"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text(
+                    text = "Excluded Folders",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "$excludedCount hidden • ${items.size} total folders",
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 13.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Search Filter inside Modal
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(ThemeTokens.ElevatedSurfaceSecondary)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = ThemeTokens.TextSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (filterQuery.isEmpty()) {
+                    Text(
+                        text = "Filter folders by name or path",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    singleLine = true,
+                    cursorBrush = SolidColor(ThemeTokens.CrimsonAccent),
+                    textStyle = TextStyle(
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 15.sp,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("excluded_folders_search_input"),
+                )
+            }
+            if (filterQuery.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .tactilePress { filterQuery = "" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Clear filter",
+                        tint = ThemeTokens.TextSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (filteredItems.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOff,
+                        contentDescription = null,
+                        tint = ThemeTokens.TextSecondary,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Text(
+                        text = "No Matching Folders",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 180.dp, max = 440.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ThemeTokens.ElevatedSurfaceSecondary),
+            ) {
+                itemsIndexed(
+                    items = filteredItems,
+                    key = { _, item -> item.path },
+                ) { index, item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (item.isExcluded) Icons.Rounded.FolderOff else Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = if (item.isExcluded) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.name,
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val subtitle = if (item.isExcluded) {
+                                "Excluded • ${item.path}"
+                            } else {
+                                "${item.trackCount} ${if (item.trackCount == 1) "song" else "songs"} • ${item.path}"
+                            }
+                            Text(
+                                text = subtitle,
+                                color = if (item.isExcluded) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        if (item.isExcluded) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(ThemeTokens.CrimsonAccent.copy(alpha = 0.18f))
+                                    .tactilePress { onIncludeFolder(item) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    .testTag("restore_folder_button_${item.name}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Restore,
+                                    contentDescription = "Restore folder",
+                                    tint = ThemeTokens.CrimsonAccent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Restore",
+                                    color = ThemeTokens.CrimsonAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        } else {
+                            Switch(
+                                checked = false,
+                                onCheckedChange = { shouldExclude ->
+                                    if (shouldExclude) onExcludeFolder(item)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ThemeTokens.TextPrimary,
+                                    checkedTrackColor = ThemeTokens.CrimsonAccent,
+                                    uncheckedThumbColor = ThemeTokens.TextPrimary,
+                                    uncheckedTrackColor = ThemeTokens.ElevatedSurface,
+                                    uncheckedBorderColor = ThemeTokens.HairlineDivider,
+                                ),
+                                modifier = Modifier.testTag("exclude_folder_switch_${item.name}"),
+                            )
+                        }
+                    }
+                    if (index < filteredItems.lastIndex) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 16.dp),
+                            thickness = ThemeTokens.DividerThickness,
+                            color = ThemeTokens.HairlineDivider,
+                        )
+                    }
+                }
             }
         }
     }

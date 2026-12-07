@@ -28,7 +28,8 @@ object ThemeTokens {
 
     // Corner Radii
     val ThumbCornerRadius = 6.dp
-    val ExpandedCoverCornerRadius = 16.dp
+    val MiniPlayerCornerRadius = 18.dp
+    val ExpandedCoverCornerRadius = 18.dp
     val SheetCornerRadius = 24.dp
     val NavPillCornerRadius = 32.dp
     val ControlCornerRadius = 14.dp
@@ -37,12 +38,12 @@ object ThemeTokens {
     val ScreenHorizontalPadding = 16.dp
     val ThumbSize = 48.dp
     val DockedLyricsCoverSize = 44.dp
-    val ExpandedCoverMaxSize = 320.dp
+    val ExpandedCoverMaxSize = 310.dp
     val DividerIndent = 76.dp
     val DividerThickness = 0.5.dp
     val TrackRowEndPaddingForRail = 28.dp
-    val MiniPlayerHeight = 60.dp
-    val MiniPlayerHorizontalMargin = 20.dp
+    val MiniPlayerHeight = 64.dp
+    val MiniPlayerHorizontalMargin = 16.dp
     val NavBarHeight = 62.dp
     val NavBarHorizontalMargin = 20.dp
     val BottomDockGap = 10.dp
@@ -51,6 +52,8 @@ object ThemeTokens {
     // 120Hz / 144Hz Interruptible Spring Physics
     const val DefaultSpringDamping = 0.78f
     const val DefaultSpringStiffness = Spring.StiffnessMediumLow
+    const val MorphSheetSpringDamping = 0.86f
+    const val MorphSheetSpringStiffness = 175f
 
     fun <T> fluidSpring(
         dampingRatio: Float = DefaultSpringDamping,
@@ -58,6 +61,11 @@ object ThemeTokens {
     ): SpringSpec<T> = spring(
         dampingRatio = dampingRatio,
         stiffness = stiffness,
+    )
+
+    fun <T> morphSheetSpring(): SpringSpec<T> = spring(
+        dampingRatio = MorphSheetSpringDamping,
+        stiffness = MorphSheetSpringStiffness,
     )
 
     fun fluidIntOffsetSpring(

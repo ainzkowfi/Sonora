@@ -123,7 +123,6 @@ data class PlayerUiState(
     val filteredPlaylists: List<PlaylistWithTracks> = emptyList(),
     val searchQuery: String = "",
     val debouncedSearchQuery: String = "",
-    val isSearchVisible: Boolean = false,
     val showFavoritesOnly: Boolean = false,
     val folders: List<AudioFolder> = emptyList(),
     val allDeviceFolders: List<AudioFolder> = emptyList(),
@@ -156,6 +155,7 @@ data class PlayerUiState(
     val isIgnoringBatteryOptimizations: Boolean = true,
     val replayGainEnabled: Boolean = true,
     val bluetoothAutoResumeEnabled: Boolean = false,
+    val autoIgnoreSystemAudioEnabled: Boolean = true,
     val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
     val sleepTimerRemainingMs: Long = 0L,
     val activeReplayGainDb: Float? = null,
@@ -171,7 +171,6 @@ interface PlayerCallbacks {
     fun onSelectLibrarySubTab(subTab: LibrarySubTab)
     fun onSelectSortOption(sortOption: SortOption)
     fun onRefreshLibrary()
-    fun onToggleSearch()
     fun onSearchQueryChange(query: String)
     fun onToggleFavoritesFilter()
     fun onToggleFavorite(trackId: Long)
@@ -207,6 +206,7 @@ interface PlayerCallbacks {
     fun setSleepTimer(option: SleepTimerOption)
     fun setReplayGainEnabled(enabled: Boolean)
     fun setBluetoothAutoResumeEnabled(enabled: Boolean)
+    fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean)
     fun onSetEqEnabled(enabled: Boolean)
     fun onSetEqBandLevel(bandIndex: Short, levelMb: Short)
     fun onApplyEqPreset(presetIndex: Int)

@@ -147,56 +147,116 @@ fun LibraryScreen(
             .statusBarsPadding()
             .testTag("library_screen"),
     ) {
-        // Top Header with Search & Sort
+        // Top Title Header
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = ThemeTokens.ScreenHorizontalPadding,
+                    end = ThemeTokens.ScreenHorizontalPadding,
+                    top = 12.dp,
+                    bottom = 6.dp,
+                ),
+        ) {
+            Text(
+                text = "Library",
+                color = ThemeTokens.TextPrimary,
+                fontSize = 32.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp,
+            )
+            val subtitle = when {
+                state.isScanning -> "Scanning lossless audio..."
+                state.selectedLibrarySubTab == LibrarySubTab.SONGS -> "${state.filteredTracks.size} songs"
+                state.selectedLibrarySubTab == LibrarySubTab.ARTISTS -> "${state.filteredArtists.size} artists"
+                state.selectedLibrarySubTab == LibrarySubTab.ALBUMS -> "${state.filteredAlbums.size} albums"
+                state.selectedLibrarySubTab == LibrarySubTab.FOLDERS -> "${state.filteredFolders.size} folders"
+                else -> "${state.filteredPlaylists.size} playlists"
+            }
+            Text(
+                text = subtitle,
+                color = ThemeTokens.TextSecondary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+
+        // Persistent Search Input (300ms debounced) + Inline Sort Button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
                     start = ThemeTokens.ScreenHorizontalPadding,
                     end = 8.dp,
-                    top = 12.dp,
-                    bottom = 6.dp,
+                    top = 4.dp,
+                    bottom = 4.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Library",
-                    color = ThemeTokens.TextPrimary,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp,
-                )
-                val subtitle = when {
-                    state.isScanning -> "Scanning lossless audio..."
-                    state.selectedLibrarySubTab == LibrarySubTab.SONGS -> "${state.filteredTracks.size} songs"
-                    state.selectedLibrarySubTab == LibrarySubTab.ARTISTS -> "${state.filteredArtists.size} artists"
-                    state.selectedLibrarySubTab == LibrarySubTab.ALBUMS -> "${state.filteredAlbums.size} albums"
-                    state.selectedLibrarySubTab == LibrarySubTab.FOLDERS -> "${state.filteredFolders.size} folders"
-                    else -> "${state.filteredPlaylists.size} playlists"
-                }
-                Text(
-                    text = subtitle,
-                    color = ThemeTokens.TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-
-            Box(
+            Row(
                 modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .tactilePress { callbacks.onToggleSearch() }
-                    .testTag("library_search_toggle_button"),
-                contentAlignment = Alignment.Center,
+                    .weight(1f)
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ThemeTokens.ElevatedSurface)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = if (state.isSearchVisible) Icons.Rounded.Close else Icons.Rounded.Search,
-                    contentDescription = if (state.isSearchVisible) "Close search" else "Search library",
-                    tint = if (state.isSearchVisible) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                    modifier = Modifier.size(24.dp),
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = ThemeTokens.TextSecondary,
+                    modifier = Modifier.size(18.dp),
                 )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (state.searchQuery.isEmpty()) {
+                        Text(
+                            text = "Search songs, artists, albums, folders",
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = state.searchQuery,
+                        onValueChange = callbacks::onSearchQueryChange,
+                        singleLine = true,
+                        cursorBrush = SolidColor(ThemeTokens.CrimsonAccent),
+                        textStyle = TextStyle(
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Normal,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("library_search_input"),
+                    )
+                }
+                if (state.searchQuery.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .tactilePress { callbacks.onSearchQueryChange("") }
+                            .testTag("library_search_clear_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            tint = ThemeTokens.TextSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
+
+            Spacer(modifier = Modifier.width(6.dp))
 
             Box {
                 Box(
@@ -243,77 +303,6 @@ fun LibraryScreen(
                                 showSortMenu = false
                                 callbacks.onSelectSortOption(option)
                             },
-                        )
-                    }
-                }
-            }
-        }
-
-        // Animated Inline Search Field (300ms debounced in ViewModel)
-        AnimatedVisibility(
-            visible = state.isSearchVisible,
-            enter = expandVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeIn(),
-            exit = shrinkVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeOut(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 6.dp)
-                    .height(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ThemeTokens.ElevatedSurface)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = ThemeTokens.TextSecondary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 10.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (state.searchQuery.isEmpty()) {
-                        Text(
-                            text = "Search songs, artists, albums, folders, playlists",
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = state.searchQuery,
-                        onValueChange = callbacks::onSearchQueryChange,
-                        singleLine = true,
-                        cursorBrush = SolidColor(ThemeTokens.CrimsonAccent),
-                        textStyle = TextStyle(
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Normal,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("library_search_input"),
-                    )
-                }
-                if (state.searchQuery.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .tactilePress { callbacks.onSearchQueryChange("") }
-                            .testTag("library_search_clear_button"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Clear search",
-                            tint = ThemeTokens.TextSecondary,
-                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }

@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 @Immutable
 data class LyricLine(
@@ -34,15 +36,15 @@ object LyricsLoader {
 
     suspend fun loadLyrics(context: Context, track: AudioTrack): LyricsContent? =
         withContext(Dispatchers.IO) {
-            // 1. Check sidecar .lrc file first
-            readSidecarLrc(context, track)?.let { rawLrc ->
-                val parsed = parseLyricsText(rawLrc, sourceLabel = "LRC")
+            // 1. Inspect embedded song metadata FIRST (Vorbis LYRICS/UNSYNCEDLYRICS, ID3 USLT/SYLT/TXXX, MP4 ©lyr)
+            readEmbeddedLyrics(context, track)?.let { rawEmbedded ->
+                val parsed = parseLyricsText(rawEmbedded, sourceLabel = "Embedded")
                 if (parsed != null) return@withContext parsed
             }
 
-            // 2. Fallback to embedded LYRICS / UNSYNCEDLYRICS / USLT / ©lyr tags
-            readEmbeddedLyrics(context, track)?.let { rawEmbedded ->
-                val parsed = parseLyricsText(rawEmbedded, sourceLabel = "Embedded")
+            // 2. Fallback to matching sidecar .lrc file in the same directory ONLY if embedded lyrics are absent/blank
+            readSidecarLrc(context, track)?.let { rawLrc ->
+                val parsed = parseLyricsText(rawLrc, sourceLabel = "LRC")
                 if (parsed != null) return@withContext parsed
             }
 
@@ -133,7 +135,7 @@ object LyricsLoader {
     }
 
     private fun readEmbeddedLyrics(context: Context, track: AudioTrack): String? {
-        return runCatching {
+        val parsedFromHeader = runCatching {
             context.contentResolver.openInputStream(track.contentUri)?.use { raw ->
                 val input = BufferedInputStream(raw, 65536)
                 input.mark(16)
@@ -163,6 +165,30 @@ object LyricsLoader {
                 }
             }
         }.getOrNull()
+
+        if (!parsedFromHeader.isNullOrBlank()) return parsedFromHeader
+
+        // MediaMetadataRetriever fallback for container metadata exposed by platform extractors
+        return readLyricsViaMediaMetadataRetriever(context, track)
+    }
+
+    private fun readLyricsViaMediaMetadataRetriever(context: Context, track: AudioTrack): String? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, track.contentUri)
+            // Standard Android keys do not define a public METADATA_KEY_LYRICS constant across all APIs,
+            // but some OEM/codec extractors expose lyrics at key index 1000 or via key probing.
+            val candidateKeys = intArrayOf(1000)
+            for (key in candidateKeys) {
+                val value = runCatching { retriever.extractMetadata(key) }.getOrNull()
+                if (!value.isNullOrBlank()) return value
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private fun extractFlacLyrics(input: InputStream): String? {
@@ -212,7 +238,7 @@ object LyricsLoader {
             val entry = String(bytes, StandardCharsets.UTF_8)
             val eqIdx = entry.indexOf('=')
             if (eqIdx > 0) {
-                val key = entry.substring(0, eqIdx).uppercase()
+                val key = entry.substring(0, eqIdx).trim().uppercase()
                 val value = entry.substring(eqIdx + 1)
                 if (key == "LYRICS" || key == "SYNCEDLYRICS") {
                     if (value.isNotBlank()) return value
@@ -225,7 +251,7 @@ object LyricsLoader {
     }
 
     private fun extractOggVorbisCommentLyrics(input: InputStream): String? {
-        val header = ByteArray(16384)
+        val header = ByteArray(32768)
         val read = input.read(header)
         if (read <= 32) return null
         val vorbisIdx = findSubarray(header, read, "vorbis".toByteArray(StandardCharsets.US_ASCII), 0x03)
@@ -252,6 +278,8 @@ object LyricsLoader {
         val tagData = ByteArray(minOf(tagSize, 1_048_576))
         val bytesRead = input.readFully(tagData)
         var pos = 0
+        var syltLyrics: String? = null
+        var usltLyrics: String? = null
         var txxxLyrics: String? = null
 
         while (pos + 10 <= bytesRead) {
@@ -272,14 +300,70 @@ object LyricsLoader {
             pos += 10
             if (frameSize <= 0 || pos + frameSize > bytesRead) break
 
-            if (frameId == "USLT") {
-                decodeId3Uslt(tagData, pos, frameSize)?.let { return it }
-            } else if (frameId == "TXXX") {
-                decodeId3TxxxLyrics(tagData, pos, frameSize)?.let { txxxLyrics = it }
+            when (frameId) {
+                "SYLT" -> {
+                    if (syltLyrics == null) {
+                        syltLyrics = decodeId3Sylt(tagData, pos, frameSize)
+                    }
+                }
+                "USLT" -> {
+                    if (usltLyrics == null) {
+                        usltLyrics = decodeId3Uslt(tagData, pos, frameSize)
+                    }
+                }
+                "TXXX" -> {
+                    if (txxxLyrics == null) {
+                        txxxLyrics = decodeId3TxxxLyrics(tagData, pos, frameSize)
+                    }
+                }
             }
             pos += frameSize
         }
-        return txxxLyrics
+        return syltLyrics ?: usltLyrics ?: txxxLyrics
+    }
+
+    private fun decodeId3Sylt(data: ByteArray, offset: Int, length: Int): String? {
+        if (length < 8) return null
+        val encodingByte = data[offset].toInt() and 0xFF
+        val charset = id3Charset(encodingByte)
+        val isTwoByte = encodingByte == 1 || encodingByte == 2
+        val timestampFormat = data[offset + 4].toInt() and 0xFF
+        // Format 2 = milliseconds
+        if (timestampFormat != 2) return null
+
+        val end = offset + length
+        // Skip encoding(1) + language(3) + timestampFormat(1) + contentType(1) + null-terminated descriptor
+        var cursor = skipNullTerminated(data, offset + 6, end, isTwoByte)
+        val lrcBuilder = StringBuilder()
+
+        while (cursor < end) {
+            val textStart = cursor
+            val nextAfterNull = skipNullTerminated(data, textStart, end, isTwoByte)
+            val textEnd = if (isTwoByte) (nextAfterNull - 2).coerceAtLeast(textStart) else (nextAfterNull - 1).coerceAtLeast(textStart)
+            if (nextAfterNull + 4 > end) break
+
+            val tsMs = (((data[nextAfterNull].toInt() and 0xFF).toLong() shl 24) or
+                ((data[nextAfterNull + 1].toInt() and 0xFF).toLong() shl 16) or
+                ((data[nextAfterNull + 2].toInt() and 0xFF).toLong() shl 8) or
+                (data[nextAfterNull + 3].toInt() and 0xFF).toLong()).coerceAtLeast(0L)
+
+            val rawSyllable = String(data, textStart, textEnd - textStart, charset)
+                .replace("\u0000", "")
+                .replace("\r", "")
+                .replace("\n", " ")
+                .trim()
+            if (rawSyllable.isNotEmpty()) {
+                val totalSeconds = tsMs / 1000L
+                val minutes = totalSeconds / 60L
+                val seconds = totalSeconds % 60L
+                val centis = (tsMs % 1000L) / 10L
+                lrcBuilder.append(
+                    String.format(Locale.US, "[%02d:%02d.%02d]%s\n", minutes, seconds, centis, rawSyllable)
+                )
+            }
+            cursor = nextAfterNull + 4
+        }
+        return lrcBuilder.toString().takeIf { it.isNotBlank() }
     }
 
     private fun decodeId3Uslt(data: ByteArray, offset: Int, length: Int): String? {
@@ -306,7 +390,7 @@ object LyricsLoader {
         val valueStart = skipNullTerminated(data, descStart, end, isTwoByte)
         val descEnd = if (isTwoByte) (valueStart - 2).coerceAtLeast(descStart) else (valueStart - 1).coerceAtLeast(descStart)
         val desc = String(data, descStart, descEnd - descStart, charset).trim().uppercase()
-        if (desc == "LYRICS" || desc == "UNSYNCEDLYRICS" || desc == "UNSYNCED LYRICS") {
+        if (desc == "LYRICS" || desc == "SYNCEDLYRICS" || desc == "UNSYNCEDLYRICS" || desc == "UNSYNCED LYRICS") {
             if (valueStart < end) {
                 return String(data, valueStart, end - valueStart, charset).trim('\u0000', ' ', '\n')
                     .takeIf { it.isNotBlank() }
@@ -316,14 +400,47 @@ object LyricsLoader {
     }
 
     private fun extractMp4Lyrics(input: InputStream): String? {
-        val bytes = ByteArray(262_144)
-        val read = input.read(bytes)
-        if (read <= 16) return null
+        // Walk top-level MP4 boxes until 'moov' (which may live after 'mdat' at the end of ALAC/M4A files)
+        val atomHeader = ByteArray(8)
+        while (input.readFully(atomHeader) == 8) {
+            val size32 = ((atomHeader[0].toInt() and 0xFF).toLong() shl 24) or
+                ((atomHeader[1].toInt() and 0xFF).toLong() shl 16) or
+                ((atomHeader[2].toInt() and 0xFF).toLong() shl 8) or
+                (atomHeader[3].toInt() and 0xFF).toLong()
+            val type = String(atomHeader, 4, 4, StandardCharsets.ISO_8859_1)
+
+            var headerLen = 8L
+            val boxSize = if (size32 == 1L) {
+                val ext = ByteArray(8)
+                if (input.readFully(ext) < 8) return null
+                headerLen = 16L
+                ByteBuffer.wrap(ext).order(ByteOrder.BIG_ENDIAN).long
+            } else {
+                size32
+            }
+            if (boxSize < headerLen) return null
+            val payloadSize = boxSize - headerLen
+
+            if (type == "moov" && payloadSize in 8..4_194_304) {
+                val moovBytes = ByteArray(payloadSize.toInt())
+                val read = input.readFully(moovBytes)
+                if (read > 16) {
+                    return findMp4LyricsInMoov(moovBytes, read)
+                }
+                return null
+            } else {
+                input.skipFully(payloadSize)
+            }
+        }
+        return null
+    }
+
+    private fun findMp4LyricsInMoov(bytes: ByteArray, read: Int): String? {
         val marker = byteArrayOf(0xA9.toByte(), 'l'.code.toByte(), 'y'.code.toByte(), 'r'.code.toByte())
         val idx = findSubarray(bytes, read, marker)
         if (idx < 0 || idx + 16 >= read) return null
         val dataMarker = findSubarray(bytes, minOf(read, idx + 64), "data".toByteArray(StandardCharsets.US_ASCII))
-        if (dataMarker < 0 || dataMarker < idx) return null
+        if (dataMarker < 4 || dataMarker < idx) return null
         val atomSize = ((bytes[dataMarker - 4].toInt() and 0xFF) shl 24) or
             ((bytes[dataMarker - 3].toInt() and 0xFF) shl 16) or
             ((bytes[dataMarker - 2].toInt() and 0xFF) shl 8) or

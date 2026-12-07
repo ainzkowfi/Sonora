@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -132,7 +133,7 @@ fun LyricsView(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = "Add a matching .lrc sidecar file or embed LYRICS tags to view synced lyrics.",
+                        text = "Embed LYRICS tags in track metadata or place a matching .lrc file alongside the song.",
                         color = ThemeTokens.TextSecondary,
                         fontSize = 14.sp,
                         textAlign = TextAlign.Center,
@@ -173,8 +174,8 @@ fun LyricsView(
                                 )
                             },
                         contentPadding = PaddingValues(
-                            start = 24.dp,
-                            end = 24.dp,
+                            start = 8.dp,
+                            end = 8.dp,
                             top = viewportHeight * 0.28f,
                             bottom = viewportHeight * 0.60f,
                         ),
@@ -246,8 +247,8 @@ fun LyricsView(
                             )
                         },
                     contentPadding = PaddingValues(
-                        start = 24.dp,
-                        end = 24.dp,
+                        start = 8.dp,
+                        end = 8.dp,
                         top = 28.dp,
                         bottom = 80.dp,
                     ),
@@ -338,7 +339,7 @@ private fun LyricSyncOffsetBar(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(Color.Black.copy(alpha = 0.64f))
+            .background(Color.Black.copy(alpha = 0.68f))
             .border(
                 width = 0.6.dp,
                 color = Color.White.copy(alpha = 0.16f),
@@ -363,9 +364,10 @@ private fun LyricSyncOffsetBar(
 
         Box(
             modifier = Modifier
-                .height(14.dp)
                 .padding(horizontal = 2.dp)
-                .background(Color.White.copy(alpha = 0.14f)),
+                .width(1.dp)
+                .height(14.dp)
+                .background(Color.White.copy(alpha = 0.16f)),
         )
 
         Text(
@@ -382,6 +384,14 @@ private fun LyricSyncOffsetBar(
                 )
                 .padding(horizontal = 10.dp, vertical = 7.dp)
                 .testTag("lyric_offset_reset"),
+        )
+
+        Box(
+            modifier = Modifier
+                .padding(horizontal = 2.dp)
+                .width(1.dp)
+                .height(14.dp)
+                .background(Color.White.copy(alpha = 0.16f)),
         )
 
         Text(

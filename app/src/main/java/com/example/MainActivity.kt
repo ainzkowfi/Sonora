@@ -15,7 +15,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -42,7 +41,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -238,10 +240,20 @@ private fun SonoraMainShell(
     callbacks: PlayerCallbacks,
     positionProvider: () -> Long,
 ) {
+    val density = LocalDensity.current
     val glassLayer = rememberPrismalGlassLayer()
-    val expandProgress = remember { Animatable(0f) }
+    val expandProgressState = remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(state.currentTrack == null) {
+        if (state.currentTrack == null) {
+            expandProgressState.floatValue = 0f
+        }
+    }
 
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBarSlideHeightPx = with(density) {
+        (ThemeTokens.NavBarHeight + ThemeTokens.BottomDockGap + navBottomPadding + 16.dp).toPx()
+    }
     val miniPlayerSpace = if (state.currentTrack != null) {
         ThemeTokens.MiniPlayerHeight + ThemeTokens.BottomDockGap + 8.dp
     } else {
@@ -297,32 +309,30 @@ private fun SonoraMainShell(
             }
         }
 
-        // Liquid Glass Floating Pill Navbar — navigationBarsPadding applied once at root bottom dock
-        val navDockAlpha = (1f - expandProgress.value * 2.5f).coerceIn(0f, 1f)
-        if (navDockAlpha > 0.01f) {
-            LiquidGlassNavBar(
-                selectedTab = state.selectedTab,
-                glassLayer = glassLayer,
-                onSelectTab = callbacks::onSelectTab,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = ThemeTokens.BottomDockGap)
-                    .graphicsLayer {
-                        alpha = navDockAlpha
-                        translationY = expandProgress.value * 48f
-                    },
-            )
-        }
+        // Liquid Glass Floating Pill Navbar — slides downward cleanly as the player expands
+        LiquidGlassNavBar(
+            selectedTab = state.selectedTab,
+            glassLayer = glassLayer,
+            onSelectTab = callbacks::onSelectTab,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = ThemeTokens.BottomDockGap)
+                .graphicsLayer {
+                    val p = expandProgressState.floatValue
+                    alpha = (1f - p * 2.2f).coerceIn(0f, 1f)
+                    translationY = p * navBarSlideHeightPx
+                },
+        )
 
-        // Morphing Mini-Player <-> Full-Screen Now Playing Sheet
+        // True Shared-Coordinate Morphing Mini-Player <-> Full-Screen Now Playing Sheet
         if (state.currentTrack != null) {
             MorphingPlayerSheet(
                 state = state,
                 callbacks = callbacks,
                 positionProvider = positionProvider,
-                expandProgress = expandProgress,
                 backdrop = glassLayer,
+                onExpandProgressChanged = { p -> expandProgressState.floatValue = p },
             )
         }
     }

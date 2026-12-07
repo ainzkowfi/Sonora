@@ -106,6 +106,7 @@ data class AppSettingsEntity(
     @PrimaryKey val id: Int = 1,
     val replayGainEnabled: Boolean = true,
     val bluetoothAutoResumeEnabled: Boolean = false,
+    val autoIgnoreSystemAudioEnabled: Boolean = true,
 )
 
 @Immutable
@@ -340,7 +341,7 @@ interface TrackLyricOffsetDao {
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -471,6 +472,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `autoIgnoreSystemAudioEnabled` INTEGER NOT NULL DEFAULT 1"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -478,7 +487,13 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "sonora_library.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                    )
                     .build()
                     .also { instance = it }
             }
@@ -622,6 +637,11 @@ class LibraryPreferencesRepository(database: AppDatabase) {
     suspend fun setBluetoothAutoResumeEnabled(enabled: Boolean) {
         val current = getAppSettings()
         appSettingsDao.upsertSettings(current.copy(bluetoothAutoResumeEnabled = enabled))
+    }
+
+    suspend fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(autoIgnoreSystemAudioEnabled = enabled))
     }
 
     suspend fun setTrackLyricOffset(trackId: Long, offsetMs: Long) {

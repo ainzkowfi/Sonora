@@ -70,6 +70,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var allDeviceFoldersCache: List<AudioFolder> = emptyList()
     private var excludedFolderPaths: Set<String> = emptySet()
     private var hiddenTrackIdsSet: Set<Long> = emptySet()
+    private var autoIgnoreSystemAudio: Boolean = true
+    private var hasReceivedInitialSettings: Boolean = false
     private var statsMap: Map<Long, TrackPlaybackStatsEntity> = emptyMap()
     private var rawPlaylists: List<PlaylistEntity> = emptyList()
     private var rawPlaylistRefs: List<PlaylistTrackCrossRef> = emptyList()
@@ -77,13 +79,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var activeTrackMetadataJob: Job? = null
     private var positionTickerJob: Job? = null
     private var attemptedColdRestore: Boolean = false
-
-    // Listening session tracking for >15s playCount & listeningDurationMs
-    private var sessionTrackId: Long? = null
-    private var sessionPlayedMs: Long = 0L
-    private var sessionUnflushedMs: Long = 0L
-    private var sessionQualifiedCounted: Boolean = false
-    private var lastTickElapsedMs: Long = 0L
 
     @Volatile
     private var anchorPositionMs: Long = 0L
@@ -94,17 +89,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             syncAnchorFromPlayer()
-            if (isPlaying) {
-                lastTickElapsedMs = SystemClock.elapsedRealtime()
-            } else {
-                flushPendingListeningTime()
-            }
             _uiState.update { it.copy(isPlaying = isPlaying) }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            flushPendingListeningTime()
-            resetListeningSession()
             syncActiveTrackFromPlayer()
         }
 
@@ -210,8 +198,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     MediaStoreScanner.normalizeFolderPath(it.folderPath)
                 }.toSet()
                 val excludedChanged = newExcludedSet != excludedFolderPaths
+                val autoIgnoreChanged = hasReceivedInitialSettings &&
+                    bundle.settings.autoIgnoreSystemAudioEnabled != autoIgnoreSystemAudio
+                hasReceivedInitialSettings = true
                 excludedFolderPaths = newExcludedSet
                 hiddenTrackIdsSet = bundle.hiddenTracks
+                autoIgnoreSystemAudio = bundle.settings.autoIgnoreSystemAudioEnabled
                 statsMap = bundle.stats.associateBy { it.trackId }
                 rawPlaylists = bundle.playlists
                 rawPlaylistRefs = bundle.playlistRefs
@@ -255,6 +247,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             homeStats = homeStats,
                             replayGainEnabled = bundle.settings.replayGainEnabled,
                             bluetoothAutoResumeEnabled = bundle.settings.bluetoothAutoResumeEnabled,
+                            autoIgnoreSystemAudioEnabled = bundle.settings.autoIgnoreSystemAudioEnabled,
                             sleepTimerOption = bundle.runtimeInfo.sleepTimerOption,
                             sleepTimerRemainingMs = bundle.runtimeInfo.sleepTimerRemainingMs,
                             activeReplayGainDb = bundle.runtimeInfo.activeReplayGainDb,
@@ -265,7 +258,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     )
                 }
 
-                if (excludedChanged && _uiState.value.hasAudioPermission && allScannedTracks.isEmpty()) {
+                if (_uiState.value.hasAudioPermission &&
+                    (autoIgnoreChanged || (excludedChanged && allScannedTracks.isEmpty()))
+                ) {
                     onRefreshLibrary()
                 }
             }
@@ -284,65 +279,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     anchorElapsedRealtimeMs = nowElapsed
                     val dur = player.duration.takeIf { it > 0L } ?: _uiState.value.durationMs
                     _uiState.update { it.copy(positionMs = pos, durationMs = dur) }
-
-                    val currentTrackId = _uiState.value.currentTrack?.id
-                    if (currentTrackId != null) {
-                        if (sessionTrackId != currentTrackId) {
-                            sessionTrackId = currentTrackId
-                            sessionPlayedMs = 0L
-                            sessionUnflushedMs = 0L
-                            sessionQualifiedCounted = false
-                            lastTickElapsedMs = nowElapsed
-                        } else if (lastTickElapsedMs > 0L) {
-                            val delta = (nowElapsed - lastTickElapsedMs).coerceIn(0L, 1_500L)
-                            lastTickElapsedMs = nowElapsed
-                            sessionPlayedMs += delta
-                            sessionUnflushedMs += delta
-
-                            if (!sessionQualifiedCounted && sessionPlayedMs > QUALIFIED_PLAY_THRESHOLD_MS) {
-                                sessionQualifiedCounted = true
-                                val flushDelta = sessionUnflushedMs
-                                sessionUnflushedMs = 0L
-                                val playedAt = System.currentTimeMillis()
-                                viewModelScope.launch {
-                                    repository.recordQualifiedPlay(currentTrackId, playedAt, flushDelta)
-                                }
-                            } else if (sessionQualifiedCounted && sessionUnflushedMs >= DURATION_FLUSH_INTERVAL_MS) {
-                                val flushDelta = sessionUnflushedMs
-                                sessionUnflushedMs = 0L
-                                val playedAt = System.currentTimeMillis()
-                                viewModelScope.launch {
-                                    repository.addListeningDuration(currentTrackId, flushDelta, playedAt)
-                                }
-                            }
-                        } else {
-                            lastTickElapsedMs = nowElapsed
-                        }
-                    }
                 }
                 delay(250L)
             }
         }
-    }
-
-    private fun flushPendingListeningTime() {
-        val trackId = sessionTrackId ?: return
-        val delta = sessionUnflushedMs
-        if (sessionQualifiedCounted && delta > 0L) {
-            sessionUnflushedMs = 0L
-            val playedAt = System.currentTimeMillis()
-            viewModelScope.launch {
-                repository.addListeningDuration(trackId, delta, playedAt)
-            }
-        }
-    }
-
-    private fun resetListeningSession() {
-        sessionTrackId = _uiState.value.currentTrack?.id
-        sessionPlayedMs = 0L
-        sessionUnflushedMs = 0L
-        sessionQualifiedCounted = false
-        lastTickElapsedMs = SystemClock.elapsedRealtime()
     }
 
     fun currentPlaybackPositionMs(): Long {
@@ -381,7 +321,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (!_uiState.value.hasAudioPermission) return
         viewModelScope.launch {
             _uiState.update { it.copy(isScanning = true) }
-            val result = MediaStoreScanner.scanLibrary(appContext, excludedFolderPaths)
+            val result = MediaStoreScanner.scanLibrary(
+                context = appContext,
+                excludedFolders = excludedFolderPaths,
+                autoIgnoreSystemAudio = autoIgnoreSystemAudio,
+            )
             allScannedTracks = result.allScannedTracks
             allDeviceFoldersCache = result.allDeviceFolders
             val visibleTracks = result.tracks.filterNot { it.id in hiddenTrackIdsSet }
@@ -401,24 +345,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 )
             }
             maybeRestoreLastPlaybackSnapshot()
-        }
-    }
-
-    override fun onToggleSearch() {
-        val nextVisible = !_uiState.value.isSearchVisible
-        if (!nextVisible) {
-            _searchQueryFlow.value = ""
-            _uiState.update { state ->
-                recomputeFilteredCollections(
-                    state.copy(
-                        isSearchVisible = false,
-                        searchQuery = "",
-                        debouncedSearchQuery = "",
-                    )
-                )
-            }
-        } else {
-            _uiState.update { it.copy(isSearchVisible = true) }
         }
     }
 
@@ -565,7 +491,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {
-        flushPendingListeningTime()
         val queue = sourceList.ifEmpty { listOf(track) }
         val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         val controller = mediaController ?: return
@@ -589,7 +514,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 activeLyricOffsetMs = it.trackLyricOffsets[queue[startIndex].id] ?: 0L,
             )
         }
-        resetListeningSession()
         loadActiveTrackDetails(queue[startIndex])
     }
 
@@ -796,6 +720,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    override fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setAutoIgnoreSystemAudioEnabled(enabled)
+        }
+    }
+
     override fun onSetEqEnabled(enabled: Boolean) {
         effectsManager.setEnabled(enabled)
     }
@@ -882,7 +812,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             )
         }
         if (matchedTrack != null) {
-            sessionTrackId = matchedTrack.id
             loadActiveTrackDetails(matchedTrack)
         }
     }
@@ -1197,7 +1126,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onCleared() {
-        flushPendingListeningTime()
         positionTickerJob?.cancel()
         activeTrackMetadataJob?.cancel()
         mediaController?.removeListener(playerListener)
@@ -1218,9 +1146,4 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val runtimeInfo: PlaybackRuntimeInfo,
         val hiddenTracks: Set<Long>,
     )
-
-    companion object {
-        private const val QUALIFIED_PLAY_THRESHOLD_MS = 15_000L
-        private const val DURATION_FLUSH_INTERVAL_MS = 5_000L
-    }
 }

@@ -17,16 +17,33 @@ data class AudioSpec(
     val channelCount: Int?,
     val bitrateBps: Int?,
 ) {
-    fun toDisplayLabel(): String {
-        val sampleRateLabel = if (sampleRateHz > 0) {
-            if (sampleRateHz % 1000 == 0) {
-                "${sampleRateHz / 1000}kHz"
-            } else {
-                String.format(Locale.US, "%.1fkHz", sampleRateHz / 1000.0)
-            }
+    fun formattedSampleRate(): String? {
+        if (sampleRateHz <= 0) return null
+        return if (sampleRateHz % 1000 == 0) {
+            "${sampleRateHz / 1000}kHz"
         } else {
-            null
+            String.format(Locale.US, "%.1fkHz", sampleRateHz / 1000.0)
         }
+    }
+
+    fun formattedChannels(): String {
+        return when (channelCount) {
+            1 -> "Mono (1 ch)"
+            2 -> "Stereo (2 ch)"
+            null -> "Unknown"
+            else -> "$channelCount Channels"
+        }
+    }
+
+    fun formattedBitrate(): String? {
+        val bps = bitrateBps ?: return null
+        if (bps <= 0) return null
+        return "${bps / 1000} kbps"
+    }
+
+    fun toDisplayLabel(): String {
+        val sampleRateLabel = formattedSampleRate()
+        val bitrateLabel = formattedBitrate()
 
         return buildString {
             append(codec)
@@ -34,14 +51,22 @@ data class AudioSpec(
                 bitDepth != null && sampleRateLabel != null -> {
                     append(" • ")
                     append("${bitDepth}-bit / $sampleRateLabel")
+                    if (bitrateLabel != null) {
+                        append(" • ")
+                        append(bitrateLabel)
+                    }
                 }
-                bitrateBps != null && bitrateBps > 0 && sampleRateLabel != null -> {
+                bitrateLabel != null && sampleRateLabel != null -> {
                     append(" • ")
-                    append("${bitrateBps / 1000}kbps / $sampleRateLabel")
+                    append("$sampleRateLabel • $bitrateLabel")
                 }
                 sampleRateLabel != null -> {
                     append(" • ")
                     append(sampleRateLabel)
+                }
+                bitrateLabel != null -> {
+                    append(" • ")
+                    append(bitrateLabel)
                 }
             }
         }
@@ -85,10 +110,23 @@ object AudioSpecReader {
                 } else {
                     null
                 }
-                val bitrate = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) {
-                    format.getInteger(MediaFormat.KEY_BIT_RATE)
+                var bitrate = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                    format.getInteger(MediaFormat.KEY_BIT_RATE).takeIf { it > 0 }
                 } else {
                     null
+                }
+
+                if (bitrate == null && format.containsKey(MediaFormat.KEY_DURATION)) {
+                    val durationUs = format.getLong(MediaFormat.KEY_DURATION)
+                    if (durationUs > 0L) {
+                        val fileLengthBytes = runCatching {
+                            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                        }.getOrNull() ?: -1L
+                        if (fileLengthBytes > 0L) {
+                            bitrate = ((fileLengthBytes * 8.0) / (durationUs / 1_000_000.0)).toInt()
+                                .takeIf { it > 0 }
+                        }
+                    }
                 }
 
                 var bitDepth = extractBitDepthFromFormat(format)
@@ -146,7 +184,6 @@ object AudioSpecReader {
                             header[2] == 'a'.code.toByte() &&
                             header[3] == 'C'.code.toByte()
                         ) {
-                            // STREAMINFO starts at offset 8; bits-per-sample-minus-1 is 5 bits across bytes 20..21
                             val b20 = header[20].toInt() and 0xFF
                             val b21 = header[21].toInt() and 0xFF
                             val bpsMinus1 = ((b20 and 0x01) shl 4) or ((b21 ushr 4) and 0x0F)

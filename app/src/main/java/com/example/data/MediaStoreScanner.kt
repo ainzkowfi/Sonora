@@ -54,7 +54,8 @@ data class MediaLibraryScanResult(
 
 object MediaStoreScanner {
 
-    private const val MIN_TRACK_DURATION_MS = 15_000L
+    private const val BASIC_MIN_DURATION_MS = 15_000L
+    private const val AUTO_IGNORE_MIN_DURATION_MS = 30_000L
     private val ALBUM_ART_URI = Uri.parse("content://media/external/audio/albumart")
     private val REPLAY_GAIN_REGEX = Regex("""([+-]?\d+(?:\.\d+)?)""")
 
@@ -68,7 +69,14 @@ object MediaStoreScanner {
     suspend fun scanLibrary(
         context: Context,
         excludedFolders: Set<String> = emptySet(),
+        autoIgnoreSystemAudio: Boolean = true,
     ): MediaLibraryScanResult = withContext(Dispatchers.IO) {
+        val minDurationMs = if (autoIgnoreSystemAudio) {
+            AUTO_IGNORE_MIN_DURATION_MS
+        } else {
+            BASIC_MIN_DURATION_MS
+        }
+
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
@@ -82,10 +90,11 @@ object MediaStoreScanner {
         )
 
         val selection = "${MediaStore.Audio.Media.DURATION} >= ?"
-        val selectionArgs = arrayOf(MIN_TRACK_DURATION_MS.toString())
+        val selectionArgs = arrayOf(minDurationMs.toString())
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
         val scanned = mutableListOf<AudioTrack>()
+        val noMediaFolderCache = HashMap<String, Boolean>()
 
         context.contentResolver.query(
             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
@@ -107,13 +116,17 @@ object MediaStoreScanner {
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
                 val duration = cursor.getLong(durationCol)
-                if (duration < MIN_TRACK_DURATION_MS) continue
+                if (duration < minDurationMs) continue
 
                 val filePath = cursor.getString(dataCol).orEmpty()
-                if (isSystemTonePath(filePath)) continue
-
                 val file = File(filePath)
                 val folderPath = normalizeFolderPath(file.parent.orEmpty())
+
+                if (autoIgnoreSystemAudio) {
+                    if (isAutoIgnoredPath(filePath)) continue
+                    if (isInNoMediaDirectory(folderPath, noMediaFolderCache)) continue
+                }
+
                 val folderName = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: "Music"
                 val fileName = cursor.getString(displayNameCol) ?: file.name
 
@@ -432,12 +445,52 @@ object MediaStoreScanner {
 
     fun normalizeFolderPath(path: String): String = path.trimEnd('/')
 
-    private fun isSystemTonePath(path: String): Boolean {
+    private fun isInNoMediaDirectory(
+        folderPath: String,
+        cache: MutableMap<String, Boolean>,
+    ): Boolean {
+        if (folderPath.isBlank()) return false
+        cache[folderPath]?.let { return it }
+
+        var dir: File? = File(folderPath)
+        var detected = false
+        while (dir != null) {
+            val pathKey = normalizeFolderPath(dir.absolutePath)
+            val cached = cache[pathKey]
+            if (cached != null) {
+                detected = cached
+                break
+            }
+            if (pathKey == "/storage" || pathKey == "/storage/emulated" || pathKey == "/storage/emulated/0" || pathKey == "/") {
+                break
+            }
+            val noMediaFile = File(dir, ".nomedia")
+            if (runCatching { noMediaFile.exists() }.getOrDefault(false)) {
+                detected = true
+                break
+            }
+            dir = dir.parentFile
+        }
+
+        cache[folderPath] = detected
+        return detected
+    }
+
+    private fun isAutoIgnoredPath(path: String): Boolean {
         if (path.isEmpty()) return false
         val lower = path.lowercase()
-        return lower.contains("/ringtones/") ||
+        if (lower.contains("/android/data/") ||
+            lower.contains("/whatsapp/") ||
+            lower.contains("/messenger/") ||
+            lower.contains("/recordings/") ||
+            lower.contains("/sound_recorder/") ||
+            lower.contains("/callrecordings/") ||
             lower.contains("/notifications/") ||
-            lower.contains("/alarms/") ||
-            lower.contains("/whatsapp/media/whatsapp voice notes/")
+            lower.contains("/ringtones/") ||
+            lower.contains("/alarms/")
+        ) {
+            return true
+        }
+        return false
     }
 }
