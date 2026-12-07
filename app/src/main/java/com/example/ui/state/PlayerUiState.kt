@@ -103,6 +103,8 @@ data class FavoriteArtistSummary(
 data class HomeStats(
     val totalTracks: Int = 0,
     val totalListeningDurationMs: Long = 0L,
+    val likedSongsCount: Int = 0,
+    val favoriteTrack: TrackPlaySummary? = null,
     val favoriteArtist: FavoriteArtistSummary? = null,
     val mostPlayedTracks: List<TrackPlaySummary> = emptyList(),
     val recentlyPlayedTracks: List<TrackPlaySummary> = emptyList(),
@@ -146,7 +148,7 @@ data class PlayerUiState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
-    val repeatMode: RepeatModeState = RepeatModeState.OFF,
+    val repeatMode: RepeatModeState = RepeatModeState.ALL,
     val activeAudioSpec: AudioSpec? = null,
     val lyrics: LyricsContent? = null,
     val isLoadingLyrics: Boolean = false,

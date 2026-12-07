@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import kotlin.math.pow
@@ -78,7 +79,8 @@ data class PlaybackRuntimeInfo(
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val ioStatsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
@@ -88,6 +90,7 @@ class PlaybackService : MediaSessionService() {
 
     private var replayGainEnabled: Boolean = true
     private var bluetoothAutoResumeEnabled: Boolean = false
+    private var hasRestoredRepeatMode: Boolean = false
     private var activeReplayGainDb: Float? = null
     private var replayGainTargetLinear: Float = 1.0f
     private var currentNormalizedVolume: Float = 1.0f
@@ -100,10 +103,10 @@ class PlaybackService : MediaSessionService() {
     private var serviceStartedElapsedMs: Long = 0L
     private var lastAutoResumeElapsedMs: Long = 0L
 
-    // Strict Most Played & Listening Duration tracking
+    // Persistent Listening Duration & Strict Natural Completion (>= 90%) Play Count tracking
     private var activeStatsTrackId: Long? = null
     private var activeStatsTrackDurationMs: Long = 0L
-    private var activeMaxPositionReachedMs: Long = 0L
+    private var activeTrackAccumulatedPlayMs: Long = 0L
     private var activeListeningLastTickElapsedMs: Long = 0L
     private var activeUnflushedListeningMs: Long = 0L
     private var activePlayCountRecorded: Boolean = false
@@ -150,12 +153,21 @@ class PlaybackService : MediaSessionService() {
             effectsManager.attachToAudioSession(audioSessionId)
         }
 
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            if (!hasRestoredRepeatMode) return
+            ioStatsScope.launch {
+                repository.setRepeatMode(repeatMode)
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val p = player
             if (isPlaying) {
                 if (activeStatsTrackId == null) {
                     activeStatsTrackId = p?.currentMediaItem?.mediaId?.toLongOrNull()
-                    activeStatsTrackDurationMs = p?.duration?.takeIf { it > 0L } ?: 0L
+                    activeStatsTrackDurationMs = resolveTrackDurationMs(p, p?.currentMediaItem)
+                } else if (activeStatsTrackDurationMs <= 0L) {
+                    activeStatsTrackDurationMs = resolveTrackDurationMs(p, p?.currentMediaItem)
                 }
                 activeListeningLastTickElapsedMs = SystemClock.elapsedRealtime()
             } else {
@@ -170,12 +182,6 @@ class PlaybackService : MediaSessionService() {
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
-            if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
-                activeMaxPositionReachedMs = maxOf(
-                    activeMaxPositionReachedMs,
-                    oldPosition.positionMs.coerceAtLeast(0L),
-                )
-            }
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 persistCurrentPlaybackSnapshot()
             }
@@ -187,28 +193,29 @@ class PlaybackService : MediaSessionService() {
 
             val prevTrackId = activeStatsTrackId
             val prevDurationMs = activeStatsTrackDurationMs
-            val prevMaxPosMs = activeMaxPositionReachedMs
+            val prevAccumulatedPlayMs = activeTrackAccumulatedPlayMs
             val prevPlayCountRecorded = activePlayCountRecorded
-            val isNaturalTransition = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+            val isNaturalCompletion = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
-            val reachedCompletionThreshold = prevDurationMs > 0L &&
-                prevMaxPosMs >= (prevDurationMs * COMPLETION_THRESHOLD_RATIO).toLong()
+            val meetsCompletionThreshold = prevDurationMs > 0L &&
+                prevAccumulatedPlayMs >= (prevDurationMs * COMPLETION_THRESHOLD_RATIO).toLong()
 
-            if (prevTrackId != null && !prevPlayCountRecorded && isNaturalTransition && reachedCompletionThreshold) {
+            if (prevTrackId != null && !prevPlayCountRecorded && isNaturalCompletion && meetsCompletionThreshold) {
                 val delta = activeUnflushedListeningMs.coerceAtLeast(0L)
                 activeUnflushedListeningMs = 0L
                 val playedAt = System.currentTimeMillis()
-                serviceScope.launch(Dispatchers.IO) {
+                ioStatsScope.launch {
                     repository.recordQualifiedPlay(prevTrackId, playedAt, delta)
                 }
             } else {
                 flushListeningDurationOnly()
             }
 
-            // Reset stats session for the newly active track
+            // Reset session counters for the newly active track
             activeStatsTrackId = mediaItem?.mediaId?.toLongOrNull()
-            activeStatsTrackDurationMs = p?.duration?.takeIf { it > 0L } ?: 0L
-            activeMaxPositionReachedMs = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            activeStatsTrackDurationMs = resolveTrackDurationMs(p, mediaItem)
+            activeTrackAccumulatedPlayMs = 0L
+            activeUnflushedListeningMs = 0L
             activePlayCountRecorded = false
             activeListeningLastTickElapsedMs = if (p?.isPlaying == true) SystemClock.elapsedRealtime() else 0L
 
@@ -225,26 +232,25 @@ class PlaybackService : MediaSessionService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val p = player ?: return
-            if (p.duration > 0L) {
-                activeStatsTrackDurationMs = p.duration
+            val resolvedDuration = resolveTrackDurationMs(p, p.currentMediaItem)
+            if (resolvedDuration > 0L) {
+                activeStatsTrackDurationMs = resolvedDuration
             }
+
             if (playbackState == Player.STATE_ENDED) {
                 accumulateActiveListeningDelta()
-                activeMaxPositionReachedMs = maxOf(
-                    activeMaxPositionReachedMs,
-                    p.currentPosition.coerceAtLeast(0L),
-                )
                 val trackId = activeStatsTrackId ?: p.currentMediaItem?.mediaId?.toLongOrNull()
-                val durationMs = activeStatsTrackDurationMs.takeIf { it > 0L } ?: p.duration
-                val reachedCompletionThreshold = durationMs <= 0L ||
-                    activeMaxPositionReachedMs >= (durationMs * COMPLETION_THRESHOLD_RATIO).toLong()
+                val durationMs = activeStatsTrackDurationMs.takeIf { it > 0L }
+                    ?: resolveTrackDurationMs(p, p.currentMediaItem)
+                val meetsCompletionThreshold = durationMs > 0L &&
+                    activeTrackAccumulatedPlayMs >= (durationMs * COMPLETION_THRESHOLD_RATIO).toLong()
 
-                if (trackId != null && !activePlayCountRecorded && reachedCompletionThreshold) {
+                if (trackId != null && !activePlayCountRecorded && meetsCompletionThreshold) {
                     activePlayCountRecorded = true
                     val delta = activeUnflushedListeningMs.coerceAtLeast(0L)
                     activeUnflushedListeningMs = 0L
                     val playedAt = System.currentTimeMillis()
-                    serviceScope.launch(Dispatchers.IO) {
+                    ioStatsScope.launch {
                         repository.recordQualifiedPlay(trackId, playedAt, delta)
                     }
                 } else {
@@ -289,6 +295,8 @@ class PlaybackService : MediaSessionService() {
             .setAudioOffloadPreferences(offloadPreferences)
             .build()
 
+        // Default to Repeat All out-of-the-box until any user-selected override loads
+        exoPlayer.repeatMode = Player.REPEAT_MODE_ALL
         exoPlayer.addListener(playerListener)
         effectsManager.attachToAudioSession(exoPlayer.audioSessionId)
 
@@ -344,43 +352,64 @@ class PlaybackService : MediaSessionService() {
 
         player = exoPlayer
 
+        restorePersistedRepeatMode()
         observeAppSettings()
         registerAccessoryMonitors()
         startPeriodicPlaybackCheckpoint()
     }
 
+    private fun resolveTrackDurationMs(p: Player?, mediaItem: MediaItem?): Long {
+        val playerDur = p?.duration?.takeIf { it > 0L && it != C.TIME_UNSET }
+        if (playerDur != null) return playerDur
+        val metaDur = mediaItem?.mediaMetadata?.durationMs?.takeIf { it > 0L }
+        return metaDur ?: 0L
+    }
+
     private fun accumulateActiveListeningDelta() {
         val currentPlayer = player
-        if (currentPlayer != null) {
-            if (currentPlayer.duration > 0L) {
-                activeStatsTrackDurationMs = currentPlayer.duration
+        if (currentPlayer != null && activeStatsTrackDurationMs <= 0L) {
+            val resolved = resolveTrackDurationMs(currentPlayer, currentPlayer.currentMediaItem)
+            if (resolved > 0L) {
+                activeStatsTrackDurationMs = resolved
             }
-            activeMaxPositionReachedMs = maxOf(
-                activeMaxPositionReachedMs,
-                currentPlayer.currentPosition.coerceAtLeast(0L),
-            )
         }
         val now = SystemClock.elapsedRealtime()
         if (activeListeningLastTickElapsedMs > 0L && currentPlayer?.isPlaying == true) {
-            val delta = (now - activeListeningLastTickElapsedMs).coerceIn(0L, 2_500L)
+            val delta = (now - activeListeningLastTickElapsedMs).coerceAtLeast(0L)
             activeUnflushedListeningMs += delta
+            activeTrackAccumulatedPlayMs += delta
         }
         activeListeningLastTickElapsedMs = if (currentPlayer?.isPlaying == true) now else 0L
     }
 
-    private fun flushListeningDurationOnly() {
+    private fun flushListeningDurationOnly(scope: CoroutineScope = ioStatsScope) {
         val trackId = activeStatsTrackId ?: return
         val delta = activeUnflushedListeningMs
         if (delta <= 0L) return
         activeUnflushedListeningMs = 0L
-        val playedAt = System.currentTimeMillis()
-        serviceScope.launch(Dispatchers.IO) {
-            repository.addListeningDuration(trackId, delta, playedAt)
+        scope.launch {
+            repository.addListeningDuration(trackId, delta)
+        }
+    }
+
+    private fun restorePersistedRepeatMode() {
+        mainScope.launch {
+            val persistedMode = withContext(Dispatchers.IO) {
+                repository.getAppSettings().repeatMode
+            }
+            val validMode = when (persistedMode) {
+                Player.REPEAT_MODE_OFF,
+                Player.REPEAT_MODE_ONE,
+                Player.REPEAT_MODE_ALL -> persistedMode
+                else -> Player.REPEAT_MODE_ALL
+            }
+            player?.repeatMode = validMode
+            hasRestoredRepeatMode = true
         }
     }
 
     private fun observeAppSettings() {
-        serviceScope.launch {
+        mainScope.launch {
             repository.appSettings.collect { settings ->
                 val replayGainChanged = settings.replayGainEnabled != replayGainEnabled
                 replayGainEnabled = settings.replayGainEnabled
@@ -437,8 +466,10 @@ class PlaybackService : MediaSessionService() {
             return
         }
 
-        replayGainJob = serviceScope.launch {
-            val gainDb = MediaStoreScanner.readReplayGainTrackDb(applicationContext, uri)
+        replayGainJob = mainScope.launch {
+            val gainDb = withContext(Dispatchers.IO) {
+                MediaStoreScanner.readReplayGainTrackDb(applicationContext, uri)
+            }
             activeReplayGainDb = gainDb
             recomputeReplayGainTargetVolume()
         }
@@ -455,7 +486,7 @@ class PlaybackService : MediaSessionService() {
         _runtimeInfo.update { it.copy(activeReplayGainDb = if (replayGainEnabled) db else null) }
 
         volumeEaseJob?.cancel()
-        volumeEaseJob = serviceScope.launch {
+        volumeEaseJob = mainScope.launch {
             val start = currentNormalizedVolume
             val steps = 12
             for (step in 1..steps) {
@@ -498,7 +529,7 @@ class PlaybackService : MediaSessionService() {
                         sleepTimerRemainingMs = remaining,
                     )
                 }
-                sleepTimerJob = serviceScope.launch {
+                sleepTimerJob = mainScope.launch {
                     while (isActive && sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
                         val currentP = player
                         val trackRemaining = if (currentP != null && currentP.duration > 0L) {
@@ -532,7 +563,7 @@ class PlaybackService : MediaSessionService() {
                         sleepTimerRemainingMs = option.durationMs,
                     )
                 }
-                sleepTimerJob = serviceScope.launch {
+                sleepTimerJob = mainScope.launch {
                     while (isActive) {
                         val remaining = (sleepDeadlineElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                         if (remaining <= FADE_OUT_WINDOW_MS) {
@@ -579,7 +610,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun startPeriodicPlaybackCheckpoint() {
         periodicSnapshotJob?.cancel()
-        periodicSnapshotJob = serviceScope.launch {
+        periodicSnapshotJob = mainScope.launch {
             var tickCount = 0
             while (isActive) {
                 delay(500L)
@@ -596,7 +627,7 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun persistCurrentPlaybackSnapshot() {
+    private fun persistCurrentPlaybackSnapshot(scope: CoroutineScope = ioStatsScope) {
         val currentPlayer = player ?: return
         if (currentPlayer.mediaItemCount == 0) return
         val currentId = currentPlayer.currentMediaItem?.mediaId?.toLongOrNull() ?: return
@@ -604,7 +635,7 @@ class PlaybackService : MediaSessionService() {
             currentPlayer.getMediaItemAt(idx).mediaId.toLongOrNull()
         }
         val positionMs = currentPlayer.currentPosition.coerceAtLeast(0L)
-        serviceScope.launch(Dispatchers.IO) {
+        scope.launch {
             repository.savePlaybackSnapshot(
                 lastTrackId = currentId,
                 queueTrackIds = queueIds,
@@ -629,8 +660,9 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         accumulateActiveListeningDelta()
-        flushListeningDurationOnly()
-        persistCurrentPlaybackSnapshot()
+        val finalPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        flushListeningDurationOnly(finalPersistScope)
+        persistCurrentPlaybackSnapshot(finalPersistScope)
         runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
         runCatching { unregisterReceiver(hardwareConnectReceiver) }
         sleepTimerJob?.cancel()
@@ -644,7 +676,8 @@ class PlaybackService : MediaSessionService() {
         }
         mediaSession = null
         player = null
-        serviceScope.cancel()
+        mainScope.cancel()
+        ioStatsScope.cancel()
         super.onDestroy()
     }
 
@@ -705,7 +738,7 @@ class PlaybackService : MediaSessionService() {
         private const val FADE_OUT_WINDOW_MS = 10_000L
         private const val MIN_REPLAY_GAIN_LINEAR = 0.15f
         private const val DEVICE_CALLBACK_GRACE_MS = 2_500L
-        private const val COMPLETION_THRESHOLD_RATIO = 0.95
+        private const val COMPLETION_THRESHOLD_RATIO = 0.90
 
         private val EXTERNAL_AUDIO_OUTPUT_TYPES = setOf(
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,

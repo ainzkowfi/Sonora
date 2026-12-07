@@ -19,6 +19,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
+const val DEFAULT_REPEAT_MODE_ALL = 2 // Matches Player.REPEAT_MODE_ALL
+
 @Entity(tableName = "favorite_tracks")
 data class FavoriteTrackEntity(
     @PrimaryKey val trackId: Long,
@@ -107,6 +109,7 @@ data class AppSettingsEntity(
     val replayGainEnabled: Boolean = true,
     val bluetoothAutoResumeEnabled: Boolean = false,
     val autoIgnoreSystemAudioEnabled: Boolean = true,
+    val repeatMode: Int = DEFAULT_REPEAT_MODE_ALL,
 )
 
 @Immutable
@@ -271,7 +274,6 @@ interface TrackStatsDao {
     suspend fun addListeningDuration(
         trackId: Long,
         listeningDeltaMs: Long,
-        playedAtMs: Long,
     ) {
         if (listeningDeltaMs <= 0L) return
         val current = getStatsForTrack(trackId)
@@ -279,13 +281,12 @@ interface TrackStatsDao {
             TrackPlaybackStatsEntity(
                 trackId = trackId,
                 playCount = 0,
-                lastPlayedTimestamp = playedAtMs,
+                lastPlayedTimestamp = 0L,
                 totalListeningDurationMs = listeningDeltaMs,
             )
         } else {
             current.copy(
                 totalListeningDurationMs = current.totalListeningDurationMs + listeningDeltaMs,
-                lastPlayedTimestamp = maxOf(current.lastPlayedTimestamp, playedAtMs),
             )
         }
         upsertStats(updated)
@@ -341,7 +342,7 @@ interface TrackLyricOffsetDao {
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -480,6 +481,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `repeatMode` INTEGER NOT NULL DEFAULT 2"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -493,6 +502,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_3_4,
                         MIGRATION_4_5,
                         MIGRATION_5_6,
+                        MIGRATION_6_7,
                     )
                     .build()
                     .also { instance = it }
@@ -601,8 +611,8 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         trackStatsDao.recordQualifiedPlay(trackId, playedAtMs, listeningDeltaMs)
     }
 
-    suspend fun addListeningDuration(trackId: Long, listeningDeltaMs: Long, playedAtMs: Long) {
-        trackStatsDao.addListeningDuration(trackId, listeningDeltaMs, playedAtMs)
+    suspend fun addListeningDuration(trackId: Long, listeningDeltaMs: Long) {
+        trackStatsDao.addListeningDuration(trackId, listeningDeltaMs)
     }
 
     suspend fun getPlaybackSnapshot(): PlaybackSnapshotEntity? {
@@ -642,6 +652,12 @@ class LibraryPreferencesRepository(database: AppDatabase) {
     suspend fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {
         val current = getAppSettings()
         appSettingsDao.upsertSettings(current.copy(autoIgnoreSystemAudioEnabled = enabled))
+    }
+
+    suspend fun setRepeatMode(repeatMode: Int) {
+        val current = getAppSettings()
+        if (current.repeatMode == repeatMode) return
+        appSettingsDao.upsertSettings(current.copy(repeatMode = repeatMode))
     }
 
     suspend fun setTrackLyricOffset(trackId: Long, offsetMs: Long) {

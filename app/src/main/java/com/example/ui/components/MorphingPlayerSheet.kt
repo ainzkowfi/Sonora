@@ -1,11 +1,10 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -81,10 +80,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -103,29 +103,29 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp as lerpFloat
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
 import com.example.playback.AudioSpec
 import com.example.playback.SleepTimerOption
+import com.example.ui.state.AppTab
+import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.state.RepeatModeState
 import com.example.ui.theme.ThemeTokens
 import com.styropyr0.prismal.PrismalBackdrop
-import com.styropyr0.prismal.drawPrismalGlass
-import com.styropyr0.prismal.effects.prismalBlur
-import com.styropyr0.prismal.effects.prismalLens
-import com.styropyr0.prismal.shapes.PrismalCapsule
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 enum class PlayerSheetState {
     Collapsed,
     Expanded,
 }
+
+private const val SILKY_MORPH_DAMPING = 0.88f
+private const val SILKY_MORPH_STIFFNESS = 85f
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -149,13 +149,18 @@ fun MorphingPlayerSheet(
     var showLyricOffsetBar by remember { mutableStateOf(false) }
 
     val decaySpec = rememberSplineBasedDecay<Float>()
-    val sheetSpring = remember { ThemeTokens.morphSheetSpring<Float>() }
+    val silkyMorphSpring: SpringSpec<Float> = remember {
+        spring(
+            dampingRatio = SILKY_MORPH_DAMPING,
+            stiffness = SILKY_MORPH_STIFFNESS,
+        )
+    }
     val anchoredState = remember(density) {
         AnchoredDraggableState(
             initialValue = PlayerSheetState.Collapsed,
             positionalThreshold = { totalDistance: Float -> totalDistance * 0.35f },
             velocityThreshold = { with(density) { 500.dp.toPx() } },
-            snapAnimationSpec = sheetSpring,
+            snapAnimationSpec = silkyMorphSpring,
             decayAnimationSpec = decaySpec,
         )
     }
@@ -164,11 +169,6 @@ fun MorphingPlayerSheet(
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val collapsedBottomOffset =
         navBottomPadding + ThemeTokens.NavBarHeight + ThemeTokens.BottomDockGap + 8.dp
-
-    val capsuleShape = remember { PrismalCapsule() }
-    val glassBlurPx = with(density) { 24.dp.toPx() }
-    val glassRefractionHeightPx = with(density) { 12.dp.toPx() }
-    val glassRefractionAmountPx = with(density) { 26.dp.toPx() }
 
     LaunchedEffect(state.isLyricsExpanded, activeTrack.id) {
         if (!state.isLyricsExpanded) {
@@ -238,7 +238,7 @@ fun MorphingPlayerSheet(
             label = "hero_cover_play_scale",
         )
 
-        // Mini-player horizontal swipe-to-skip (active ONLY when expandProgress == 0f)
+        // Mini-player horizontal swipe-to-skip (active ONLY when strictly collapsed)
         var miniSwipeTranslationPx by remember { mutableFloatStateOf(0f) }
         var swipeHapticFired by remember { mutableStateOf(false) }
         val swipeThresholdPx = with(density) { ThemeTokens.MiniPlayerSwipeThreshold.toPx() }
@@ -249,16 +249,13 @@ fun MorphingPlayerSheet(
         )
         val isStrictlyCollapsed = progress <= 0.01f
 
-        // --- Container Geometry Interpolation (0f floating squircle -> 1f edge-to-edge full screen) ---
-        val collapsedWidth = (totalWidth - ThemeTokens.MiniPlayerHorizontalMargin * 2).coerceAtLeast(200.dp)
-        val containerWidth = lerp(collapsedWidth, totalWidth, progress)
+        // --- Full-Width Rectangle Geometry (0.dp margins, 0.dp corners -> zero corner/shadow glitch) ---
         val containerHeight = lerp(ThemeTokens.MiniPlayerHeight, totalHeight, progress)
         val bottomOffset = lerp(collapsedBottomOffset, 0.dp, progress)
-        val containerCornerRadius = lerp(ThemeTokens.MiniPlayerCornerRadius, 0.dp, progress)
 
         // --- Opacity Curves ---
         val miniControlsAlpha = (1f - progress / 0.25f).coerceIn(0f, 1f)
-        val miniGlassAlpha = (1f - progress * 2.2f).coerceIn(0f, 1f)
+        val miniBarSurfaceAlpha = (1f - progress * 2.2f).coerceIn(0f, 1f)
         val ambientAlpha = (progress * 1.8f).coerceIn(0f, 1f)
         val fullControlsAlpha = ((progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
         val fullControlsScale = 0.94f + 0.06f * fullControlsAlpha
@@ -266,7 +263,6 @@ fun MorphingPlayerSheet(
         // --- Shared Coordinate Target Positions (Hero vs Docked Lyrics vs Collapsed Mini) ---
         val topHandleBottomY = statusTopPadding + 32.dp
         val bottomNavSafePad = navBottomPadding + 14.dp
-        // Lower stack: Metadata Pill (~28dp) + gaps + Scrubber (~52dp) + 5-Transport (~72dp) + 3-Utility (~48dp)
         val lowerStackHeight = 242.dp
         val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - 66.dp)
             .coerceAtLeast(topHandleBottomY + 210.dp)
@@ -288,17 +284,17 @@ fun MorphingPlayerSheet(
 
         // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics)
         val miniCoverSize = 48.dp
-        val miniCoverX = 10.dp
+        val miniCoverX = 16.dp
         val miniCoverY = (ThemeTokens.MiniPlayerHeight - miniCoverSize) / 2f
         val coverSize = lerp(miniCoverSize, expandedCoverSize, progress)
         val coverX = lerp(miniCoverX, expandedCoverX, progress)
         val coverY = lerp(miniCoverY, expandedCoverY, progress)
         val coverCornerRadius = lerp(8.dp, expandedCoverRadius, progress)
 
-        // Title & Artist Interpolated Coordinates
-        val miniTitleX = miniCoverX + miniCoverSize + 12.dp // 70.dp
+        // Title & Artist/Album Interpolated Coordinates
+        val miniTitleX = miniCoverX + miniCoverSize + 12.dp // 76.dp
         val miniTitleY = (ThemeTokens.MiniPlayerHeight - 40.dp) / 2f
-        val miniTitleWidth = (collapsedWidth - miniTitleX - 104.dp).coerceAtLeast(96.dp)
+        val miniTitleWidth = (totalWidth - miniTitleX - 110.dp).coerceAtLeast(96.dp)
 
         val heroTitleX = 24.dp
         val heroTitleWidth = (totalWidth - 48.dp - 48.dp).coerceAtLeast(140.dp) // room for Favorite heart
@@ -316,14 +312,14 @@ fun MorphingPlayerSheet(
         val isFavorite = activeTrack.id in state.favoriteTrackIds
         val swipeDeltaDp = with(density) { (animatedMiniSwipe * (1f - progress)).toDp() }
 
-        // ONE Unified Morphing Container (NO swapping between collapsed/expanded containers)
+        // ONE Unified Morphing Rectangle Container (0.dp margins, 0.dp radius)
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .offset { IntOffset(0, -with(density) { bottomOffset.roundToPx() }) }
-                .width(containerWidth)
+                .fillMaxWidth()
                 .height(containerHeight)
-                .clip(RoundedCornerShape(containerCornerRadius))
+                .clip(RectangleShape)
                 .anchoredDraggable(
                     state = anchoredState,
                     orientation = Orientation.Vertical,
@@ -372,7 +368,7 @@ fun MorphingPlayerSheet(
                 }
                 .testTag(if (progress > 0.5f) "full_player_screen" else "mini_player_bar"),
         ) {
-            // Layer 0: Solid OLED base fading in rapidly as sheet lifts so Library doesn't bleed through
+            // Layer 0: Solid OLED base fading in rapidly as sheet lifts so Library never bleeds through
             if (ambientAlpha > 0.01f) {
                 Box(
                     modifier = Modifier
@@ -382,7 +378,7 @@ fun MorphingPlayerSheet(
                 )
             }
 
-            // Layer 1: Live 120Hz Cover-Art MovingAmbientBackground + adaptive 0.52f dark readability scrim
+            // Layer 1: Live 120Hz Cover-Art MovingAmbientBackground (blur isolated INSIDE MovingAmbientBackground ONLY) + readability scrim
             if (ambientAlpha > 0.01f) {
                 Box(
                     modifier = Modifier
@@ -402,40 +398,40 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 2: Mini-Player Frosted PrismalAGSL Glass Squircle Surface (fades out cleanly as ambient emerges)
-            if (miniGlassAlpha > 0.01f) {
+            // Layer 2: Edge-to-Edge Rectangle Mini-Player Surface with single clean top hairline/shadow
+            if (miniBarSurfaceAlpha > 0.01f) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { alpha = miniGlassAlpha }
-                        .then(
-                            if (backdrop != null) {
-                                Modifier.drawPrismalGlass(
-                                    backdrop = backdrop,
-                                    shape = { capsuleShape },
-                                    effects = {
-                                        prismalBlur(glassBlurPx)
-                                        prismalLens(
-                                            refractionHeight = glassRefractionHeightPx,
-                                            refractionAmount = glassRefractionAmountPx,
-                                            depthEffect = true,
-                                            chromaticAberration = 0.015f,
-                                        )
-                                    },
-                                    onDrawSurface = {
-                                        drawRect(Color(0x9E161618))
-                                    },
+                        .graphicsLayer { alpha = miniBarSurfaceAlpha }
+                        .background(Color(0xEE141416)),
+                ) {
+                    // Subtle soft upward shadow edge & single crisp hairline at top
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 0.36f),
+                                        Color.Transparent,
+                                    )
                                 )
-                            } else {
-                                Modifier.background(Color(0xD2161618))
-                            }
-                        )
-                        .border(
-                            width = 0.6.dp,
-                            color = Color.White.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(containerCornerRadius),
-                        ),
-                )
+                            ),
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        thickness = 0.5.dp,
+                        color = Color.White.copy(alpha = 0.14f),
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        thickness = 0.5.dp,
+                        color = Color.White.copy(alpha = 0.08f),
+                    )
+                }
             }
 
             // Layer 3: Full-Screen Chrome & Controls (fade/scale in 0.65f..1.0f)
@@ -750,7 +746,8 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 4: SINGLE Shared Cover Art Image gliding continuously along X/Y diagonal trajectory
+            // Layer 4: Unblurred Foreground Cover Art Sibling Layer above Background & Scrim
+            // Decodes at high resolution (1024px) so diagonal morph from 48dp -> 310dp stays 100% razor-sharp
             val effectiveCoverScale = 1f + (playScale - 1f) * progress * (1f - lyricsFraction)
             Box(
                 modifier = Modifier
@@ -759,28 +756,16 @@ fun MorphingPlayerSheet(
                     .graphicsLayer {
                         scaleX = effectiveCoverScale
                         scaleY = effectiveCoverScale
-                    }
-                    .shadow(
-                        elevation = (24f * progress * (1f - lyricsFraction)).dp,
-                        shape = RoundedCornerShape(coverCornerRadius),
-                        ambientColor = Color.Black.copy(alpha = 0.65f),
-                        spotColor = Color.Black.copy(alpha = 0.78f),
-                    ),
+                    },
             ) {
-                CoverArtBox(
+                CrispForegroundCoverArt(
                     track = activeTrack,
-                    size = coverSize,
+                    displaySize = coverSize,
                     cornerRadius = coverCornerRadius,
-                    fillParent = true,
                 )
             }
 
-            // Layer 5: SINGLE Shared Title & Artist Block gliding smoothly from Mini Slot -> Hero -> Lyrics Header
-            val artistSubtitle = if (progress > 0.55f && !state.isLyricsExpanded) {
-                "${activeTrack.artist} — ${activeTrack.album}"
-            } else {
-                activeTrack.artist
-            }
+            // Layer 5: SINGLE Shared Title & Interactive Artist / Album Block
             Column(
                 modifier = Modifier
                     .offset(x = titleX + swipeDeltaDp, y = titleY)
@@ -794,14 +779,70 @@ fun MorphingPlayerSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = artistSubtitle,
-                    color = ThemeTokens.TextSecondary,
-                    fontSize = subtitleFontSp.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+
+                if (progress > 0.55f && !state.isLyricsExpanded) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = activeTrack.artist,
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = subtitleFontSp.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .tactilePress {
+                                    scope.launch {
+                                        anchoredState.animateTo(PlayerSheetState.Collapsed)
+                                    }
+                                    callbacks.onSelectTab(AppTab.LIBRARY)
+                                    callbacks.onSelectLibrarySubTab(LibrarySubTab.ARTISTS)
+                                    callbacks.onOpenArtist(activeTrack.artist)
+                                }
+                                .testTag("player_artist_link"),
+                        )
+                        if (activeTrack.album.isNotBlank()) {
+                            Text(
+                                text = " — ",
+                                color = ThemeTokens.TextSecondary.copy(alpha = 0.7f),
+                                fontSize = subtitleFontSp.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = activeTrack.album,
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = subtitleFontSp.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .tactilePress {
+                                        scope.launch {
+                                            anchoredState.animateTo(PlayerSheetState.Collapsed)
+                                        }
+                                        callbacks.onSelectTab(AppTab.LIBRARY)
+                                        callbacks.onSelectLibrarySubTab(LibrarySubTab.ALBUMS)
+                                        callbacks.onOpenAlbum(activeTrack.album)
+                                    }
+                                    .testTag("player_album_link"),
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = activeTrack.artist,
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = subtitleFontSp.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             // Layer 6: Mini-Player Right-Side Buttons (fade out smoothly 0f..0.25f)
@@ -810,7 +851,7 @@ fun MorphingPlayerSheet(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .height(ThemeTokens.MiniPlayerHeight)
-                        .padding(end = 6.dp)
+                        .padding(end = 10.dp)
                         .graphicsLayer { alpha = miniControlsAlpha },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -893,6 +934,48 @@ fun MorphingPlayerSheet(
                     callbacks.setSleepTimer(option)
                     showSleepTimerSheet = false
                 },
+            )
+        }
+    }
+}
+
+@Composable
+private fun CrispForegroundCoverArt(
+    track: AudioTrack,
+    displaySize: Dp,
+    cornerRadius: Dp,
+) {
+    val context = LocalContext.current
+    var loadFailed by remember(track.artworkUri) { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(ThemeTokens.ElevatedSurface),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (loadFailed) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = ThemeTokens.TextSecondary,
+                modifier = Modifier.size((displaySize * 0.42f).coerceIn(18.dp, 84.dp)),
+            )
+        } else {
+            AsyncImage(
+                model = remember(track.artworkUri) {
+                    ImageRequest.Builder(context)
+                        .data(track.artworkUri)
+                        .size(1024)
+                        .crossfade(false)
+                        .build()
+                },
+                contentDescription = "${track.album} cover art",
+                contentScale = ContentScale.Crop,
+                onSuccess = { loadFailed = false },
+                onError = { loadFailed = true },
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
@@ -1018,46 +1101,43 @@ private fun SpecDetailDivider() {
 }
 
 @Composable
-private fun CoverArtBox(
+private fun SmallQueueCoverArt(
     track: AudioTrack,
     size: Dp,
     cornerRadius: Dp,
-    fillParent: Boolean = false,
 ) {
     val context = LocalContext.current
-    val sizeMod = if (fillParent) Modifier.fillMaxSize() else Modifier.size(size)
+    var loadFailed by remember(track.artworkUri) { mutableStateOf(false) }
+
     Box(
-        modifier = sizeMod
+        modifier = Modifier
+            .size(size)
             .clip(RoundedCornerShape(cornerRadius))
             .background(ThemeTokens.ElevatedSurface),
         contentAlignment = Alignment.Center,
     ) {
-        SubcomposeAsyncImage(
-            model = remember(track.artworkUri) {
-                ImageRequest.Builder(context)
-                    .data(track.artworkUri)
-                    .crossfade(true)
-                    .build()
-            },
-            contentDescription = "${track.album} cover art",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-            error = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(ThemeTokens.ElevatedSurfaceSecondary),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MusicNote,
-                        contentDescription = null,
-                        tint = ThemeTokens.TextSecondary,
-                        modifier = Modifier.size((size * 0.42f).coerceIn(18.dp, 84.dp)),
-                    )
-                }
-            },
-        )
+        if (loadFailed) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = ThemeTokens.TextSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        } else {
+            AsyncImage(
+                model = remember(track.artworkUri) {
+                    ImageRequest.Builder(context)
+                        .data(track.artworkUri)
+                        .crossfade(true)
+                        .build()
+                },
+                contentDescription = "${track.album} cover art",
+                contentScale = ContentScale.Crop,
+                onSuccess = { loadFailed = false },
+                onError = { loadFailed = true },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }
 
@@ -1272,7 +1352,7 @@ private fun QueueAndModesSheet(
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CoverArtBox(
+                    SmallQueueCoverArt(
                         track = track,
                         size = 42.dp,
                         cornerRadius = ThemeTokens.ThumbCornerRadius,

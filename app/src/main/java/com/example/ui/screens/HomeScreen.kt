@@ -20,11 +20,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -45,9 +47,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.ui.components.AnimatedEqualizerBars
+import com.example.ui.components.tactilePress
 import com.example.ui.state.FavoriteArtistSummary
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
@@ -93,13 +97,13 @@ fun HomeScreen(
             }
         }
 
-        // Summary Tiles
+        // KPI Summary Row: Total Songs | Listening Time | Liked Songs
         item(key = "summary_tiles") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 StatSummaryTile(
                     icon = Icons.Rounded.LibraryMusic,
@@ -113,13 +117,51 @@ fun HomeScreen(
                     value = formatListeningDuration(stats.totalListeningDurationMs),
                     modifier = Modifier.weight(1f),
                 )
+                StatSummaryTile(
+                    icon = Icons.Filled.Favorite,
+                    label = "Liked Songs",
+                    value = stats.likedSongsCount.toString(),
+                    modifier = Modifier.weight(1f),
+                )
             }
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
         }
 
-        // Favorite Artist Highlight
+        // Spotlights: Favorite Song + Favorite Artist
+        if (stats.favoriteTrack != null || stats.favoriteArtist != null) {
+            item(key = "spotlights_header") {
+                Text(
+                    text = "Spotlights",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(
+                        horizontal = ThemeTokens.ScreenHorizontalPadding,
+                        vertical = 6.dp,
+                    ),
+                )
+            }
+        }
+
+        stats.favoriteTrack?.let { favTrack ->
+            item(key = "favorite_song_spotlight") {
+                val quickQueue = remember(favTrack.track.id, stats.mostPlayedTracks, state.tracks) {
+                    val base = stats.mostPlayedTracks.map { it.track }.ifEmpty { state.tracks }
+                    if (base.any { it.id == favTrack.track.id }) base else listOf(favTrack.track) + base
+                }
+                FavoriteSongCard(
+                    summary = favTrack,
+                    onClick = { callbacks.onPlayTrack(favTrack.track, quickQueue) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+        }
+
         stats.favoriteArtist?.let { favArtist ->
-            item(key = "favorite_artist") {
+            item(key = "favorite_artist_spotlight") {
                 FavoriteArtistCard(
                     summary = favArtist,
                     onClick = {
@@ -134,16 +176,21 @@ fun HomeScreen(
                         .fillMaxWidth()
                         .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
                 )
-                Spacer(modifier = Modifier.height(22.dp))
             }
         }
 
-        if (stats.mostPlayedTracks.isEmpty() && stats.recentlyPlayedTracks.isEmpty()) {
+        if (stats.favoriteTrack != null || stats.favoriteArtist != null) {
+            item(key = "spotlights_spacer") {
+                Spacer(modifier = Modifier.height(18.dp))
+            }
+        }
+
+        if (stats.favoriteTrack == null && stats.mostPlayedTracks.isEmpty() && stats.recentlyPlayedTracks.isEmpty()) {
             item(key = "empty_stats_hint") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 28.dp)
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 20.dp)
                         .clip(RoundedCornerShape(18.dp))
                         .background(ThemeTokens.ElevatedSurface)
                         .padding(24.dp),
@@ -164,7 +211,7 @@ fun HomeScreen(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = "Play any track for longer than 15 seconds to track your top songs, favorite artist, and listening time.",
+                        text = "Play songs through or heart your favorites to unlock your top tracks, favorite artist, and listening time.",
                         color = ThemeTokens.TextSecondary,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
@@ -249,29 +296,123 @@ private fun StatSummaryTile(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .background(ThemeTokens.ElevatedSurface)
-            .padding(16.dp),
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = ThemeTokens.CrimsonAccent,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(20.dp),
         )
         Text(
             text = value,
             color = ThemeTokens.TextPrimary,
-            fontSize = 24.sp,
+            fontSize = 21.sp,
             fontWeight = FontWeight.Bold,
             style = TextStyle(fontFeatureSettings = "tnum"),
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = label,
             color = ThemeTokens.TextSecondary,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+private fun FavoriteSongCard(
+    summary: TrackPlaySummary,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val track = summary.track
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(ThemeTokens.ElevatedSurface)
+            .tactilePress(onClick = onClick)
+            .padding(14.dp)
+            .testTag("home_favorite_song_card"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(58.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThemeTokens.ElevatedSurfaceSecondary),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = remember(track.artworkUri) {
+                    ImageRequest.Builder(context)
+                        .data(track.artworkUri)
+                        .size(256)
+                        .crossfade(true)
+                        .build()
+                },
+                contentDescription = "${track.title} cover art",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        Spacer(modifier = Modifier.width(14.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "FAVORITE SONG",
+                color = ThemeTokens.CrimsonAccent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+            )
+            Text(
+                text = track.title,
+                color = ThemeTokens.TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val statMeta = if (summary.playCount > 0) {
+                val unit = if (summary.playCount == 1) "play" else "plays"
+                "${track.artist} • ${summary.playCount} $unit"
+            } else {
+                "${track.artist} • Liked Track"
+            }
+            Text(
+                text = statMeta,
+                color = ThemeTokens.TextSecondary,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .background(ThemeTokens.CrimsonAccent.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = "Play ${track.title}",
+                tint = ThemeTokens.CrimsonAccent,
+                modifier = Modifier.size(20.dp),
+            )
+        }
     }
 }
 
@@ -286,12 +427,9 @@ private fun FavoriteArtistCard(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .background(ThemeTokens.ElevatedSurface)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(14.dp),
+            .tactilePress(onClick = onClick)
+            .padding(14.dp)
+            .testTag("home_favorite_artist_card"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -344,7 +482,7 @@ private fun FavoriteArtistCard(
             Text(
                 text = summary.artistName,
                 color = ThemeTokens.TextPrimary,
-                fontSize = 19.sp,
+                fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

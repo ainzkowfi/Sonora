@@ -227,7 +227,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         state.allDeviceFolders
                     }
                     val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, visibleTracks)
-                    val homeStats = buildHomeStats(visibleTracks, statsMap)
+                    val homeStats = buildHomeStats(
+                        tracks = visibleTracks,
+                        statsById = statsMap,
+                        favoriteTrackIds = bundle.favorites,
+                    )
                     val activeTrackId = state.currentTrack?.id
                     val activeOffset = if (activeTrackId != null) {
                         bundle.lyricOffsets[activeTrackId] ?: 0L
@@ -332,7 +336,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
             _uiState.update { state ->
                 val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, visibleTracks)
-                val homeStats = buildHomeStats(visibleTracks, statsMap)
+                val homeStats = buildHomeStats(
+                    tracks = visibleTracks,
+                    statsById = statsMap,
+                    favoriteTrackIds = state.favoriteTrackIds,
+                )
                 recomputeFilteredCollections(
                     state.copy(
                         isScanning = false,
@@ -574,7 +582,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             val remainingTracks = state.tracks.filterNot { it.id == trackId }
             val remainingFolders = MediaStoreScanner.buildFoldersFromTracks(remainingTracks)
             val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, remainingTracks)
-            val homeStats = buildHomeStats(remainingTracks, statsMap)
+            val homeStats = buildHomeStats(
+                tracks = remainingTracks,
+                statsById = statsMap,
+                favoriteTrackIds = state.favoriteTrackIds,
+            )
             recomputeFilteredCollections(
                 state.copy(
                     tracks = remainingTracks,
@@ -1051,9 +1063,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private fun buildHomeStats(
         tracks: List<AudioTrack>,
         statsById: Map<Long, TrackPlaybackStatsEntity>,
+        favoriteTrackIds: Set<Long>,
     ): HomeStats {
         val trackById = tracks.associateBy { it.id }
         val totalListeningMs = statsById.values.sumOf { it.totalListeningDurationMs }
+        val likedSongsCount = tracks.count { it.id in favoriteTrackIds }
 
         val trackSummaries = statsById.values.mapNotNull { stat ->
             val track = trackById[stat.trackId] ?: return@mapNotNull null
@@ -1070,6 +1084,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             .sortedWith(
                 compareByDescending<TrackPlaySummary> { it.playCount }
                     .thenByDescending { it.totalListeningDurationMs }
+                    .thenByDescending { it.lastPlayedTimestamp }
             )
             .take(5)
 
@@ -1077,6 +1092,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             .filter { it.lastPlayedTimestamp > 0L }
             .sortedByDescending { it.lastPlayedTimestamp }
             .take(8)
+
+        val favoriteTrack = mostPlayed.firstOrNull()
+            ?: favoriteTrackIds.firstNotNullOfOrNull { favId ->
+                val track = trackById[favId] ?: return@firstNotNullOfOrNull null
+                val stat = statsById[favId]
+                TrackPlaySummary(
+                    track = track,
+                    playCount = stat?.playCount ?: 0,
+                    lastPlayedTimestamp = stat?.lastPlayedTimestamp ?: 0L,
+                    totalListeningDurationMs = stat?.totalListeningDurationMs ?: 0L,
+                )
+            }
 
         val favoriteArtist = trackSummaries
             .filter { it.playCount > 0 || it.totalListeningDurationMs > 0L }
@@ -1098,6 +1125,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         return HomeStats(
             totalTracks = tracks.size,
             totalListeningDurationMs = totalListeningMs,
+            likedSongsCount = likedSongsCount,
+            favoriteTrack = favoriteTrack,
             favoriteArtist = favoriteArtist,
             mostPlayedTracks = mostPlayed,
             recentlyPlayedTracks = recentlyPlayed,
@@ -1110,6 +1139,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             .setArtist(artist)
             .setAlbumTitle(album)
             .setArtworkUri(artworkUri)
+            .setDurationMs(durationMs.takeIf { it > 0L })
             .build()
 
         return MediaItem.Builder()
