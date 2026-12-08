@@ -75,6 +75,7 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -279,19 +280,19 @@ fun MorphingPlayerSheet(
         val fullControlsAlpha = ((progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
         val fullControlsScale = 0.95f + 0.05f * fullControlsAlpha
 
-        // --- Shared Coordinate Target Positions (Hero vs Docked Lyrics vs Collapsed Mini) ---
-        val topHandleBottomY = statusTopPadding + 30.dp
-        val bottomNavSafePad = navBottomPadding + 14.dp
-        val lowerStackHeight = 198.dp
-        val expandedTitleRowHeight = 54.dp
+        // --- Shared Coordinate Target Positions (2 / 4 / 8 / 16 / 32 dp Grid) ---
+        val topHandleBottomY = statusTopPadding + 8.dp + 4.dp
+        val heroTopY = topHandleBottomY + 32.dp
+        val bottomNavSafePad = navBottomPadding + 16.dp
+        val lowerStackHeight = 240.dp // 16dp + 40dp scrubber + 32dp + 72dp transport + 32dp + 48dp utilities
+        val expandedTitleRowHeight = 52.dp
         val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - expandedTitleRowHeight)
-            .coerceAtLeast(topHandleBottomY + 230.dp)
+            .coerceAtLeast(heroTopY + 160.dp + 32.dp)
 
-        val availableHeroVertical = (expandedTitleY - topHandleBottomY - 26.dp).coerceAtLeast(180.dp)
+        val availableHeroVertical = (expandedTitleY - heroTopY - 32.dp).coerceAtLeast(160.dp)
         val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
         val heroTargetX = (totalWidth - heroTargetSize) / 2f
-        val heroTargetY = topHandleBottomY + ((expandedTitleY - topHandleBottomY - heroTargetSize) / 2f)
-            .coerceAtLeast(6.dp)
+        val heroTargetY = heroTopY + ((availableHeroVertical - heroTargetSize) / 2f).coerceAtLeast(0.dp)
 
         val lyricsCoverSize = ThemeTokens.DockedLyricsCoverSize // 44.dp
         val lyricsCoverX = 24.dp
@@ -300,7 +301,7 @@ fun MorphingPlayerSheet(
         val expandedCoverSize = lerp(heroTargetSize, lyricsCoverSize, lyricsFraction)
         val expandedCoverX = lerp(heroTargetX, lyricsCoverX, lyricsFraction)
         val expandedCoverY = lerp(heroTargetY, lyricsCoverY, lyricsFraction)
-        val expandedCoverRadius = lerp(20.dp, 8.dp, lyricsFraction)
+        val expandedCoverRadius = lerp(16.dp, 8.dp, lyricsFraction)
 
         // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics)
         val miniCoverSize = 48.dp
@@ -317,9 +318,9 @@ fun MorphingPlayerSheet(
         val miniTitleWidth = (totalWidth - miniTitleX - 110.dp).coerceAtLeast(96.dp)
 
         val heroTitleX = 24.dp
-        val heroTitleWidth = (totalWidth - 48.dp - 56.dp).coerceAtLeast(140.dp)
+        val heroTitleWidth = (totalWidth - 48.dp - 40.dp - 16.dp).coerceAtLeast(140.dp)
         val lyricsTitleX = lyricsCoverX + lyricsCoverSize + 12.dp
-        val lyricsTitleY = topHandleBottomY + 10.dp
+        val lyricsTitleY = topHandleBottomY + 8.dp
         val lyricsTitleWidth = (totalWidth - lyricsTitleX - 24.dp - 64.dp).coerceAtLeast(120.dp)
 
         val titleX = lerp(miniTitleX, lerp(heroTitleX, lyricsTitleX, lyricsFraction), progress)
@@ -471,13 +472,13 @@ fun MorphingPlayerSheet(
                             alpha = fullControlsAlpha
                         },
                 ) {
-                    // Subtle Top Drag-Handle Pill
+                    // Subtle Top Drag-Handle Pill (32dp x 4dp, 8dp below statusBarsPadding)
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = statusTopPadding + 10.dp)
-                            .width(36.dp)
-                            .height(5.dp)
+                            .padding(top = statusTopPadding + 8.dp)
+                            .width(32.dp)
+                            .height(4.dp)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.36f))
                             .testTag("player_drag_handle"),
@@ -494,7 +495,7 @@ fun MorphingPlayerSheet(
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .padding(top = topHandleBottomY + 12.dp, end = 24.dp),
+                                .padding(top = topHandleBottomY + 16.dp, end = 24.dp),
                         ) {
                             Text(
                                 text = offsetButtonText,
@@ -533,8 +534,8 @@ fun MorphingPlayerSheet(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(
-                                top = topHandleBottomY + 62.dp,
-                                bottom = bottomNavSafePad + 186.dp,
+                                top = topHandleBottomY + 68.dp,
+                                bottom = bottomNavSafePad + 240.dp,
                                 start = 24.dp,
                                 end = 24.dp,
                             ),
@@ -553,13 +554,13 @@ fun MorphingPlayerSheet(
                         )
                     }
 
-                    // Bottom Controls Column: Favorite Heart + Thicker Scrubber + 5 Transport + 3 Icon Utility
+                    // Bottom Controls Column: Title/Heart Row + 16dp + Scrubber + 32dp + Transport + 32dp + Utilities + 16dp bottom
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .padding(horizontal = 24.dp, vertical = 14.dp)
+                            .padding(start = 24.dp, end = 24.dp, bottom = 16.dp)
                             .graphicsLayer {
                                 scaleX = fullControlsScale
                                 scaleY = fullControlsScale
@@ -569,9 +570,9 @@ fun MorphingPlayerSheet(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(54.dp),
+                                    .height(expandedTitleRowHeight),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.End,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
                                 Spacer(modifier = Modifier.weight(1f))
                                 AnimatedFavoriteHeartButton(
@@ -587,10 +588,10 @@ fun MorphingPlayerSheet(
                                     modifier = Modifier.testTag("full_player_favorite_button"),
                                 )
                             }
-                            Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(16.dp))
                         }
 
-                        // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with track-transition sweep
+                        // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with 8.dp timestamp gap
                         FrameSyncedScrubber(
                             trackId = activeTrack.id,
                             durationMs = state.durationMs,
@@ -599,7 +600,7 @@ fun MorphingPlayerSheet(
                             onSeekTo = callbacks::onSeekTo,
                         )
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(32.dp))
 
                         // 5-Button Transport Row: [Shuffle] — [Previous] — [Morphing Play/Pause] — [Next] — [Repeat]
                         val repeatActive = state.repeatMode != RepeatModeState.OFF
@@ -696,12 +697,14 @@ fun MorphingPlayerSheet(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(32.dp))
 
                         // 3 Equal Icon-Only Utility Buttons: [Lyrics] | [Sleep Timer] | [Queue]
                         val sleepActive = state.sleepTimerOption != SleepTimerOption.OFF
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(
@@ -865,15 +868,16 @@ fun MorphingPlayerSheet(
                     label = "track_title_sequential_fade",
                 ) { renderedTransition ->
                     val renderedTrack = renderedTransition.track
+                    val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.Center,
+                        verticalArrangement = Arrangement.spacedBy(if (isTitleInteractive) 4.dp else 2.dp),
                     ) {
-                        val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded
                         Text(
                             text = renderedTrack.title,
                             color = ThemeTokens.TextPrimary,
                             fontSize = titleFontSp.sp,
+                            lineHeight = if (isTitleInteractive) 26.sp else 18.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1194,45 +1198,48 @@ private fun AnimatedFavoriteHeartButton(
         }
     }
 
-    Box(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .tactilePress(onClick = onClick),
-        contentAlignment = Alignment.Center,
+    IconButton(
+        onClick = onClick,
+        modifier = modifier.size(40.dp),
     ) {
-        if (showParticles) {
-            val pt = particleAnim.value
-            Canvas(modifier = Modifier.size(48.dp)) {
-                val center = Offset(size.width / 2f, size.height / 2f)
-                val maxR = size.minDimension * 0.46f
-                val alpha = (1f - pt).coerceIn(0f, 1f)
-                for (i in 0 until 8) {
-                    val angle = (i * 45.0) * (PI / 180.0)
-                    val dist = maxR * (0.28f + 0.72f * pt)
-                    drawCircle(
-                        color = if (i % 2 == 0) ThemeTokens.CrimsonAccent.copy(alpha = alpha)
-                        else Color.White.copy(alpha = alpha),
-                        radius = 2.6.dp.toPx() * (1f - pt * 0.6f),
-                        center = Offset(
-                            x = center.x + (cos(angle) * dist).toFloat(),
-                            y = center.y + (sin(angle) * dist).toFloat(),
-                        ),
-                    )
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (showParticles) {
+                val pt = particleAnim.value
+                Canvas(modifier = Modifier.size(40.dp)) {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val maxR = size.minDimension * 0.46f
+                    val alpha = (1f - pt).coerceIn(0f, 1f)
+                    for (i in 0 until 8) {
+                        val angle = (i * 45.0) * (PI / 180.0)
+                        val dist = maxR * (0.28f + 0.72f * pt)
+                        drawCircle(
+                            color = if (i % 2 == 0) ThemeTokens.CrimsonAccent.copy(alpha = alpha)
+                            else Color.White.copy(alpha = alpha),
+                            radius = 2.6.dp.toPx() * (1f - pt * 0.6f),
+                            center = Offset(
+                                x = center.x + (cos(angle) * dist).toFloat(),
+                                y = center.y + (sin(angle) * dist).toFloat(),
+                            ),
+                        )
+                    }
                 }
             }
-        }
 
-        Icon(
-            imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-            contentDescription = if (isFavorite) "Remove favorite" else "Add favorite",
-            tint = if (isFavorite) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-            modifier = Modifier
-                .size(24.dp)
-                .graphicsLayer {
-                    scaleX = heartScaleAnim.value
-                    scaleY = heartScaleAnim.value
-                },
-        )
+            Icon(
+                imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                contentDescription = if (isFavorite) "Remove favorite" else "Add favorite",
+                tint = if (isFavorite) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                modifier = Modifier
+                    .size(24.dp)
+                    .graphicsLayer {
+                        scaleX = heartScaleAnim.value
+                        scaleY = heartScaleAnim.value
+                    },
+            )
+        }
     }
 }
 
@@ -1332,7 +1339,7 @@ private fun FrameSyncedScrubber(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
+                .height(16.dp)
                 .onSizeChanged { trackWidthPx = it.width.toFloat().coerceAtLeast(1f) }
                 .pointerInput(safeDuration) {
                     detectTapGestures { offset ->
@@ -1382,14 +1389,20 @@ private fun FrameSyncedScrubber(
             )
         }
 
+        Spacer(modifier = Modifier.height(8.dp))
+
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = formatTimestamp(displayPosMs),
                 color = ThemeTokens.TextSecondary,
                 fontSize = 12.sp,
+                lineHeight = 16.sp,
                 style = TextStyle(fontFeatureSettings = "tnum"),
             )
             val remainingMs = (durationMs - displayPosMs).coerceAtLeast(0L)
@@ -1397,6 +1410,7 @@ private fun FrameSyncedScrubber(
                 text = "-${formatTimestamp(remainingMs)}",
                 color = ThemeTokens.TextSecondary,
                 fontSize = 12.sp,
+                lineHeight = 16.sp,
                 style = TextStyle(fontFeatureSettings = "tnum"),
             )
         }

@@ -2,11 +2,11 @@ package com.example.playback
 
 import android.content.Context
 import android.content.Intent
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.EnvironmentalReverb
 import android.media.audiofx.Equalizer
-import android.media.audiofx.Virtualizer
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
@@ -49,12 +49,9 @@ data class EqState(
     val selectedPresetIndex: Int? = null,
     val preampGainDb: Float = 0f,
     val autoHeadroomCompensationDb: Float = 0f,
-    val limiterEnabled: Boolean = true,
     val dynamicsSupported: Boolean = false,
     val bassBoostSupported: Boolean = false,
     val bassBoostStrength: Short = 0,
-    val stereoExpandSupported: Boolean = false,
-    val stereoExpandStrength: Float = 0f,
     val channelBalance: Float = 0f,
     val reverbSupported: Boolean = false,
     val reverbMix: Float = 0f,
@@ -65,20 +62,19 @@ data class EqState(
 )
 
 @OptIn(UnstableApi::class)
-@Suppress("DEPRECATION")
 class AudioEffectsManager private constructor() {
 
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
-    private var virtualizer: Virtualizer? = null
     private var environmentalReverb: EnvironmentalReverb? = null
     private var dynamicsProcessing: DynamicsProcessing? = null
 
     private var toggleTransitionJob: Job? = null
     private var volumeDuckCallback: ((Float) -> Unit)? = null
     private var auxEffectCallback: ((AuxEffectInfo) -> Unit)? = null
+    private var reverbCreationFailed: Boolean = false
 
     private val _state = MutableStateFlow(EqState())
     val state: StateFlow<EqState> = _state.asStateFlow()
@@ -100,7 +96,7 @@ class AudioEffectsManager private constructor() {
     private fun buildCurrentAuxEffectInfo(s: EqState): AuxEffectInfo {
         val reverb = environmentalReverb
         val activeMix = if (s.directBypassEnabled) 0f else s.reverbMix.coerceIn(0f, 1f)
-        return if (reverb != null && activeMix > 0.005f) {
+        return if (reverb != null && activeMix > 0f) {
             AuxEffectInfo(reverb.id, activeMix)
         } else {
             AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f)
@@ -116,12 +112,12 @@ class AudioEffectsManager private constructor() {
         }
 
         val prev = _state.value
-        releaseEffectsOnly()
+        val existingReverb = environmentalReverb
+        releaseSessionEffectsOnly()
 
         var newEq: Equalizer? = null
         var newBass: BassBoost? = null
-        var newVirt: Virtualizer? = null
-        var newReverb: EnvironmentalReverb? = null
+        val newReverb: EnvironmentalReverb? = existingReverb
         var newDp: DynamicsProcessing? = null
 
         val dspActive = !prev.directBypassEnabled
@@ -143,22 +139,6 @@ class AudioEffectsManager private constructor() {
         }
 
         runCatching {
-            newVirt = Virtualizer(0, sessionId).apply {
-                val activeVirt = if (dspActive) (prev.stereoExpandStrength.coerceIn(0f, 1f) * 1000f).roundToInt().toShort() else 0
-                if (strengthSupported) {
-                    setStrength(activeVirt)
-                }
-                enabled = dspActive && activeVirt > 0
-            }
-        }
-
-        newReverb = runCatching {
-            EnvironmentalReverb(0, sessionId)
-        }.getOrNull() ?: runCatching {
-            EnvironmentalReverb(0, 0)
-        }.getOrNull()
-
-        runCatching {
             val cfg = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2,
@@ -175,7 +155,7 @@ class AudioEffectsManager private constructor() {
                 .setLimiterAllChannelsTo(
                     DynamicsProcessing.Limiter(
                         true,
-                        dspActive && prev.limiterEnabled,
+                        dspActive,
                         0,
                         1.0f,
                         60.0f,
@@ -190,7 +170,6 @@ class AudioEffectsManager private constructor() {
 
         equalizer = newEq
         bassBoost = newBass
-        virtualizer = newVirt
         environmentalReverb = newReverb
         dynamicsProcessing = newDp
 
@@ -224,6 +203,7 @@ class AudioEffectsManager private constructor() {
             runCatching { eq?.getPresetName(p.toShort()) }.getOrNull()
         }
 
+        val reverbCapable = (newReverb != null) || (!reverbCreationFailed && isEnvironmentalReverbSupported())
         val updatedState = prev.copy(
             isSupported = eq != null,
             audioSessionId = sessionId,
@@ -234,8 +214,7 @@ class AudioEffectsManager private constructor() {
             selectedPresetIndex = prev.selectedPresetIndex?.takeIf { it in presets.indices },
             dynamicsSupported = newDp != null,
             bassBoostSupported = newBass?.strengthSupported == true,
-            stereoExpandSupported = newVirt?.strengthSupported == true,
-            reverbSupported = newReverb != null,
+            reverbSupported = reverbCapable,
             autoHeadroomCompensationDb = computeHeadroomCompensationDb(
                 isEqEnabled = prev.isEnabled,
                 directBypass = prev.directBypassEnabled,
@@ -293,7 +272,7 @@ class AudioEffectsManager private constructor() {
             )
             _state.value = nextState
 
-            // Apply headroom + limiter first before flipping hardware Equalizer so HAL gain never spikes
+            // Apply headroom + hardcoded limiter before flipping hardware Equalizer so HAL gain never jumps
             synchronized(this@AudioEffectsManager) {
                 applyDynamicsAndBalance(nextState)
                 if (!enabled) {
@@ -324,7 +303,6 @@ class AudioEffectsManager private constructor() {
                 }
             }
 
-            // Smoothly blend fallback linear gain if DynamicsProcessing isn't available on the HAL
             if (dynamicsProcessing == null) {
                 val targetLinear = computeFallbackLinearMultiplier(nextState)
                 val steps = 4
@@ -345,21 +323,6 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyDynamicsAndBalance(updated)
         volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
-    }
-
-    @Synchronized
-    fun setLimiterEnabled(enabled: Boolean) {
-        val updated = _state.value.copy(limiterEnabled = enabled)
-        _state.value = updated
-        applyDynamicsAndBalance(updated)
-    }
-
-    @Synchronized
-    fun setStereoExpand(strength: Float) {
-        val clamped = strength.coerceIn(0f, 1f)
-        val updated = _state.value.copy(stereoExpandStrength = clamped)
-        _state.value = updated
-        applyStereoExpandLocked(updated)
     }
 
     @Synchronized
@@ -500,10 +463,8 @@ class AudioEffectsManager private constructor() {
             preampGainDb = 0f,
             autoHeadroomCompensationDb = 0f,
             channelBalance = 0f,
-            stereoExpandStrength = 0f,
         )
         _state.value = updated
-        applyStereoExpandLocked(updated)
         applyDynamicsAndBalance(updated)
         volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
     }
@@ -520,7 +481,6 @@ class AudioEffectsManager private constructor() {
                 isSupported = false,
                 dynamicsSupported = false,
                 bassBoostSupported = false,
-                stereoExpandSupported = false,
                 reverbSupported = false,
             )
         }
@@ -553,25 +513,8 @@ class AudioEffectsManager private constructor() {
                 }
             }
         }
-        applyStereoExpandLocked(s)
         applyDynamicsAndBalance(s)
         applyEnvironmentalReverbParameters(s)
-    }
-
-    private fun applyStereoExpandLocked(s: EqState) {
-        val activeVirt = if (!s.directBypassEnabled) {
-            (s.stereoExpandStrength.coerceIn(0f, 1f) * 1000f).roundToInt().toShort().coerceIn(0, 1000)
-        } else {
-            0.toShort()
-        }
-        runCatching {
-            virtualizer?.let { virt ->
-                if (virt.strengthSupported) {
-                    virt.setStrength(activeVirt)
-                }
-                virt.enabled = activeVirt > 0
-            }
-        }
     }
 
     private fun applyDynamicsAndBalance(s: EqState) {
@@ -597,12 +540,8 @@ class AudioEffectsManager private constructor() {
             0f
         }
 
-        val shouldEnableDp = !bypass && (
-            s.isEnabled ||
-                s.limiterEnabled ||
-                abs(s.preampGainDb) > 0.05f ||
-                abs(bal) > 0.01f
-            )
+        // Anti-Clipping Limiter is hardcoded ON whenever audio processing (non-bypass) is active
+        val shouldEnableDp = !bypass
 
         runCatching {
             dp.setInputGainbyChannel(0, (masterGainDb + leftAttenDb).coerceIn(-72f, 6f))
@@ -610,7 +549,7 @@ class AudioEffectsManager private constructor() {
             dp.setLimiterAllChannelsTo(
                 DynamicsProcessing.Limiter(
                     true,
-                    !bypass && s.limiterEnabled,
+                    !bypass,
                     0,
                     1.0f,
                     60.0f,
@@ -623,29 +562,57 @@ class AudioEffectsManager private constructor() {
         }
     }
 
+    private fun ensureEnvironmentalReverbLocked(): EnvironmentalReverb? {
+        environmentalReverb?.let { return it }
+        if (reverbCreationFailed || !isEnvironmentalReverbSupported()) return null
+        // Auxiliary EnvironmentalReverb MUST be instantiated on session 0 and routed via AuxEffectInfo
+        return runCatching {
+            EnvironmentalReverb(0, 0).apply {
+                roomLevel = 0.toShort()
+                reverbLevel = 0.toShort()
+                reflectionsLevel = 0.toShort()
+                enabled = false
+            }
+        }.onSuccess {
+            environmentalReverb = it
+        }.onFailure {
+            reverbCreationFailed = true
+            _state.update { current ->
+                current.copy(reverbSupported = false, reverbMix = 0f)
+            }
+        }.getOrNull()
+    }
+
     private fun applyEnvironmentalReverbParameters(s: EqState) {
-        val reverb = environmentalReverb
         val activeMix = if (s.directBypassEnabled) 0f else s.reverbMix.coerceIn(0f, 1f)
-        if (reverb == null || activeMix <= 0.005f) {
-            runCatching { reverb?.enabled = false }
+        if (activeMix <= 0f) {
+            runCatching { environmentalReverb?.enabled = false }
+            auxEffectCallback?.invoke(AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f))
+            return
+        }
+
+        val reverb = ensureEnvironmentalReverbLocked()
+        if (reverb == null) {
             auxEffectCallback?.invoke(AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f))
             return
         }
 
         runCatching {
+            // Un-mute default -9000 mB Android EnvironmentalReverb gains before enabling
+            reverb.roomLevel = lerpShort(-2000, 0, activeMix)
+            reverb.reverbLevel = 0.toShort()
+            reverb.reflectionsLevel = 0.toShort()
             reverb.decayTime = (s.reverbDecaySec.coerceIn(0.1f, 6.0f) * 1000f)
                 .roundToInt()
-                .coerceIn(100, 20_000)
+                .coerceIn(100, 6000)
             val diffPermille = (s.reverbDiffusion.coerceIn(0f, 1f) * 1000f)
                 .roundToInt()
                 .toShort()
                 .coerceIn(0, 1000)
             reverb.diffusion = diffPermille
             reverb.density = diffPermille
-            reverb.roomLevel = lerpShort(-2400, 0, activeMix)
-            reverb.reverbLevel = lerpShort(-1800, 200, activeMix)
             val warmth = s.reverbWarmth.coerceIn(0f, 1f)
-            reverb.roomHFLevel = lerpShort(0, -3500, warmth)
+            reverb.roomHFLevel = lerpShort(0, -2000, warmth)
             reverb.decayHFRatio = lerpShort(1000, 200, warmth)
             reverb.enabled = true
             auxEffectCallback?.invoke(AuxEffectInfo(reverb.id, activeMix))
@@ -673,17 +640,27 @@ class AudioEffectsManager private constructor() {
         return (start + (end - start) * clamped).roundToInt().toShort()
     }
 
-    private fun releaseEffectsOnly() {
+    private fun isEnvironmentalReverbSupported(): Boolean {
+        return runCatching {
+            AudioEffect.queryEffects()?.any { descriptor ->
+                descriptor.type == AudioEffect.EFFECT_TYPE_ENV_REVERB
+            } == true
+        }.getOrDefault(false)
+    }
+
+    private fun releaseSessionEffectsOnly() {
         runCatching { equalizer?.release() }
         runCatching { bassBoost?.release() }
-        runCatching { virtualizer?.release() }
-        runCatching { environmentalReverb?.release() }
         runCatching { dynamicsProcessing?.release() }
         equalizer = null
         bassBoost = null
-        virtualizer = null
-        environmentalReverb = null
         dynamicsProcessing = null
+    }
+
+    private fun releaseEffectsOnly() {
+        releaseSessionEffectsOnly()
+        runCatching { environmentalReverb?.release() }
+        environmentalReverb = null
     }
 
     companion object {

@@ -176,7 +176,7 @@ fun EqualizerScreen(
                     text = if (eq.directBypassEnabled) {
                         "Untouched lossless output • All DSP effects disabled"
                     } else {
-                        "Bypass EQ, Reverb, Stereo Expand & ReplayGain"
+                        "Bypass EQ, Reverb, Preamp & ReplayGain"
                     },
                     color = ThemeTokens.TextSecondary,
                     fontSize = 12.sp,
@@ -199,7 +199,7 @@ fun EqualizerScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Equalizer + Preamp / Limiter + Parametric Bands + Bass Boost (dimmed cleanly when Direct Bypass is ON)
+        // Equalizer, Preamp, Reverb, and Channel Balance (dimmed cleanly when Direct Bypass is ON)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -344,7 +344,7 @@ fun EqualizerScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Preamp & Anti-Clipping Limiter Card
+            // Preamp & Hardcoded Anti-Clipping Headroom Card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -352,7 +352,7 @@ fun EqualizerScreen(
                     .clip(RoundedCornerShape(18.dp))
                     .background(ThemeTokens.ElevatedSurface)
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -365,7 +365,7 @@ fun EqualizerScreen(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "Preamp & Headroom",
+                        text = "Preamp & Balance",
                         color = ThemeTokens.TextPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -392,49 +392,39 @@ fun EqualizerScreen(
                     testTag = "preamp_gain_gauge",
                 )
 
-                HorizontalDivider(color = ThemeTokens.HairlineDivider, thickness = ThemeTokens.DividerThickness)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Anti-Clipping Limiter",
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = if (eq.dynamicsSupported) {
-                                "Prevents volume jumps & digital peaks (-0.5 dB ceiling)"
-                            } else {
-                                "Software headroom fallback active"
-                            },
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Switch(
-                        checked = eq.limiterEnabled,
-                        onCheckedChange = callbacks::onSetLimiterEnabled,
-                        enabled = dspInteractive,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = ThemeTokens.TextPrimary,
-                            checkedTrackColor = ThemeTokens.CrimsonAccent,
-                            uncheckedThumbColor = ThemeTokens.TextSecondary,
-                            uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
-                            uncheckedBorderColor = ThemeTokens.HairlineDivider,
-                        ),
-                        modifier = Modifier.testTag("anti_clipping_limiter_switch"),
-                    )
+                val balanceLabel = when {
+                    abs(eq.channelBalance) < 0.02f -> "Center (0)"
+                    eq.channelBalance < 0f -> "L ${(abs(eq.channelBalance) * 100f).roundToInt()}%"
+                    else -> "R ${(eq.channelBalance * 100f).roundToInt()}%"
                 }
+                HorizontalLineGauge(
+                    label = "Channel Balance",
+                    readout = balanceLabel,
+                    value = eq.channelBalance,
+                    valueRange = -1f..1f,
+                    detentValue = 0f,
+                    centerOrigin = true,
+                    enabled = dspInteractive,
+                    highlightWhenActive = abs(eq.channelBalance) >= 0.02f,
+                    onValueChange = callbacks::onSetChannelBalance,
+                    onResetTap = { callbacks.onSetChannelBalance(0f) },
+                    testTag = "channel_balance_gauge",
+                )
+
+                Text(
+                    text = if (eq.dynamicsSupported) {
+                        "Anti-clipping limiter active (-0.5 dB ceiling, 10:1)"
+                    } else {
+                        "Software headroom protection active"
+                    },
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 11.5.sp,
+                )
             }
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Environmental Reverb Line Gauges Card (Replaces old discrete Presets)
+            // Environmental Reverb Line Gauges Card (Session 0 Auxiliary Routing)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -456,7 +446,7 @@ fun EqualizerScreen(
                         Icon(
                             imageVector = Icons.Rounded.SurroundSound,
                             contentDescription = null,
-                            tint = if (dspInteractive && eq.reverbMix > 0.005f) {
+                            tint = if (dspInteractive && eq.reverbMix > 0f) {
                                 ThemeTokens.CrimsonAccent
                             } else {
                                 ThemeTokens.TextSecondary
@@ -471,8 +461,8 @@ fun EqualizerScreen(
                         )
                     }
                     Text(
-                        text = if (eq.reverbMix <= 0.005f) "Dry" else "${(eq.reverbMix * 100f).roundToInt()}% Wet",
-                        color = if (eq.reverbMix > 0.005f) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        text = if (eq.reverbMix <= 0f) "Dry" else "${(eq.reverbMix * 100f).roundToInt()}% Wet",
+                        color = if (eq.reverbMix > 0f) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         style = TextStyle(fontFeatureSettings = "tnum"),
@@ -480,46 +470,49 @@ fun EqualizerScreen(
                 }
 
                 HorizontalLineGauge(
-                    label = "Wet / Dry Mix",
+                    label = "Wet Mix",
                     readout = "${(eq.reverbMix * 100f).roundToInt()}%",
                     value = eq.reverbMix,
                     valueRange = 0f..1f,
                     enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
-                    highlightWhenActive = eq.reverbMix > 0.005f,
+                    highlightWhenActive = eq.reverbMix > 0f,
                     onValueChange = callbacks::onSetReverbMix,
                     onResetTap = { callbacks.onSetReverbMix(0f) },
                     testTag = "reverb_mix_gauge",
                 )
 
+                val decayMs = (eq.reverbDecaySec * 1000f).roundToInt().coerceIn(100, 6000)
                 HorizontalLineGauge(
-                    label = "Room Size / Decay",
-                    readout = String.format(Locale.US, "%.1fs", eq.reverbDecaySec),
+                    label = "Decay Time",
+                    readout = if (decayMs >= 1000) String.format(Locale.US, "%.2fs", eq.reverbDecaySec) else "${decayMs}ms",
                     value = eq.reverbDecaySec,
                     valueRange = 0.1f..6.0f,
                     enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
-                    highlightWhenActive = eq.reverbMix > 0.005f,
+                    highlightWhenActive = eq.reverbMix > 0f,
                     onValueChange = callbacks::onSetReverbDecaySec,
                     testTag = "reverb_decay_gauge",
                 )
 
+                val diffusionPermille = (eq.reverbDiffusion * 1000f).roundToInt().coerceIn(0, 1000)
                 HorizontalLineGauge(
                     label = "Diffusion",
-                    readout = "${(eq.reverbDiffusion * 100f).roundToInt()}%",
+                    readout = "${(diffusionPermille / 10)}%",
                     value = eq.reverbDiffusion,
                     valueRange = 0f..1f,
                     enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
-                    highlightWhenActive = eq.reverbMix > 0.005f,
+                    highlightWhenActive = eq.reverbMix > 0f,
                     onValueChange = callbacks::onSetReverbDiffusion,
                     testTag = "reverb_diffusion_gauge",
                 )
 
+                val roomHfMb = -(eq.reverbWarmth * 2000f).roundToInt().coerceIn(0, 2000)
                 HorizontalLineGauge(
-                    label = "Warmth / HF Damping",
-                    readout = "${(eq.reverbWarmth * 100f).roundToInt()}%",
+                    label = "Warmth / HF Level",
+                    readout = "$roomHfMb mB",
                     value = eq.reverbWarmth,
                     valueRange = 0f..1f,
                     enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
-                    highlightWhenActive = eq.reverbMix > 0.005f,
+                    highlightWhenActive = eq.reverbMix > 0f,
                     onValueChange = callbacks::onSetReverbWarmth,
                     testTag = "reverb_warmth_gauge",
                 )
@@ -531,57 +524,6 @@ fun EqualizerScreen(
                         fontSize = 12.sp,
                     )
                 }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // Stereo Expand & Channel Balance Card
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(ThemeTokens.ElevatedSurface)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "Stereo & Balance",
-                    color = ThemeTokens.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-
-                HorizontalLineGauge(
-                    label = "Stereo Expand",
-                    readout = "${(eq.stereoExpandStrength * 100f).roundToInt()}%",
-                    value = eq.stereoExpandStrength,
-                    valueRange = 0f..1f,
-                    enabled = dspInteractive && (eq.stereoExpandSupported || eq.audioSessionId == 0),
-                    highlightWhenActive = eq.stereoExpandStrength > 0.01f,
-                    onValueChange = callbacks::onSetStereoExpand,
-                    onResetTap = { callbacks.onSetStereoExpand(0f) },
-                    testTag = "stereo_expand_gauge",
-                )
-
-                val balanceLabel = when {
-                    abs(eq.channelBalance) < 0.02f -> "Center (0)"
-                    eq.channelBalance < 0f -> "L ${(abs(eq.channelBalance) * 100f).roundToInt()}%"
-                    else -> "R ${(eq.channelBalance * 100f).roundToInt()}%"
-                }
-                HorizontalLineGauge(
-                    label = "Channel Balance",
-                    readout = balanceLabel,
-                    value = eq.channelBalance,
-                    valueRange = -1f..1f,
-                    detentValue = 0f,
-                    centerOrigin = true,
-                    enabled = dspInteractive,
-                    highlightWhenActive = abs(eq.channelBalance) >= 0.02f,
-                    onValueChange = callbacks::onSetChannelBalance,
-                    onResetTap = { callbacks.onSetChannelBalance(0f) },
-                    testTag = "channel_balance_gauge",
-                )
             }
         }
 
@@ -877,7 +819,6 @@ private fun HorizontalLineGauge(
                 val centerY = size.height / 2f
                 val trackH = 4.dp.toPx()
 
-                // Inactive rail
                 drawRoundRect(
                     color = ThemeTokens.ElevatedSurfaceSecondary,
                     topLeft = Offset(padX, centerY - trackH / 2f),
@@ -885,7 +826,6 @@ private fun HorizontalLineGauge(
                     cornerRadius = CornerRadius(trackH / 2f, trackH / 2f),
                 )
 
-                // Optional center / 1.0x detent tick mark
                 detentFraction?.let { dFrac ->
                     val detentX = padX + dFrac * usableW
                     drawLine(
@@ -913,7 +853,6 @@ private fun HorizontalLineGauge(
                     )
                 }
 
-                // Thumb
                 drawCircle(
                     color = Color.Black.copy(alpha = 0.35f),
                     radius = 10.dp.toPx(),

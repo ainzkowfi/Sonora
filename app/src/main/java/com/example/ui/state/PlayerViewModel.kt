@@ -941,14 +941,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         effectsManager.setPreampGainDb(gainDb)
     }
 
-    override fun onSetLimiterEnabled(enabled: Boolean) {
-        effectsManager.setLimiterEnabled(enabled)
-    }
-
-    override fun onSetStereoExpand(strength: Float) {
-        effectsManager.setStereoExpand(strength)
-    }
-
     override fun onSetChannelBalance(balance: Float) {
         effectsManager.setChannelBalance(balance)
     }

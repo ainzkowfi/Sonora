@@ -243,8 +243,6 @@ interface PlayerCallbacks {
     fun onApplyEqPreset(presetIndex: Int)
     fun onSetBassBoost(strength: Short)
     fun onSetPreampGainDb(gainDb: Float)
-    fun onSetLimiterEnabled(enabled: Boolean)
-    fun onSetStereoExpand(strength: Float)
     fun onSetChannelBalance(balance: Float)
     fun onSetReverbMix(mix: Float)
     fun onSetReverbDecaySec(decaySec: Float)
