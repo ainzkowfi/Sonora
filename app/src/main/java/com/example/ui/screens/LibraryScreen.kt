@@ -18,6 +18,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,11 +75,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -340,26 +344,49 @@ fun LibraryScreen(
             )
         }
 
-        // Directional AnimatedContent across Songs, Artists, Albums, Folders, Playlists
-        AnimatedContent(
-            targetState = state.selectedLibrarySubTab,
+        // Bidirectional HorizontalPager across Songs, Artists, Albums, Folders, Playlists
+        val pagerState = rememberPagerState(
+            initialPage = state.selectedLibrarySubTab.index,
+            pageCount = { LibrarySubTab.entries.size },
+        )
+        var isProgrammaticPagerScroll by remember { mutableStateOf(false) }
+        val latestSubTab by rememberUpdatedState(state.selectedLibrarySubTab)
+
+        LaunchedEffect(state.selectedLibrarySubTab) {
+            val targetIndex = state.selectedLibrarySubTab.index
+            if (pagerState.currentPage != targetIndex) {
+                isProgrammaticPagerScroll = true
+                try {
+                    pagerState.animateScrollToPage(targetIndex)
+                } finally {
+                    isProgrammaticPagerScroll = false
+                }
+            }
+        }
+
+        LaunchedEffect(pagerState) {
+            snapshotFlow { pagerState.currentPage }
+                .collect { page ->
+                    if (!isProgrammaticPagerScroll) {
+                        val targetSubTab = LibrarySubTab.entries.getOrNull(page)
+                        if (targetSubTab != null && targetSubTab != latestSubTab) {
+                            callbacks.onSelectLibrarySubTab(targetSubTab)
+                        }
+                    }
+                }
+        }
+
+        HorizontalPager(
+            state = pagerState,
+            beyondViewportPageCount = 1,
+            key = { page -> LibrarySubTab.entries[page].name },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .prismalGlassLayer(subTabGlassLayer),
-            transitionSpec = {
-                val forward = targetState.index >= initialState.index
-                if (forward) {
-                    (slideInHorizontally(animationSpec = ThemeTokens.fluidIntOffsetSpring()) { it / 3 } + fadeIn())
-                        .togetherWith(slideOutHorizontally(animationSpec = ThemeTokens.fluidIntOffsetSpring()) { -it / 4 } + fadeOut())
-                } else {
-                    (slideInHorizontally(animationSpec = ThemeTokens.fluidIntOffsetSpring()) { -it / 3 } + fadeIn())
-                        .togetherWith(slideOutHorizontally(animationSpec = ThemeTokens.fluidIntOffsetSpring()) { it / 4 } + fadeOut())
-                }
-            },
-            label = "library_subtab_content",
-        ) { subTab ->
-            when (subTab) {
+                .prismalGlassLayer(subTabGlassLayer)
+                .testTag("library_subtab_pager"),
+        ) { page ->
+            when (LibrarySubTab.entries[page]) {
                 LibrarySubTab.SONGS -> SongsSubTabContent(
                     state = state,
                     callbacks = callbacks,

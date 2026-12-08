@@ -64,6 +64,7 @@ import kotlin.math.roundToInt
 
 @Composable
 fun LyricsView(
+    currentTrackId: Long,
     lyrics: LyricsContent?,
     isLoading: Boolean,
     isPlaying: Boolean,
@@ -78,10 +79,16 @@ fun LyricsView(
     val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    var framePositionMs by remember { mutableLongStateOf(positionProvider()) }
+    var framePositionMs by remember(currentTrackId) { mutableLongStateOf(positionProvider()) }
+
+    // Immediately snap lyrics back to top on song change before synced line tracking resumes
+    LaunchedEffect(currentTrackId) {
+        framePositionMs = positionProvider()
+        listState.scrollToItem(0)
+    }
 
     // 120Hz / 144Hz display-synced lyric clock
-    LaunchedEffect(lyrics, isPlaying) {
+    LaunchedEffect(currentTrackId, lyrics, isPlaying) {
         if (lyrics == null || !lyrics.isSynced) {
             framePositionMs = positionProvider()
             return@LaunchedEffect
@@ -183,7 +190,7 @@ fun LyricsView(
                     ) {
                         itemsIndexed(
                             items = lyrics.lines,
-                            key = { index, line -> "${index}_${line.timestampMs}" },
+                            key = { index, line -> "${currentTrackId}_${index}_${line.timestampMs}" },
                         ) { index, line ->
                             val isPast = activeIndex >= 0 && index < activeIndex
                             val isActive = index == activeIndex
@@ -256,7 +263,7 @@ fun LyricsView(
                 ) {
                     itemsIndexed(
                         items = lyrics.lines,
-                        key = { index, _ -> index },
+                        key = { index, _ -> "${currentTrackId}_$index" },
                     ) { _, line ->
                         Text(
                             text = line.text,

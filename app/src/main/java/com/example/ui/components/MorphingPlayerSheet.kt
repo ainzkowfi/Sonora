@@ -33,6 +33,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -103,7 +104,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -290,7 +293,7 @@ fun MorphingPlayerSheet(
             .coerceAtLeast(heroTopY + 160.dp + 32.dp)
 
         val availableHeroVertical = (expandedTitleY - heroTopY - 32.dp).coerceAtLeast(160.dp)
-        val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
+        val heroTargetSize = minOf(216.dp, totalWidth - 48.dp, availableHeroVertical)
         val heroTargetX = (totalWidth - heroTargetSize) / 2f
         val heroTargetY = heroTopY + ((availableHeroVertical - heroTargetSize) / 2f).coerceAtLeast(0.dp)
 
@@ -311,6 +314,49 @@ fun MorphingPlayerSheet(
         val coverX = lerp(miniCoverX, expandedCoverX, progress)
         val coverY = lerp(miniCoverY, expandedCoverY, progress)
         val coverCornerRadius = lerp(8.dp, expandedCoverRadius, progress)
+
+        // Animated Sliding & Spinning Vinyl Record (33 1/3 RPM = 200°/s)
+        val isVinylDeployed = state.isPlaying && progress > 0.6f && !state.isLyricsExpanded
+        val vinylSlideSpring = remember {
+            spring<Dp>(dampingRatio = 0.85f, stiffness = 140f)
+        }
+        val rawCoverSlideDp by animateDpAsState(
+            targetValue = if (isVinylDeployed) (-46).dp else 0.dp,
+            animationSpec = vinylSlideSpring,
+            label = "cover_vinyl_slide_x",
+        )
+        val rawVinylSlideDp by animateDpAsState(
+            targetValue = if (isVinylDeployed) 54.dp else 0.dp,
+            animationSpec = vinylSlideSpring,
+            label = "vinyl_disc_slide_x",
+        )
+        val vinylActiveScale = (((progress - 0.45f) / 0.55f).coerceIn(0f, 1f)) * (1f - lyricsFraction)
+        val coverVinylOffsetX = rawCoverSlideDp * vinylActiveScale
+        val vinylDiscOffsetX = rawVinylSlideDp * vinylActiveScale
+
+        var vinylRotationDeg by remember { mutableFloatStateOf(0f) }
+        var vinylAngularVelDegPerSec by remember { mutableFloatStateOf(0f) }
+        val targetAngularVel = if (isVinylDeployed) 200f else 0f
+
+        LaunchedEffect(targetAngularVel) {
+            var lastNanos = 0L
+            while (targetAngularVel > 0f || vinylAngularVelDegPerSec > 0.25f) {
+                withFrameNanos { frameNanos ->
+                    if (lastNanos != 0L) {
+                        val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                        val responseRate = if (targetAngularVel > vinylAngularVelDegPerSec) 6.5f else 3.2f
+                        vinylAngularVelDegPerSec += (targetAngularVel - vinylAngularVelDegPerSec) *
+                            (responseRate * dt).coerceIn(0f, 1f)
+                        if (targetAngularVel == 0f && vinylAngularVelDegPerSec < 0.25f) {
+                            vinylAngularVelDegPerSec = 0f
+                        }
+                        vinylRotationDeg = (vinylRotationDeg + vinylAngularVelDegPerSec * dt) % 360f
+                    }
+                    lastNanos = frameNanos
+                }
+            }
+            vinylAngularVelDegPerSec = 0f
+        }
 
         // Title & Artist/Album Interpolated Coordinates
         val miniTitleX = miniCoverX + miniCoverSize + 12.dp // 76.dp
@@ -541,6 +587,7 @@ fun MorphingPlayerSheet(
                             ),
                     ) {
                         LyricsView(
+                            currentTrackId = activeTrack.id,
                             lyrics = state.lyrics,
                             isLoading = state.isLoadingLyrics,
                             isPlaying = state.isPlaying,
@@ -642,12 +689,59 @@ fun MorphingPlayerSheet(
                                 )
                             }
 
+                            val playPauseInteraction = remember { MutableInteractionSource() }
+                            val isPlayPausePressed by playPauseInteraction.collectIsPressedAsState()
+                            val playPauseScale by animateFloatAsState(
+                                targetValue = if (isPlayPausePressed) 0.92f else 1.0f,
+                                animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
+                                label = "play_pause_press_scale",
+                            )
+                            val playPauseGlowAlpha by animateFloatAsState(
+                                targetValue = if (isPlayPausePressed) 0.42f else 0f,
+                                animationSpec = tween(durationMillis = if (isPlayPausePressed) 90 else 260),
+                                label = "play_pause_glow_alpha",
+                            )
+                            val playPauseGlowRadiusScale by animateFloatAsState(
+                                targetValue = if (isPlayPausePressed) 1.24f else 1.0f,
+                                animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
+                                label = "play_pause_glow_radius",
+                            )
+
                             Box(
                                 modifier = Modifier
                                     .size(72.dp)
+                                    .drawBehind {
+                                        if (playPauseGlowAlpha > 0.01f) {
+                                            val ringRadius = (size.minDimension / 2f) * playPauseGlowRadiusScale
+                                            drawCircle(
+                                                brush = Brush.radialGradient(
+                                                    colors = listOf(
+                                                        Color.White.copy(alpha = playPauseGlowAlpha),
+                                                        Color.White.copy(alpha = playPauseGlowAlpha * 0.35f),
+                                                        Color.Transparent,
+                                                    ),
+                                                    center = center,
+                                                    radius = ringRadius,
+                                                ),
+                                                radius = ringRadius,
+                                                center = center,
+                                            )
+                                        }
+                                    }
+                                    .graphicsLayer {
+                                        scaleX = playPauseScale
+                                        scaleY = playPauseScale
+                                    }
                                     .clip(CircleShape)
                                     .background(Color.White.copy(alpha = 0.16f))
-                                    .tactilePress(pressedScale = 0.92f) { callbacks.onTogglePlayPause() }
+                                    .clickable(
+                                        interactionSource = playPauseInteraction,
+                                        indication = null,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            callbacks.onTogglePlayPause()
+                                        },
+                                    )
                                     .testTag("full_play_pause_button"),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -699,7 +793,7 @@ fun MorphingPlayerSheet(
 
                         Spacer(modifier = Modifier.height(32.dp))
 
-                        // 3 Equal Icon-Only Utility Buttons: [Lyrics] | [Sleep Timer] | [Queue]
+                        // 3 Equal 48dp Icon-Only Utility Touch Targets: [Lyrics] | [Sleep Timer] | [Queue]
                         val sleepActive = state.sleepTimerOption != SleepTimerOption.OFF
                         Row(
                             modifier = Modifier
@@ -708,66 +802,96 @@ fun MorphingPlayerSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(
-                                        if (state.isLyricsExpanded) Color.White.copy(alpha = 0.16f)
-                                        else Color.Transparent
-                                    )
-                                    .tactilePress { callbacks.onToggleLyrics() }
-                                    .testTag("lyrics_toggle_button"),
+                                modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lyrics,
-                                    contentDescription = "Toggle lyrics",
-                                    tint = if (state.isLyricsExpanded) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(22.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (state.isLyricsExpanded) Color.White.copy(alpha = 0.16f)
+                                            else Color.Transparent
+                                        )
+                                        .tactilePress { callbacks.onToggleLyrics() }
+                                        .testTag("lyrics_toggle_button"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lyrics,
+                                        contentDescription = "Toggle lyrics",
+                                        tint = if (state.isLyricsExpanded) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
 
                             Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(
-                                        if (sleepActive) Color.White.copy(alpha = 0.16f)
-                                        else Color.Transparent
-                                    )
-                                    .tactilePress { showSleepTimerSheet = true }
-                                    .testTag("sleep_timer_button"),
+                                modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Bedtime,
-                                    contentDescription = "Sleep timer",
-                                    tint = if (sleepActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(22.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (sleepActive) Color.White.copy(alpha = 0.16f)
+                                            else Color.Transparent
+                                        )
+                                        .tactilePress { showSleepTimerSheet = true }
+                                        .testTag("sleep_timer_button"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bedtime,
+                                        contentDescription = "Sleep timer",
+                                        tint = if (sleepActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
 
                             Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .tactilePress { showQueueSheet = true }
-                                    .testTag("queue_trigger_button"),
+                                modifier = Modifier.weight(1f),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                                    contentDescription = "Playing queue",
-                                    tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(24.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .tactilePress { showQueueSheet = true }
+                                        .testTag("queue_trigger_button"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                                        contentDescription = "Playing queue",
+                                        tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            // Layer 3.5: Spinning Vinyl Record Disc emerging behind Cover Art when playing
+            if (vinylActiveScale > 0.01f) {
+                val vinylSize = coverSize * (204f / 216f)
+                val centerLabelSize = vinylSize * (76f / 204f)
+                val vinylX = coverX + swipeDeltaDp + vinylDiscOffsetX + (coverSize - vinylSize) / 2f
+                val vinylY = coverY + (coverSize - vinylSize) / 2f
+                VinylRecordDisc(
+                    track = activeTrack,
+                    discSize = vinylSize,
+                    centerLabelSize = centerLabelSize,
+                    rotationDeg = vinylRotationDeg,
+                    alpha = vinylActiveScale,
+                    modifier = Modifier
+                        .offset(x = vinylX, y = vinylY)
+                        .testTag("hero_vinyl_disc"),
+                )
             }
 
             // Layer 4: Unblurred Foreground Cover Art at Full 1.0f Scale with Directional Slide Transition & Double-Tap Heart Burst
@@ -780,7 +904,7 @@ fun MorphingPlayerSheet(
 
             Box(
                 modifier = Modifier
-                    .offset(x = coverX + swipeDeltaDp, y = coverY)
+                    .offset(x = coverX + coverVinylOffsetX + swipeDeltaDp, y = coverY)
                     .size(coverSize)
                     .then(
                         if (progress > 0.25f && !state.isLyricsExpanded) {
@@ -1061,32 +1185,201 @@ fun MorphingPlayerSheet(
 private fun MorphingPlayPauseIcon(
     isPlaying: Boolean,
     color: Color,
-    contentDescription: String,
+    @Suppress("UNUSED_PARAMETER") contentDescription: String,
     modifier: Modifier = Modifier,
 ) {
-    AnimatedContent(
-        targetState = isPlaying,
-        contentKey = { it },
-        transitionSpec = {
-            (scaleIn(
-                initialScale = 0.72f,
-                animationSpec = spring(dampingRatio = 0.76f, stiffness = 420f),
-            ) + fadeIn(tween(150)))
-                .togetherWith(
-                    scaleOut(
-                        targetScale = 0.72f,
-                        animationSpec = tween(120),
-                    ) + fadeOut(tween(120))
+    // Driven strictly by isPlaying Boolean so track skips never trigger spurious morphs
+    val morphFraction by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 320f),
+        label = "play_pause_canvas_morph",
+    )
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val t = morphFraction.coerceIn(0f, 1f)
+
+        // Left quad: Play triangle left half -> Pause left bar
+        val l1x = lerpFloat(0.24f, 0.22f, t) * w
+        val l1y = lerpFloat(0.14f, 0.18f, t) * h
+        val l2x = lerpFloat(0.54f, 0.40f, t) * w
+        val l2y = lerpFloat(0.315f, 0.18f, t) * h
+        val l3x = lerpFloat(0.54f, 0.40f, t) * w
+        val l3y = lerpFloat(0.685f, 0.82f, t) * h
+        val l4x = lerpFloat(0.24f, 0.22f, t) * w
+        val l4y = lerpFloat(0.86f, 0.82f, t) * h
+
+        // Right quad: Play triangle tip half -> Pause right bar
+        val r1x = lerpFloat(0.525f, 0.60f, t) * w
+        val r1y = lerpFloat(0.305f, 0.18f, t) * h
+        val r2x = lerpFloat(0.86f, 0.78f, t) * w
+        val r2y = lerpFloat(0.498f, 0.18f, t) * h
+        val r3x = lerpFloat(0.86f, 0.78f, t) * w
+        val r3y = lerpFloat(0.502f, 0.82f, t) * h
+        val r4x = lerpFloat(0.525f, 0.60f, t) * w
+        val r4y = lerpFloat(0.695f, 0.82f, t) * h
+
+        val leftPath = Path().apply {
+            moveTo(l1x, l1y)
+            lineTo(l2x, l2y)
+            lineTo(l3x, l3y)
+            lineTo(l4x, l4y)
+            close()
+        }
+        val rightPath = Path().apply {
+            moveTo(r1x, r1y)
+            lineTo(r2x, r2y)
+            lineTo(r3x, r3y)
+            lineTo(r4x, r4y)
+            close()
+        }
+
+        drawPath(path = leftPath, color = color)
+        drawPath(path = rightPath, color = color)
+    }
+}
+
+@Composable
+private fun VinylRecordDisc(
+    track: AudioTrack,
+    discSize: Dp,
+    centerLabelSize: Dp,
+    rotationDeg: Float,
+    alpha: Float,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    var labelLoadFailed by remember(track.artworkUri) { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .size(discSize)
+            .graphicsLayer { this.alpha = alpha }
+            .shadow(
+                elevation = (14f * alpha).dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.7f),
+                spotColor = Color.Black.copy(alpha = 0.7f),
+            )
+            .clip(CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Rotating vinyl body + concentric micro-grooves + rotating center artwork label
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { rotationZ = rotationDeg },
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val outerR = size.minDimension / 2f
+                val labelR = (centerLabelSize.toPx() / 2f).coerceAtLeast(outerR * 0.25f)
+
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF1E1E22),
+                            Color(0xFF0E0E10),
+                            Color(0xFF17171A),
+                        ),
+                        center = center,
+                        radius = outerR,
+                    ),
+                    radius = outerR,
+                    center = center,
                 )
-        },
-        label = "play_pause_icon_morph",
-    ) { playing ->
-        Icon(
-            imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-            contentDescription = contentDescription,
-            tint = color,
-            modifier = modifier,
-        )
+
+                val grooveCount = 26
+                val grooveStart = labelR + 3.dp.toPx()
+                val grooveEnd = outerR - 3.dp.toPx()
+                val step = ((grooveEnd - grooveStart) / grooveCount).coerceAtLeast(1.2f)
+                for (i in 0..grooveCount) {
+                    val r = grooveStart + i * step
+                    if (r >= grooveEnd) break
+                    drawCircle(
+                        color = if (i % 3 == 0) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.36f),
+                        radius = r,
+                        center = center,
+                        style = Stroke(width = 0.75.dp.toPx()),
+                    )
+                }
+
+                // Subtle outer rim highlight
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.14f),
+                    radius = outerR - 0.8.dp.toPx(),
+                    center = center,
+                    style = Stroke(width = 1.2.dp.toPx()),
+                )
+            }
+
+            // 76.dp Circular Center Track Label
+            Box(
+                modifier = Modifier
+                    .size(centerLabelSize)
+                    .clip(CircleShape)
+                    .background(Color(0xFF22181A))
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(alpha = 0.18f),
+                        shape = CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (labelLoadFailed) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = ThemeTokens.CrimsonAccent,
+                        modifier = Modifier.size((centerLabelSize * 0.42f).coerceAtLeast(16.dp)),
+                    )
+                } else {
+                    AsyncImage(
+                        model = remember(track.artworkUri) {
+                            ImageRequest.Builder(context)
+                                .data(track.artworkUri)
+                                .size(384)
+                                .crossfade(false)
+                                .build()
+                        },
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        onSuccess = { labelLoadFailed = false },
+                        onError = { labelLoadFailed = true },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                // Center spindle hole
+                Box(
+                    modifier = Modifier
+                        .size((discSize * 0.042f).coerceIn(4.dp, 9.dp))
+                        .clip(CircleShape)
+                        .background(Color(0xFF09090A))
+                        .border(
+                            width = 0.8.dp,
+                            color = Color.White.copy(alpha = 0.28f),
+                            shape = CircleShape,
+                        ),
+                )
+            }
+        }
+
+        // Fixed diagonal studio light sheen across the spinning grooves
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.sweepGradient(
+                    0.00f to Color.Transparent,
+                    0.10f to Color.White.copy(alpha = 0.09f),
+                    0.22f to Color.Transparent,
+                    0.50f to Color.Transparent,
+                    0.60f to Color.White.copy(alpha = 0.08f),
+                    0.72f to Color.Transparent,
+                    1.00f to Color.Transparent,
+                ),
+            )
+        }
     }
 }
 

@@ -424,7 +424,7 @@ fun EqualizerScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Environmental Reverb Line Gauges Card (Session 0 Auxiliary Routing)
+            // Pure-Kotlin Freeverb Stereo Reverb Line Gauges Card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -454,7 +454,7 @@ fun EqualizerScreen(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = "Environmental Reverb",
+                            text = "Stereo Reverb (Freeverb)",
                             color = ThemeTokens.TextPrimary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -470,60 +470,52 @@ fun EqualizerScreen(
                 }
 
                 HorizontalLineGauge(
-                    label = "Wet Mix",
+                    label = "Wet / Dry Mix",
                     readout = "${(eq.reverbMix * 100f).roundToInt()}%",
                     value = eq.reverbMix,
                     valueRange = 0f..1f,
-                    enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
+                    enabled = dspInteractive,
                     highlightWhenActive = eq.reverbMix > 0f,
                     onValueChange = callbacks::onSetReverbMix,
                     onResetTap = { callbacks.onSetReverbMix(0f) },
                     testTag = "reverb_mix_gauge",
                 )
 
-                val decayMs = (eq.reverbDecaySec * 1000f).roundToInt().coerceIn(100, 6000)
                 HorizontalLineGauge(
-                    label = "Decay Time",
-                    readout = if (decayMs >= 1000) String.format(Locale.US, "%.2fs", eq.reverbDecaySec) else "${decayMs}ms",
-                    value = eq.reverbDecaySec,
-                    valueRange = 0.1f..6.0f,
-                    enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
-                    highlightWhenActive = eq.reverbMix > 0f,
-                    onValueChange = callbacks::onSetReverbDecaySec,
-                    testTag = "reverb_decay_gauge",
-                )
-
-                val diffusionPermille = (eq.reverbDiffusion * 1000f).roundToInt().coerceIn(0, 1000)
-                HorizontalLineGauge(
-                    label = "Diffusion",
-                    readout = "${(diffusionPermille / 10)}%",
-                    value = eq.reverbDiffusion,
+                    label = "Room Size",
+                    readout = "${(eq.reverbRoomSize * 100f).roundToInt()}%",
+                    value = eq.reverbRoomSize,
                     valueRange = 0f..1f,
-                    enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
+                    enabled = dspInteractive,
                     highlightWhenActive = eq.reverbMix > 0f,
-                    onValueChange = callbacks::onSetReverbDiffusion,
-                    testTag = "reverb_diffusion_gauge",
+                    onValueChange = callbacks::onSetReverbRoomSize,
+                    onResetTap = { callbacks.onSetReverbRoomSize(0.55f) },
+                    testTag = "reverb_room_size_gauge",
                 )
 
-                val roomHfMb = -(eq.reverbWarmth * 2000f).roundToInt().coerceIn(0, 2000)
                 HorizontalLineGauge(
-                    label = "Warmth / HF Level",
-                    readout = "$roomHfMb mB",
-                    value = eq.reverbWarmth,
+                    label = "Warmth / Damping",
+                    readout = "${(eq.reverbDamping * 100f).roundToInt()}%",
+                    value = eq.reverbDamping,
                     valueRange = 0f..1f,
-                    enabled = dspInteractive && (eq.reverbSupported || eq.audioSessionId == 0),
+                    enabled = dspInteractive,
                     highlightWhenActive = eq.reverbMix > 0f,
-                    onValueChange = callbacks::onSetReverbWarmth,
-                    testTag = "reverb_warmth_gauge",
+                    onValueChange = callbacks::onSetReverbDamping,
+                    onResetTap = { callbacks.onSetReverbDamping(0.45f) },
+                    testTag = "reverb_damping_gauge",
                 )
 
-                if (eq.audioSessionId != 0 && !eq.reverbSupported) {
-                    Text(
-                        text = "Environmental reverb is unavailable on this audio output.",
-                        color = ThemeTokens.TextSecondary,
-                        fontSize = 12.sp,
-                    )
-                }
+                HorizontalLineGauge(
+                    label = "Stereo Width",
+                    readout = "${(eq.reverbStereoWidth * 100f).roundToInt()}%",
+                    value = eq.reverbStereoWidth,
+                    valueRange = 0f..1f,
+                    enabled = dspInteractive,
+                    highlightWhenActive = eq.reverbMix > 0f,
+                    onValueChange = callbacks::onSetReverbStereoWidth,
+                    onResetTap = { callbacks.onSetReverbStereoWidth(0.85f) },
+                    testTag = "reverb_stereo_width_gauge",
+                )
             }
         }
 

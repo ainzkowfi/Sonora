@@ -8,6 +8,15 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -24,6 +33,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
@@ -31,6 +41,8 @@ import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -140,6 +152,7 @@ class PlaybackService : MediaSessionService() {
     private var activeRecentPlayRecorded: Boolean = false
 
     private var replayGainJob: Job? = null
+    private var artworkJob: Job? = null
     private var volumeEaseJob: Job? = null
     private var playPauseFadeJob: Job? = null
     private var crossfadeMonitorJob: Job? = null
@@ -213,6 +226,7 @@ class PlaybackService : MediaSessionService() {
                 flushListeningDurationOnly()
                 persistCurrentPlaybackSnapshot()
             }
+            updateNotificationMediaButtons()
         }
 
         override fun onPositionDiscontinuity(
@@ -230,6 +244,14 @@ class PlaybackService : MediaSessionService() {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val p = player
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+                mediaItem != null &&
+                mediaItem.mediaId.toLongOrNull() == activeStatsTrackId
+            ) {
+                updateNotificationMediaButtons()
+                return
+            }
+
             val wasCrossfadeTransition = crossfadeTriggeredTransition
             crossfadeTriggeredTransition = false
 
@@ -279,6 +301,7 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             applyReplayGainForMediaItem(mediaItem)
+            updateActiveTrackVinylArtwork(mediaItem)
             updateNotificationMediaButtons()
             persistCurrentPlaybackSnapshot()
         }
@@ -319,6 +342,10 @@ class PlaybackService : MediaSessionService() {
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                val current = player?.currentMediaItem
+                if (current != null && current.mediaMetadata.artworkData == null) {
+                    updateActiveTrackVinylArtwork(current)
+                }
                 persistCurrentPlaybackSnapshot()
             }
         }
@@ -404,14 +431,24 @@ class PlaybackService : MediaSessionService() {
             eqTransitionDuckMultiplier = multiplier.coerceIn(0f, 1f)
             applyCombinedVolume()
         }
-        effectsManager.setAuxEffectCallback { auxInfo ->
-            player?.setAuxEffectInfo(auxInfo)
-        }
         repository = LibraryPreferencesRepository(AppDatabase.getInstance(applicationContext))
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        renderersFactory = DefaultRenderersFactory(this)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(
+                        arrayOf(FreeverbAudioProcessor { effectsManager.currentFreeverbParams() })
+                    )
+                    .build()
+            }
+        }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -462,8 +499,20 @@ class PlaybackService : MediaSessionService() {
                         .add(SessionCommand(CMD_TOGGLE_FAVORITE, Bundle.EMPTY))
                         .add(SessionCommand(CMD_STOP_PLAYBACK, Bundle.EMPTY))
                         .build()
+                    val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+                        .buildUpon()
+                        .addAll(
+                            Player.COMMAND_PLAY_PAUSE,
+                            Player.COMMAND_SEEK_TO_PREVIOUS,
+                            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                            Player.COMMAND_SEEK_TO_NEXT,
+                            Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                        )
+                        .build()
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(sessionCommands)
+                        .setAvailablePlayerCommands(playerCommands)
                         .setMediaButtonPreferences(buildNotificationButtons())
                         .build()
                 }
@@ -959,6 +1008,47 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    private fun updateActiveTrackVinylArtwork(mediaItem: MediaItem?) {
+        artworkJob?.cancel()
+        if (mediaItem == null || mediaItem.mediaMetadata.artworkData != null) return
+        val targetMediaId = mediaItem.mediaId
+        val artworkUri = mediaItem.mediaMetadata.artworkUri
+        val audioUri = mediaItem.localConfiguration?.uri
+
+        artworkJob = mainScope.launch {
+            val vinylBytes = withContext(Dispatchers.IO) {
+                val rawCover = loadCoverBitmap(applicationContext, artworkUri, audioUri, MAX_ARTWORK_DIM_PX)
+                val vinylBitmap = createVinylNotificationBitmap(rawCover)
+                if (rawCover != null && rawCover !== vinylBitmap && !rawCover.isRecycled) {
+                    rawCover.recycle()
+                }
+                ByteArrayOutputStream().use { out ->
+                    vinylBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    if (!vinylBitmap.isRecycled) {
+                        vinylBitmap.recycle()
+                    }
+                    out.toByteArray()
+                }
+            }
+
+            val currentPlayer = player ?: return@launch
+            val currentIdx = currentPlayer.currentMediaItemIndex
+            val activeItem = currentPlayer.currentMediaItem ?: return@launch
+            if (activeItem.mediaId == targetMediaId &&
+                currentIdx in 0 until currentPlayer.mediaItemCount &&
+                activeItem.mediaMetadata.artworkData == null
+            ) {
+                val updatedMeta = activeItem.mediaMetadata.buildUpon()
+                    .setArtworkData(vinylBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    .build()
+                currentPlayer.replaceMediaItem(
+                    currentIdx,
+                    activeItem.buildUpon().setMediaMetadata(updatedMeta).build(),
+                )
+            }
+        }
+    }
+
     private fun recomputeReplayGainTargetVolume() {
         val db = activeReplayGainDb
         val effectiveReplayGain = replayGainEnabled && !directBypassEnabled
@@ -1168,9 +1258,9 @@ class PlaybackService : MediaSessionService() {
         crossfadeMonitorJob?.cancel()
         crossfadeRampJob?.cancel()
         replayGainJob?.cancel()
+        artworkJob?.cancel()
         periodicSnapshotJob?.cancel()
         effectsManager.setVolumeDuckCallback(null)
-        effectsManager.setAuxEffectCallback(null)
         outgoingPlayer?.release()
         outgoingPlayer = null
         player?.removeListener(playerListener)
@@ -1206,30 +1296,12 @@ class PlaybackService : MediaSessionService() {
 
         override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
             return executor.submit<Bitmap> {
-                val fromStream = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val rawBytes = stream.readBytes()
-                        decodeSampledBitmapFromBytes(rawBytes, maxDimensionPx)
-                    }
-                }.getOrNull()
-
-                if (fromStream != null) {
-                    return@submit fromStream
+                val cover = loadCoverBitmap(context, uri, uri, maxDimensionPx)
+                val vinyl = createVinylNotificationBitmap(cover)
+                if (cover != null && cover !== vinyl && !cover.isRecycled) {
+                    cover.recycle()
                 }
-
-                val retriever = MediaMetadataRetriever()
-                val embedded = try {
-                    retriever.setDataSource(context, uri)
-                    retriever.embeddedPicture?.let { bytes ->
-                        decodeSampledBitmapFromBytes(bytes, maxDimensionPx)
-                    }
-                } catch (_: Throwable) {
-                    null
-                } finally {
-                    runCatching { retriever.release() }
-                }
-
-                embedded ?: throw IllegalArgumentException("No artwork available for URI: $uri")
+                vinyl
             }
         }
     }
@@ -1260,6 +1332,210 @@ class PlaybackService : MediaSessionService() {
 
         private val _runtimeInfo = MutableStateFlow(PlaybackRuntimeInfo())
         val runtimeInfo: StateFlow<PlaybackRuntimeInfo> = _runtimeInfo.asStateFlow()
+
+        fun loadCoverBitmap(
+            context: Context,
+            artworkUri: Uri?,
+            fallbackAudioUri: Uri?,
+            maxDimPx: Int = MAX_ARTWORK_DIM_PX,
+        ): Bitmap? {
+            if (artworkUri != null) {
+                val fromStream = runCatching {
+                    context.contentResolver.openInputStream(artworkUri)?.use { stream ->
+                        val rawBytes = stream.readBytes()
+                        decodeSampledBitmapFromBytes(rawBytes, maxDimPx)
+                    }
+                }.getOrNull()
+                if (fromStream != null) return fromStream
+            }
+
+            val mediaUri = fallbackAudioUri ?: artworkUri ?: return null
+            val retriever = MediaMetadataRetriever()
+            return try {
+                retriever.setDataSource(context, mediaUri)
+                retriever.embeddedPicture?.let { bytes ->
+                    decodeSampledBitmapFromBytes(bytes, maxDimPx)
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+        fun createVinylNotificationBitmap(coverBitmap: Bitmap?): Bitmap {
+            val size = MAX_ARTWORK_DIM_PX
+            val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+
+            // Rich OLED ambient backing for lock-screen / OriginOS media cards
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    size * 0.45f,
+                    size * 0.50f,
+                    size * 0.72f,
+                    Color.rgb(28, 28, 32),
+                    Color.rgb(9, 9, 11),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), bgPaint)
+
+            // Vinyl Disc positioned on the right so ~half peeks out from behind the sleeve
+            val discCx = 330f
+            val discCy = 256f
+            val discRadius = 160f
+
+            val vinylShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    discCx,
+                    discCy,
+                    discRadius + 16f,
+                    intArrayOf(Color.argb(180, 0, 0, 0), Color.TRANSPARENT),
+                    floatArrayOf(0.84f, 1.0f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawCircle(discCx, discCy, discRadius + 16f, vinylShadowPaint)
+
+            val vinylBasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(16, 16, 19)
+            }
+            canvas.drawCircle(discCx, discCy, discRadius, vinylBasePaint)
+
+            val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val matrix = Matrix().apply { postRotate(-35f, discCx, discCy) }
+                shader = SweepGradient(
+                    discCx,
+                    discCy,
+                    intArrayOf(
+                        Color.argb(0, 255, 255, 255),
+                        Color.argb(34, 255, 255, 255),
+                        Color.argb(0, 255, 255, 255),
+                        Color.argb(30, 255, 255, 255),
+                        Color.argb(0, 255, 255, 255),
+                    ),
+                    floatArrayOf(0f, 0.16f, 0.46f, 0.66f, 1.0f),
+                ).apply { setLocalMatrix(matrix) }
+            }
+            canvas.drawCircle(discCx, discCy, discRadius - 2f, sheenPaint)
+
+            val groovePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.25f
+            }
+            var r = 68f
+            var grooveIdx = 0
+            while (r < discRadius - 4f) {
+                groovePaint.color = if (grooveIdx % 2 == 0) {
+                    Color.argb(36, 255, 255, 255)
+                } else {
+                    Color.argb(72, 0, 0, 0)
+                }
+                canvas.drawCircle(discCx, discCy, r, groovePaint)
+                r += 5.5f
+                grooveIdx++
+            }
+
+            val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 2f
+                color = Color.argb(64, 255, 255, 255)
+            }
+            canvas.drawCircle(discCx, discCy, discRadius - 1f, rimPaint)
+
+            // Center Circular Cover Art Label on the Vinyl Disc
+            val labelRadius = 60f
+            val labelRect = RectF(
+                discCx - labelRadius,
+                discCy - labelRadius,
+                discCx + labelRadius,
+                discCy + labelRadius,
+            )
+            if (coverBitmap != null && !coverBitmap.isRecycled) {
+                canvas.save()
+                val labelPath = Path().apply {
+                    addCircle(discCx, discCy, labelRadius, Path.Direction.CW)
+                }
+                canvas.clipPath(labelPath)
+                canvas.drawBitmap(
+                    coverBitmap,
+                    null,
+                    labelRect,
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+                )
+                canvas.restore()
+            } else {
+                val fallbackLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(215, 0, 21)
+                }
+                canvas.drawCircle(discCx, discCy, labelRadius, fallbackLabelPaint)
+            }
+
+            // Center spindle hole
+            canvas.drawCircle(
+                discCx,
+                discCy,
+                10f,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(18, 18, 22) },
+            )
+            canvas.drawCircle(
+                discCx,
+                discCy,
+                10.5f,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1.5f
+                    color = Color.argb(110, 255, 255, 255)
+                },
+            )
+
+            // Album Cover Sleeve shifted slightly left over the Vinyl Disc
+            val coverSize = 336f
+            val coverLeft = 20f
+            val coverTop = (size - coverSize) / 2f
+            val coverRect = RectF(coverLeft, coverTop, coverLeft + coverSize, coverTop + coverSize)
+            val cornerRadius = 24f
+
+            val sleeveShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(165, 0, 0, 0)
+            }
+            canvas.drawRoundRect(
+                RectF(coverRect.left + 8f, coverRect.top + 6f, coverRect.right + 14f, coverRect.bottom + 8f),
+                cornerRadius,
+                cornerRadius,
+                sleeveShadowPaint,
+            )
+
+            canvas.save()
+            val sleeveClip = Path().apply {
+                addRoundRect(coverRect, cornerRadius, cornerRadius, Path.Direction.CW)
+            }
+            canvas.clipPath(sleeveClip)
+            if (coverBitmap != null && !coverBitmap.isRecycled) {
+                canvas.drawBitmap(
+                    coverBitmap,
+                    null,
+                    coverRect,
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+                )
+            } else {
+                val fallbackSleevePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(28, 28, 30)
+                }
+                canvas.drawRect(coverRect, fallbackSleevePaint)
+            }
+            canvas.restore()
+
+            val sleeveBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.5f
+                color = Color.argb(56, 255, 255, 255)
+            }
+            canvas.drawRoundRect(coverRect, cornerRadius, cornerRadius, sleeveBorderPaint)
+
+            return output
+        }
 
         fun decodeSampledBitmapFromBytes(bytes: ByteArray, maxDimPx: Int = MAX_ARTWORK_DIM_PX): Bitmap? {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

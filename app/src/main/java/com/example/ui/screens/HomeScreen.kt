@@ -68,6 +68,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
 ) {
     val stats = state.homeStats
+    val fullLibraryQueue = remember(state.tracks) { state.tracks }
 
     LazyColumn(
         modifier = modifier
@@ -243,7 +244,6 @@ fun HomeScreen(
                     ),
                 )
             }
-            val mostPlayedQueue = stats.mostPlayedTracks.map { it.track }
             itemsIndexed(
                 items = stats.mostPlayedTracks,
                 key = { _, item -> "most_${item.track.id}" },
@@ -254,7 +254,14 @@ fun HomeScreen(
                     isActive = state.currentTrack?.id == summary.track.id,
                     isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
                     showDivider = index < stats.mostPlayedTracks.lastIndex,
-                    onClick = { callbacks.onPlayTrack(summary.track, mostPlayedQueue) },
+                    onClick = {
+                        val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
+                            fullLibraryQueue
+                        } else {
+                            listOf(summary.track) + fullLibraryQueue
+                        }
+                        callbacks.onPlayTrack(summary.track, queue)
+                    },
                 )
             }
             item(key = "most_played_spacer") {
@@ -276,7 +283,6 @@ fun HomeScreen(
                     ),
                 )
             }
-            val recentQueue = stats.recentlyPlayedTracks.map { it.track }
             itemsIndexed(
                 items = stats.recentlyPlayedTracks,
                 key = { _, item -> "recent_${item.track.id}" },
@@ -287,7 +293,14 @@ fun HomeScreen(
                     isActive = state.currentTrack?.id == summary.track.id,
                     isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
                     showDivider = index < stats.recentlyPlayedTracks.lastIndex,
-                    onClick = { callbacks.onPlayTrack(summary.track, recentQueue) },
+                    onClick = {
+                        val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
+                            fullLibraryQueue
+                        } else {
+                            listOf(summary.track) + fullLibraryQueue
+                        }
+                        callbacks.onPlayTrack(summary.track, queue)
+                    },
                 )
             }
         }

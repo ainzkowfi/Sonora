@@ -949,16 +949,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         effectsManager.setReverbMix(mix)
     }
 
-    override fun onSetReverbDecaySec(decaySec: Float) {
-        effectsManager.setReverbDecaySec(decaySec)
+    override fun onSetReverbRoomSize(roomSize: Float) {
+        effectsManager.setReverbRoomSize(roomSize)
     }
 
-    override fun onSetReverbDiffusion(diffusion: Float) {
-        effectsManager.setReverbDiffusion(diffusion)
+    override fun onSetReverbDamping(damping: Float) {
+        effectsManager.setReverbDamping(damping)
     }
 
-    override fun onSetReverbWarmth(warmth: Float) {
-        effectsManager.setReverbWarmth(warmth)
+    override fun onSetReverbStereoWidth(width: Float) {
+        effectsManager.setReverbStereoWidth(width)
     }
 
     override fun onSetPlaybackSpeed(speed: Float) {

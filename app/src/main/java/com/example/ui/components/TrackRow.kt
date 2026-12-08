@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -11,9 +10,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,18 +24,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,7 +40,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -62,9 +52,7 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
 import com.example.ui.theme.ThemeTokens
-import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.abs
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -72,23 +60,16 @@ fun TrackRow(
     track: AudioTrack,
     isActive: Boolean,
     isPlaying: Boolean,
-    isFavorite: Boolean,
+    @Suppress("UNUSED_PARAMETER") isFavorite: Boolean,
     showDivider: Boolean,
     onClick: () -> Unit,
-    onToggleFavorite: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onToggleFavorite: () -> Unit = {},
     onLongPress: () -> Unit = {},
     endPadding: Dp = ThemeTokens.TrackRowEndPaddingForRail,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-
-    val swipeThresholdPx = with(density) { 72.dp.toPx() }
-    val maxSwipePx = with(density) { 108.dp.toPx() }
-    val swipeOffsetX = remember(track.id) { Animatable(0f) }
-    var thresholdHapticFired by remember(track.id) { mutableStateOf(false) }
 
     val coverAlpha by animateFloatAsState(
         targetValue = if (isActive) 0.55f else 1.0f,
@@ -100,86 +81,14 @@ fun TrackRow(
         formatTrackDuration(track.durationMs)
     }
 
-    val dragState = rememberDraggableState { delta ->
-        val rawNext = swipeOffsetX.value + delta
-        // Subtle resistance past the 72.dp threshold
-        val dampedDelta = if (abs(rawNext) > swipeThresholdPx) delta * 0.45f else delta
-        val clamped = (swipeOffsetX.value + dampedDelta).coerceIn(-maxSwipePx, maxSwipePx)
-        if (!thresholdHapticFired && abs(clamped) >= swipeThresholdPx) {
-            thresholdHapticFired = true
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        } else if (thresholdHapticFired && abs(clamped) < swipeThresholdPx * 0.85f) {
-            thresholdHapticFired = false
-        }
-        scope.launch {
-            swipeOffsetX.snapTo(clamped)
-        }
-    }
-
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .draggable(
-                state = dragState,
-                orientation = Orientation.Horizontal,
-                onDragStarted = { thresholdHapticFired = false },
-                onDragStopped = {
-                    val triggered = abs(swipeOffsetX.value) >= swipeThresholdPx
-                    if (triggered) {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onToggleFavorite()
-                    }
-                    thresholdHapticFired = false
-                    scope.launch {
-                        swipeOffsetX.animateTo(0f, ThemeTokens.fluidSpring())
-                    }
-                },
-            )
             .testTag("track_row_${track.id}"),
     ) {
-        // Swipe-to-Favorite crimson backdrop revealed only while pulling
-        val currentOffset = swipeOffsetX.value
-        if (abs(currentOffset) > 0.5f) {
-            val pullFraction = (abs(currentOffset) / swipeThresholdPx).coerceIn(0f, 1f)
-            val willToggle = abs(currentOffset) >= swipeThresholdPx
-            val displayFilledHeart = if (willToggle) !isFavorite else isFavorite
-            val heartScale = 0.72f + (0.50f * pullFraction)
-
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(ThemeTokens.CrimsonAccent)
-                    .padding(horizontal = 24.dp),
-                contentAlignment = if (currentOffset >= 0f) {
-                    Alignment.CenterStart
-                } else {
-                    Alignment.CenterEnd
-                },
-            ) {
-                Icon(
-                    imageVector = if (displayFilledHeart) {
-                        Icons.Filled.Favorite
-                    } else {
-                        Icons.Outlined.FavoriteBorder
-                    },
-                    contentDescription = if (isFavorite) "Remove favorite" else "Add favorite",
-                    tint = ThemeTokens.TextPrimary,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .graphicsLayer {
-                            scaleX = heartScale
-                            scaleY = heartScale
-                            alpha = (0.35f + 0.65f * pullFraction).coerceIn(0f, 1f)
-                        },
-                )
-            }
-        }
-
-        // Foreground track row sliding smoothly with spring physics
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { translationX = currentOffset }
                 .background(ThemeTokens.OledBlack)
                 .combinedClickable(
                     interactionSource = remember { MutableInteractionSource() },
