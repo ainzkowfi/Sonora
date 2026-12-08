@@ -110,6 +110,10 @@ data class AppSettingsEntity(
     val bluetoothAutoResumeEnabled: Boolean = false,
     val autoIgnoreSystemAudioEnabled: Boolean = true,
     val repeatMode: Int = DEFAULT_REPEAT_MODE_ALL,
+    val gaplessPlaybackEnabled: Boolean = true,
+    val crossfadeDurationSec: Int = 0,
+    val playPauseFadeEnabled: Boolean = true,
+    val playPauseFadeMs: Int = 350,
 )
 
 @Immutable
@@ -342,7 +346,7 @@ interface TrackLyricOffsetDao {
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -489,6 +493,23 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `gaplessPlaybackEnabled` INTEGER NOT NULL DEFAULT 1"
+                )
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `crossfadeDurationSec` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `playPauseFadeEnabled` INTEGER NOT NULL DEFAULT 1"
+                )
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `playPauseFadeMs` INTEGER NOT NULL DEFAULT 350"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -503,6 +524,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
+                        MIGRATION_7_8,
                     )
                     .build()
                     .also { instance = it }
@@ -658,6 +680,28 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         val current = getAppSettings()
         if (current.repeatMode == repeatMode) return
         appSettingsDao.upsertSettings(current.copy(repeatMode = repeatMode))
+    }
+
+    suspend fun setGaplessPlaybackEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(gaplessPlaybackEnabled = enabled))
+    }
+
+    suspend fun setCrossfadeDurationSec(seconds: Int) {
+        val current = getAppSettings()
+        val clamped = seconds.coerceIn(0, 12)
+        appSettingsDao.upsertSettings(current.copy(crossfadeDurationSec = clamped))
+    }
+
+    suspend fun setPlayPauseFadeEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(playPauseFadeEnabled = enabled))
+    }
+
+    suspend fun setPlayPauseFadeMs(durationMs: Int) {
+        val current = getAppSettings()
+        val clamped = durationMs.coerceIn(0, 800)
+        appSettingsDao.upsertSettings(current.copy(playPauseFadeMs = clamped))
     }
 
     suspend fun setTrackLyricOffset(trackId: Long, offsetMs: Long) {

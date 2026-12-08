@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.AutoAwesomeMotion
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BluetoothAudio
@@ -32,14 +38,18 @@ import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -48,6 +58,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -72,6 +83,7 @@ import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.theme.ThemeTokens
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private data class FolderExclusionToggleItem(
     val path: String,
@@ -133,6 +145,13 @@ fun SettingsScreen(
 
     val excludedCount = folderToggleItems.count { it.isExcluded }
 
+    var crossfadeSliderSec by remember(state.crossfadeDurationSec) {
+        mutableFloatStateOf(state.crossfadeDurationSec.toFloat())
+    }
+    var playPauseFadeSliderMs by remember(state.playPauseFadeMs) {
+        mutableFloatStateOf(state.playPauseFadeMs.toFloat())
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -155,7 +174,7 @@ fun SettingsScreen(
                     letterSpacing = (-0.5).sp,
                 )
                 Text(
-                    text = "Playback, library & OriginOS preferences",
+                    text = "Audio transitions, library & system preferences",
                     color = ThemeTokens.TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -163,81 +182,9 @@ fun SettingsScreen(
             }
         }
 
-        // Section 1: OriginOS Background Survival
-        item(key = "originos_survival_section") {
-            SettingsSectionLabel(title = "ORIGINOS BACKGROUND SURVIVAL")
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(ThemeTokens.ElevatedSurface)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Icon(
-                        imageVector = if (state.isIgnoringBatteryOptimizations) {
-                            Icons.Rounded.CheckCircle
-                        } else {
-                            Icons.Rounded.BatteryChargingFull
-                        },
-                        contentDescription = null,
-                        tint = if (state.isIgnoringBatteryOptimizations) Color(0xFF32D74B) else ThemeTokens.CrimsonAccent,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state.isIgnoringBatteryOptimizations) {
-                                "Unrestricted Battery Active"
-                            } else {
-                                "Battery Optimization Enabled"
-                            },
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (state.isIgnoringBatteryOptimizations) {
-                                "OriginOS keeps paused lossless playback and lock-screen controls alive."
-                            } else {
-                                "OriginOS may kill paused audio services in the background."
-                            },
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 13.sp,
-                        )
-                    }
-                }
-
-                if (!state.isIgnoringBatteryOptimizations) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(ThemeTokens.CrimsonAccent)
-                            .tactilePress { callbacks.onRequestIgnoreBatteryOptimizations() }
-                            .padding(vertical = 12.dp)
-                            .testTag("settings_battery_optimization_button"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Disable Battery Optimization",
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-        }
-
-        // Section 2: Playback & Audio (ReplayGain + BT/Wired Auto-Resume)
-        item(key = "playback_audio_section") {
-            SettingsSectionLabel(title = "PLAYBACK & AUDIO")
+        // Category 1: Audio & Playback
+        item(key = "audio_playback_section") {
+            SettingsSectionLabel(title = "AUDIO & PLAYBACK")
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -245,106 +192,194 @@ fun SettingsScreen(
                     .clip(RoundedCornerShape(18.dp))
                     .background(ThemeTokens.ElevatedSurface),
             ) {
-                Row(
+                // Gapless Playback Toggle
+                SettingsToggleRow(
+                    icon = Icons.Rounded.LinearScale,
+                    iconActive = state.gaplessPlaybackEnabled,
+                    title = "Gapless Playback",
+                    subtitle = if (state.gaplessPlaybackEnabled) {
+                        "Seamless zero-gap transitions across album tracks"
+                    } else {
+                        "Standard decoder handoff between tracks"
+                    },
+                    checked = state.gaplessPlaybackEnabled,
+                    onCheckedChange = callbacks::setGaplessPlaybackEnabled,
+                    testTag = "settings_gapless_switch",
+                )
+
+                SettingsInfoDivider()
+
+                // Crossfade Duration Slider (0s - 12s)
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Equalizer,
-                        contentDescription = null,
-                        tint = if (state.replayGainEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "ReplayGain Normalization",
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesomeMotion,
+                            contentDescription = null,
+                            tint = if (crossfadeSliderSec.roundToInt() > 0) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                            modifier = Modifier.size(20.dp),
                         )
-                        val rgSubtitle = when {
-                            !state.replayGainEnabled -> "Disabled • Play tracks at native master level"
-                            state.activeReplayGainDb != null -> String.format(
-                                Locale.US,
-                                "Active track: %+.2f dB gain tag",
-                                state.activeReplayGainDb,
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Crossfade",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
                             )
-                            else -> "Automatically balances loudness from FLAC & ID3 tags"
+                            Text(
+                                text = "Blend outgoing and incoming tracks smoothly",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 12.sp,
+                            )
                         }
+                        val secDisplay = crossfadeSliderSec.roundToInt()
                         Text(
-                            text = rgSubtitle,
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 12.sp,
+                            text = if (secDisplay == 0) "Off" else "${secDisplay}s",
+                            color = if (secDisplay > 0) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
                             style = TextStyle(fontFeatureSettings = "tnum"),
                         )
                     }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Switch(
-                        checked = state.replayGainEnabled,
-                        onCheckedChange = callbacks::setReplayGainEnabled,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = ThemeTokens.TextPrimary,
-                            checkedTrackColor = ThemeTokens.CrimsonAccent,
-                            uncheckedThumbColor = ThemeTokens.TextPrimary,
-                            uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
-                            uncheckedBorderColor = ThemeTokens.HairlineDivider,
+                    Slider(
+                        value = crossfadeSliderSec,
+                        onValueChange = { crossfadeSliderSec = it },
+                        onValueChangeFinished = {
+                            callbacks.setCrossfadeDurationSec(crossfadeSliderSec.roundToInt())
+                        },
+                        valueRange = 0f..12f,
+                        steps = 11,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ThemeTokens.TextPrimary,
+                            activeTrackColor = ThemeTokens.CrimsonAccent,
+                            inactiveTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
+                            activeTickColor = Color.Transparent,
+                            inactiveTickColor = Color.Transparent,
                         ),
-                        modifier = Modifier.testTag("settings_replay_gain_switch"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_crossfade_slider"),
                     )
                 }
 
                 SettingsInfoDivider()
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                // Play/Pause Volume Fade Toggle + Duration Slider (0ms - 800ms)
+                SettingsToggleRow(
+                    icon = Icons.Rounded.Tune,
+                    iconActive = state.playPauseFadeEnabled,
+                    title = "Play / Pause Smooth Fade",
+                    subtitle = if (state.playPauseFadeEnabled) {
+                        "Softly ramps audio volume over ${playPauseFadeSliderMs.roundToInt()}ms"
+                    } else {
+                        "Instant hard play/pause switching"
+                    },
+                    checked = state.playPauseFadeEnabled,
+                    onCheckedChange = callbacks::setPlayPauseFadeEnabled,
+                    testTag = "settings_play_pause_fade_switch",
+                )
+
+                AnimatedVisibility(
+                    visible = state.playPauseFadeEnabled,
+                    enter = expandVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeIn(),
+                    exit = shrinkVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeOut(),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.BluetoothAudio,
-                        contentDescription = null,
-                        tint = if (state.bluetoothAutoResumeEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Bluetooth / Wired Auto-Resume",
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = "Resume paused queue when headphones or USB DAC reconnect",
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 12.sp,
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 48.dp, end = 16.dp, bottom = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Fade Duration",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "${playPauseFadeSliderMs.roundToInt()} ms",
+                                color = ThemeTokens.CrimsonAccent,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                        Slider(
+                            value = playPauseFadeSliderMs,
+                            onValueChange = { playPauseFadeSliderMs = it },
+                            onValueChangeFinished = {
+                                val snapped = ((playPauseFadeSliderMs / 50f).roundToInt() * 50).coerceIn(0, 800)
+                                playPauseFadeSliderMs = snapped.toFloat()
+                                callbacks.setPlayPauseFadeMs(snapped)
+                            },
+                            valueRange = 0f..800f,
+                            steps = 15,
+                            colors = SliderDefaults.colors(
+                                thumbColor = ThemeTokens.TextPrimary,
+                                activeTrackColor = ThemeTokens.CrimsonAccent,
+                                inactiveTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
+                                activeTickColor = Color.Transparent,
+                                inactiveTickColor = Color.Transparent,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_play_pause_fade_slider"),
                         )
                     }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Switch(
-                        checked = state.bluetoothAutoResumeEnabled,
-                        onCheckedChange = callbacks::setBluetoothAutoResumeEnabled,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = ThemeTokens.TextPrimary,
-                            checkedTrackColor = ThemeTokens.CrimsonAccent,
-                            uncheckedThumbColor = ThemeTokens.TextPrimary,
-                            uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
-                            uncheckedBorderColor = ThemeTokens.HairlineDivider,
-                        ),
-                        modifier = Modifier.testTag("settings_bluetooth_autoresume_switch"),
-                    )
                 }
+
+                SettingsInfoDivider()
+
+                // ReplayGain Normalization
+                val rgSubtitle = when {
+                    !state.replayGainEnabled -> "Disabled • Play tracks at native master level"
+                    state.activeReplayGainDb != null -> String.format(
+                        Locale.US,
+                        "Active track: %+.2f dB gain tag",
+                        state.activeReplayGainDb,
+                    )
+                    else -> "Automatically balances loudness from FLAC & ID3 tags"
+                }
+                SettingsToggleRow(
+                    icon = Icons.Rounded.Equalizer,
+                    iconActive = state.replayGainEnabled,
+                    title = "ReplayGain Normalization",
+                    subtitle = rgSubtitle,
+                    checked = state.replayGainEnabled,
+                    onCheckedChange = callbacks::setReplayGainEnabled,
+                    testTag = "settings_replay_gain_switch",
+                )
+
+                SettingsInfoDivider()
+
+                // Bluetooth / Wired Auto-Resume
+                SettingsToggleRow(
+                    icon = Icons.Rounded.BluetoothAudio,
+                    iconActive = state.bluetoothAutoResumeEnabled,
+                    title = "Bluetooth / Wired Auto-Resume",
+                    subtitle = "Resume paused queue when headphones or USB DAC reconnect",
+                    checked = state.bluetoothAutoResumeEnabled,
+                    onCheckedChange = callbacks::setBluetoothAutoResumeEnabled,
+                    testTag = "settings_bluetooth_autoresume_switch",
+                )
             }
             Spacer(modifier = Modifier.height(20.dp))
         }
 
-        // Section 3: Local Library, Smart Auto-Ignore & Clean Excluded Folders Summary Row
-        item(key = "storage_rescan_section") {
-            SettingsSectionLabel(title = "LOCAL LIBRARY")
+        // Category 2: Library & Storage
+        item(key = "library_storage_section") {
+            SettingsSectionLabel(title = "LIBRARY & STORAGE")
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -418,51 +453,18 @@ fun SettingsScreen(
 
                 SettingsInfoDivider()
 
-                // Smart Auto-Ignore Toggle
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoFixHigh,
-                        contentDescription = null,
-                        tint = if (state.autoIgnoreSystemAudioEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Auto-Ignore System & App Audio",
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = "Automatically hides .nomedia, Android/data, WhatsApp, Messenger, Recordings, Alerts & clips < 30s",
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Switch(
-                        checked = state.autoIgnoreSystemAudioEnabled,
-                        onCheckedChange = callbacks::setAutoIgnoreSystemAudioEnabled,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = ThemeTokens.TextPrimary,
-                            checkedTrackColor = ThemeTokens.CrimsonAccent,
-                            uncheckedThumbColor = ThemeTokens.TextPrimary,
-                            uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
-                            uncheckedBorderColor = ThemeTokens.HairlineDivider,
-                        ),
-                        modifier = Modifier.testTag("settings_auto_ignore_switch"),
-                    )
-                }
+                SettingsToggleRow(
+                    icon = Icons.Rounded.AutoFixHigh,
+                    iconActive = state.autoIgnoreSystemAudioEnabled,
+                    title = "Auto-Ignore System & App Audio",
+                    subtitle = "Automatically hides .nomedia, Android/data, WhatsApp, Messenger, Recordings, Alerts & clips < 30s",
+                    checked = state.autoIgnoreSystemAudioEnabled,
+                    onCheckedChange = callbacks::setAutoIgnoreSystemAudioEnabled,
+                    testTag = "settings_auto_ignore_switch",
+                )
 
                 SettingsInfoDivider()
 
-                // Single Clean Summary Row -> Opens Dedicated Excluded Folders Modal
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -510,9 +512,78 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(20.dp))
         }
 
-        // Section 4: Audio Engine Info
-        item(key = "audio_engine_info_section") {
-            SettingsSectionLabel(title = "AUDIO ENGINE INFO")
+        // Category 3: System & Power (OriginOS Background Survival + Audio Engine Info)
+        item(key = "system_power_section") {
+            SettingsSectionLabel(title = "SYSTEM & POWER")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(ThemeTokens.ElevatedSurface)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = if (state.isIgnoringBatteryOptimizations) {
+                            Icons.Rounded.CheckCircle
+                        } else {
+                            Icons.Rounded.BatteryChargingFull
+                        },
+                        contentDescription = null,
+                        tint = if (state.isIgnoringBatteryOptimizations) Color(0xFF32D74B) else ThemeTokens.CrimsonAccent,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (state.isIgnoringBatteryOptimizations) {
+                                "Unrestricted Battery Active"
+                            } else {
+                                "Battery Optimization Enabled"
+                            },
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (state.isIgnoringBatteryOptimizations) {
+                                "OriginOS keeps paused lossless playback and lock-screen controls alive."
+                            } else {
+                                "OriginOS may kill paused audio services in the background."
+                            },
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+
+                if (!state.isIgnoringBatteryOptimizations) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ThemeTokens.CrimsonAccent)
+                            .tactilePress { callbacks.onRequestIgnoreBatteryOptimizations() }
+                            .padding(vertical = 12.dp)
+                            .testTag("settings_battery_optimization_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Disable Battery Optimization",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -550,7 +621,11 @@ fun SettingsScreen(
                 SettingsInfoDivider()
                 SettingsInfoRow(
                     label = "Output Pipeline",
-                    value = "Gapless • Audio Offload • Extension Preferred",
+                    value = when {
+                        state.crossfadeDurationSec > 0 -> "Crossfade ${state.crossfadeDurationSec}s • Dual Player"
+                        state.gaplessPlaybackEnabled -> "Gapless • Audio Offload • Extension Preferred"
+                        else -> "Standard • Extension Preferred"
+                    },
                 )
                 SettingsInfoDivider()
                 SettingsInfoRow(
@@ -583,6 +658,59 @@ fun SettingsScreen(
                 onIncludeFolder = { item -> callbacks.includeFolder(item.path) },
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconActive: Boolean,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (iconActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = ThemeTokens.TextPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = subtitle,
+                color = ThemeTokens.TextSecondary,
+                fontSize = 12.sp,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = ThemeTokens.TextPrimary,
+                checkedTrackColor = ThemeTokens.CrimsonAccent,
+                uncheckedThumbColor = ThemeTokens.TextPrimary,
+                uncheckedTrackColor = ThemeTokens.ElevatedSurfaceSecondary,
+                uncheckedBorderColor = ThemeTokens.HairlineDivider,
+            ),
+            modifier = Modifier.testTag(testTag),
+        )
     }
 }
 
@@ -638,7 +766,6 @@ private fun ExcludedFoldersManagerSheet(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Search Filter inside Modal
         Row(
             modifier = Modifier
                 .fillMaxWidth()

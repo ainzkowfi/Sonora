@@ -123,6 +123,8 @@ data class PlayerUiState(
     val filteredAlbums: List<AlbumGroup> = emptyList(),
     val filteredFolders: List<AudioFolder> = emptyList(),
     val filteredPlaylists: List<PlaylistWithTracks> = emptyList(),
+    val likedTracks: List<AudioTrack> = emptyList(),
+    val isLikedSongsDetailOpen: Boolean = false,
     val searchQuery: String = "",
     val debouncedSearchQuery: String = "",
     val showFavoritesOnly: Boolean = false,
@@ -144,6 +146,7 @@ data class PlayerUiState(
     val currentTrack: AudioTrack? = null,
     val queue: List<AudioTrack> = emptyList(),
     val currentQueueIndex: Int = -1,
+    val trackTransitionDirection: Int = 1,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -158,6 +161,10 @@ data class PlayerUiState(
     val replayGainEnabled: Boolean = true,
     val bluetoothAutoResumeEnabled: Boolean = false,
     val autoIgnoreSystemAudioEnabled: Boolean = true,
+    val gaplessPlaybackEnabled: Boolean = true,
+    val crossfadeDurationSec: Int = 0,
+    val playPauseFadeEnabled: Boolean = true,
+    val playPauseFadeMs: Int = 350,
     val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
     val sleepTimerRemainingMs: Long = 0L,
     val activeReplayGainDb: Float? = null,
@@ -176,6 +183,8 @@ interface PlayerCallbacks {
     fun onSearchQueryChange(query: String)
     fun onToggleFavoritesFilter()
     fun onToggleFavorite(trackId: Long)
+    fun onAddFavorite(trackId: Long)
+    fun onOpenLikedSongs(open: Boolean)
     fun onOpenArtist(artistName: String?)
     fun onOpenAlbum(albumName: String?)
     fun onOpenFolder(folderPath: String?, folderName: String = "")
@@ -209,6 +218,10 @@ interface PlayerCallbacks {
     fun setReplayGainEnabled(enabled: Boolean)
     fun setBluetoothAutoResumeEnabled(enabled: Boolean)
     fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean)
+    fun setGaplessPlaybackEnabled(enabled: Boolean)
+    fun setCrossfadeDurationSec(seconds: Int)
+    fun setPlayPauseFadeEnabled(enabled: Boolean)
+    fun setPlayPauseFadeMs(durationMs: Int)
     fun onSetEqEnabled(enabled: Boolean)
     fun onSetEqBandLevel(bandIndex: Short, levelMb: Short)
     fun onApplyEqPreset(presetIndex: Int)

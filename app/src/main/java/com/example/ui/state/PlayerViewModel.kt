@@ -79,6 +79,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var activeTrackMetadataJob: Job? = null
     private var positionTickerJob: Job? = null
     private var attemptedColdRestore: Boolean = false
+    private var pendingTransitionDirection: Int = 1
 
     @Volatile
     private var anchorPositionMs: Long = 0L
@@ -252,6 +253,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             replayGainEnabled = bundle.settings.replayGainEnabled,
                             bluetoothAutoResumeEnabled = bundle.settings.bluetoothAutoResumeEnabled,
                             autoIgnoreSystemAudioEnabled = bundle.settings.autoIgnoreSystemAudioEnabled,
+                            gaplessPlaybackEnabled = bundle.settings.gaplessPlaybackEnabled,
+                            crossfadeDurationSec = bundle.settings.crossfadeDurationSec,
+                            playPauseFadeEnabled = bundle.settings.playPauseFadeEnabled,
+                            playPauseFadeMs = bundle.settings.playPauseFadeMs,
                             sleepTimerOption = bundle.runtimeInfo.sleepTimerOption,
                             sleepTimerRemainingMs = bundle.runtimeInfo.sleepTimerRemainingMs,
                             activeReplayGainDb = bundle.runtimeInfo.activeReplayGainDb,
@@ -312,7 +317,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onSelectLibrarySubTab(subTab: LibrarySubTab) {
-        _uiState.update { it.copy(selectedLibrarySubTab = subTab) }
+        _uiState.update { state ->
+            state.copy(
+                selectedLibrarySubTab = subTab,
+                isLikedSongsDetailOpen = if (subTab == LibrarySubTab.PLAYLISTS) state.isLikedSongsDetailOpen else false,
+            )
+        }
     }
 
     override fun onSelectSortOption(sortOption: SortOption) {
@@ -376,6 +386,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    override fun onAddFavorite(trackId: Long) {
+        if (trackId in _uiState.value.favoriteTrackIds) return
+        viewModelScope.launch {
+            repository.setFavorite(trackId, true)
+        }
+    }
+
+    override fun onOpenLikedSongs(open: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                isLikedSongsDetailOpen = open,
+                selectedPlaylistId = if (open) null else state.selectedPlaylistId,
+                selectedPlaylist = if (open) null else state.selectedPlaylist,
+            )
+        }
+    }
+
     override fun onOpenArtist(artistName: String?) {
         _uiState.update { state ->
             val artistTracks = if (artistName != null) {
@@ -424,6 +451,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         _uiState.update { state ->
             val playlist = playlistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
             state.copy(
+                isLikedSongsDetailOpen = if (playlistId != null) false else state.isLikedSongsDetailOpen,
                 selectedPlaylistId = playlistId,
                 selectedPlaylist = playlist,
             )
@@ -502,6 +530,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = sourceList.ifEmpty { listOf(track) }
         val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         val controller = mediaController ?: return
+        pendingTransitionDirection = 1
 
         val mediaItems = queue.map { it.toMediaItem() }
         controller.setMediaItems(mediaItems, startIndex, 0L)
@@ -516,6 +545,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 queue = queue,
                 currentQueueIndex = startIndex,
                 currentTrack = queue[startIndex],
+                trackTransitionDirection = 1,
                 isPlaying = true,
                 positionMs = 0L,
                 durationMs = queue[startIndex].durationMs,
@@ -535,6 +565,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = _uiState.value.queue
         if (index !in queue.indices) return
         val controller = mediaController ?: return
+        pendingTransitionDirection = if (index >= _uiState.value.currentQueueIndex) 1 else -1
+        if (controller.playbackState == Player.STATE_IDLE) {
+            controller.prepare()
+        }
         controller.seekToDefaultPosition(index)
         controller.play()
     }
@@ -640,6 +674,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onSkipNext() {
         val controller = mediaController ?: return
+        pendingTransitionDirection = 1
+        if (controller.playbackState == Player.STATE_IDLE && controller.mediaItemCount > 0) {
+            controller.prepare()
+        }
         if (controller.hasNextMediaItem()) {
             controller.seekToNextMediaItem()
             controller.play()
@@ -657,10 +695,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
             _uiState.update { it.copy(positionMs = 0L) }
         } else if (controller.hasPreviousMediaItem()) {
+            pendingTransitionDirection = -1
+            if (controller.playbackState == Player.STATE_IDLE) {
+                controller.prepare()
+            }
             controller.seekToPreviousMediaItem()
             controller.play()
         } else {
-            controller.seekTo(0L)
+            pendingTransitionDirection = -1
+            if (controller.mediaItemCount > 1 && controller.repeatMode == Player.REPEAT_MODE_ALL) {
+                controller.seekToDefaultPosition(controller.mediaItemCount - 1)
+                controller.play()
+            } else {
+                controller.seekTo(0L)
+            }
         }
     }
 
@@ -738,6 +786,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    override fun setGaplessPlaybackEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setGaplessPlaybackEnabled(enabled)
+        }
+    }
+
+    override fun setCrossfadeDurationSec(seconds: Int) {
+        viewModelScope.launch {
+            repository.setCrossfadeDurationSec(seconds)
+        }
+    }
+
+    override fun setPlayPauseFadeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setPlayPauseFadeEnabled(enabled)
+        }
+    }
+
+    override fun setPlayPauseFadeMs(durationMs: Int) {
+        viewModelScope.launch {
+            repository.setPlayPauseFadeMs(durationMs)
+        }
+    }
+
     override fun onSetEqEnabled(enabled: Boolean) {
         effectsManager.setEnabled(enabled)
     }
@@ -811,6 +883,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             ?: state.tracks.firstOrNull { it.id == mediaId }
             ?: allScannedTracks.firstOrNull { it.id == mediaId }
 
+        val oldIndex = state.currentQueueIndex
+        val resolvedDirection = when {
+            oldIndex >= 0 && index in resolvedQueue.indices && index != oldIndex -> {
+                when {
+                    oldIndex == resolvedQueue.lastIndex && index == 0 -> 1
+                    oldIndex == 0 && index == resolvedQueue.lastIndex -> -1
+                    index > oldIndex -> 1
+                    else -> -1
+                }
+            }
+            pendingTransitionDirection != 0 -> pendingTransitionDirection
+            else -> 1
+        }
+        pendingTransitionDirection = 1
+
         val duration = player.duration.takeIf { it > 0L } ?: matchedTrack?.durationMs ?: 0L
         val resolvedOffset = matchedTrack?.let { state.trackLyricOffsets[it.id] ?: 0L } ?: 0L
         _uiState.update {
@@ -818,6 +905,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 queue = resolvedQueue,
                 currentTrack = matchedTrack ?: it.currentTrack,
                 currentQueueIndex = if (index in resolvedQueue.indices) index else it.currentQueueIndex,
+                trackTransitionDirection = resolvedDirection,
                 positionMs = player.currentPosition.coerceAtLeast(0L),
                 durationMs = duration,
                 activeLyricOffsetMs = resolvedOffset,
@@ -943,6 +1031,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     private fun recomputeFilteredCollections(state: PlayerUiState): PlayerUiState {
         val q = state.debouncedSearchQuery.trim().lowercase()
+        val trackById = state.tracks.associateBy { it.id }
+        val likedTracks = state.favoriteTrackIds.mapNotNull { favId -> trackById[favId] }
+
         val baseTracks = if (state.showFavoritesOnly) {
             state.tracks.filter { it.id in state.favoriteTrackIds }
         } else {
@@ -1052,6 +1143,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             filteredAlbums = albums,
             filteredFolders = filteredFolders,
             filteredPlaylists = filteredPlaylists,
+            likedTracks = likedTracks,
             selectedArtistTracks = artistTracks,
             selectedAlbumTracks = albumTracks,
             selectedFolderTracks = folderTracks,

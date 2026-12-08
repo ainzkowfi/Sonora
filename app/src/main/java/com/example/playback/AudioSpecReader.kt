@@ -16,6 +16,7 @@ data class AudioSpec(
     val sampleRateHz: Int,
     val channelCount: Int?,
     val bitrateBps: Int?,
+    val fileSizeBytes: Long? = null,
 ) {
     fun formattedSampleRate(): String? {
         if (sampleRateHz <= 0) return null
@@ -39,6 +40,17 @@ data class AudioSpec(
         val bps = bitrateBps ?: return null
         if (bps <= 0) return null
         return "${bps / 1000} kbps"
+    }
+
+    fun formattedFileSize(): String? {
+        val bytes = fileSizeBytes ?: return null
+        if (bytes <= 0L) return null
+        return when {
+            bytes >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", bytes / 1_073_741_824.0)
+            bytes >= 1_048_576L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
+            bytes >= 1_024L -> "${bytes / 1_024L} KB"
+            else -> "$bytes B"
+        }
     }
 
     fun toDisplayLabel(): String {
@@ -110,22 +122,21 @@ object AudioSpecReader {
                 } else {
                     null
                 }
+                val fileLengthBytes = runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                }.getOrNull()?.takeIf { it > 0L }
+
                 var bitrate = if (format.containsKey(MediaFormat.KEY_BIT_RATE)) {
                     format.getInteger(MediaFormat.KEY_BIT_RATE).takeIf { it > 0 }
                 } else {
                     null
                 }
 
-                if (bitrate == null && format.containsKey(MediaFormat.KEY_DURATION)) {
+                if (bitrate == null && fileLengthBytes != null && format.containsKey(MediaFormat.KEY_DURATION)) {
                     val durationUs = format.getLong(MediaFormat.KEY_DURATION)
                     if (durationUs > 0L) {
-                        val fileLengthBytes = runCatching {
-                            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
-                        }.getOrNull() ?: -1L
-                        if (fileLengthBytes > 0L) {
-                            bitrate = ((fileLengthBytes * 8.0) / (durationUs / 1_000_000.0)).toInt()
-                                .takeIf { it > 0 }
-                        }
+                        bitrate = ((fileLengthBytes * 8.0) / (durationUs / 1_000_000.0)).toInt()
+                            .takeIf { it > 0 }
                     }
                 }
 
@@ -142,6 +153,7 @@ object AudioSpecReader {
                     sampleRateHz = sampleRate,
                     channelCount = channelCount,
                     bitrateBps = bitrate,
+                    fileSizeBytes = fileLengthBytes,
                 ).also { spec ->
                     specCache.put(cacheKey, spec)
                 }

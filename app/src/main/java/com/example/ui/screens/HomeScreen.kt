@@ -52,7 +52,9 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.ui.components.AnimatedEqualizerBars
 import com.example.ui.components.tactilePress
+import com.example.ui.state.AppTab
 import com.example.ui.state.FavoriteArtistSummary
+import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.state.TrackPlaySummary
@@ -121,7 +123,14 @@ fun HomeScreen(
                     icon = Icons.Filled.Favorite,
                     label = "Liked Songs",
                     value = stats.likedSongsCount.toString(),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("home_liked_songs_tile"),
+                    onClick = {
+                        callbacks.onSelectTab(AppTab.LIBRARY)
+                        callbacks.onSelectLibrarySubTab(LibrarySubTab.PLAYLISTS)
+                        callbacks.onOpenLikedSongs(true)
+                    },
                 )
             }
             Spacer(modifier = Modifier.height(16.dp))
@@ -291,11 +300,13 @@ private fun StatSummaryTile(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
 ) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .background(ThemeTokens.ElevatedSurface)
+            .then(if (onClick != null) Modifier.tactilePress(onClick = onClick) else Modifier)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

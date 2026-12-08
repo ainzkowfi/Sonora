@@ -44,6 +44,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
@@ -80,6 +81,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -681,119 +684,153 @@ private fun PlaylistsSubTabContent(
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = state.selectedPlaylistId != null) {
-        callbacks.onOpenPlaylist(null)
+    BackHandler(enabled = state.isLikedSongsDetailOpen || state.selectedPlaylistId != null) {
+        if (state.isLikedSongsDetailOpen) {
+            callbacks.onOpenLikedSongs(false)
+        } else {
+            callbacks.onOpenPlaylist(null)
+        }
+    }
+
+    val detailKey = when {
+        state.isLikedSongsDetailOpen -> "liked_songs"
+        state.selectedPlaylist != null -> "playlist_${state.selectedPlaylist.id}"
+        else -> null
     }
 
     AnimatedContent(
-        targetState = state.selectedPlaylist,
+        targetState = detailKey,
         transitionSpec = { sharedAxisTransition(forward = targetState != null) },
         label = "playlist_drilldown",
-    ) { openedPlaylist ->
-        if (openedPlaylist == null) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("playlists_list"),
-                contentPadding = PaddingValues(bottom = bottomDockClearance),
-            ) {
-                item(key = "create_playlist_cta") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 8.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(ThemeTokens.ElevatedSurface)
-                            .tactilePress { showCreateDialog = true }
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .testTag("create_playlist_button"),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ThemeTokens.CrimsonAccent),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = null,
-                                tint = ThemeTokens.TextPrimary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "New Playlist",
-                                color = ThemeTokens.CrimsonAccent,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "Create an offline lossless playlist",
-                                color = ThemeTokens.TextSecondary,
-                                fontSize = 12.sp,
-                            )
-                        }
-                    }
-                }
+    ) { activeDetailKey ->
+        when {
+            activeDetailKey == "liked_songs" -> {
+                LikedSongsDetailView(
+                    tracks = state.likedTracks,
+                    state = state,
+                    callbacks = callbacks,
+                    bottomDockClearance = bottomDockClearance,
+                    onBack = { callbacks.onOpenLikedSongs(false) },
+                    onOpenPlaylistSheet = onOpenPlaylistSheet,
+                )
+            }
 
-                if (state.filteredPlaylists.isEmpty()) {
-                    item(key = "empty_playlists_state") {
-                        Column(
+            activeDetailKey != null && state.selectedPlaylist != null -> {
+                PlaylistDrillDownView(
+                    playlist = state.selectedPlaylist,
+                    state = state,
+                    callbacks = callbacks,
+                    bottomDockClearance = bottomDockClearance,
+                    onBack = { callbacks.onOpenPlaylist(null) },
+                    onOpenPlaylistSheet = onOpenPlaylistSheet,
+                )
+            }
+
+            else -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("playlists_list"),
+                    contentPadding = PaddingValues(bottom = bottomDockClearance),
+                ) {
+                    item(key = "create_playlist_cta") {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 36.dp, vertical = 48.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 8.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ThemeTokens.ElevatedSurface)
+                                .tactilePress { showCreateDialog = true }
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("create_playlist_button"),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.QueueMusic,
-                                contentDescription = null,
-                                tint = ThemeTokens.TextSecondary,
-                                modifier = Modifier.size(44.dp),
-                            )
-                            Text(
-                                text = if (state.debouncedSearchQuery.isNotBlank()) "No Matching Playlists" else "No Playlists Yet",
-                                color = ThemeTokens.TextPrimary,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                text = "Tap New Playlist or use the ••• menu on any song to build your offline collection.",
-                                color = ThemeTokens.TextSecondary,
-                                fontSize = 14.sp,
-                                textAlign = TextAlign.Center,
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ThemeTokens.CrimsonAccent),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = ThemeTokens.TextPrimary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "New Playlist",
+                                    color = ThemeTokens.CrimsonAccent,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Create an offline lossless playlist",
+                                    color = ThemeTokens.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
                     }
-                } else {
-                    itemsIndexed(
-                        items = state.filteredPlaylists,
-                        key = { _, playlist -> playlist.id },
-                    ) { index, playlist ->
-                        PlaylistCardRow(
-                            playlist = playlist,
-                            showDivider = index < state.filteredPlaylists.lastIndex,
-                            onClick = { callbacks.onOpenPlaylist(playlist.id) },
-                            onDelete = { callbacks.deletePlaylist(playlist.id) },
-                            modifier = Modifier.animateItem(),
+
+                    // Pinned Liked Songs Entry at the Top of Playlists
+                    item(key = "pinned_liked_songs") {
+                        PinnedLikedSongsRow(
+                            likedCount = state.likedTracks.size,
+                            showDivider = state.filteredPlaylists.isNotEmpty(),
+                            onClick = { callbacks.onOpenLikedSongs(true) },
                         )
+                    }
+
+                    if (state.filteredPlaylists.isEmpty()) {
+                        item(key = "empty_playlists_state") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 36.dp, vertical = 32.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.QueueMusic,
+                                    contentDescription = null,
+                                    tint = ThemeTokens.TextSecondary,
+                                    modifier = Modifier.size(40.dp),
+                                )
+                                Text(
+                                    text = if (state.debouncedSearchQuery.isNotBlank()) "No Matching Playlists" else "No Custom Playlists Yet",
+                                    color = ThemeTokens.TextPrimary,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    text = "Tap New Playlist or use the ••• menu on any song to build your offline collection.",
+                                    color = ThemeTokens.TextSecondary,
+                                    fontSize = 14.sp,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    } else {
+                        itemsIndexed(
+                            items = state.filteredPlaylists,
+                            key = { _, playlist -> playlist.id },
+                        ) { index, playlist ->
+                            PlaylistCardRow(
+                                playlist = playlist,
+                                showDivider = index < state.filteredPlaylists.lastIndex,
+                                onClick = { callbacks.onOpenPlaylist(playlist.id) },
+                                onDelete = { callbacks.deletePlaylist(playlist.id) },
+                                modifier = Modifier.animateItem(),
+                            )
+                        }
                     }
                 }
             }
-        } else {
-            PlaylistDrillDownView(
-                playlist = openedPlaylist,
-                state = state,
-                callbacks = callbacks,
-                bottomDockClearance = bottomDockClearance,
-                onBack = { callbacks.onOpenPlaylist(null) },
-                onOpenPlaylistSheet = onOpenPlaylistSheet,
-            )
         }
     }
 
@@ -805,6 +842,230 @@ private fun PlaylistsSubTabContent(
                 showCreateDialog = false
             },
         )
+    }
+}
+
+@Composable
+private fun PinnedLikedSongsRow(
+    likedCount: Int,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .testTag("pinned_liked_songs_row"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                ThemeTokens.CrimsonAccent,
+                                Color(0xFF7D1128),
+                            )
+                        )
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Favorite,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Liked Songs",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "$likedCount ${if (likedCount == 1) "song" else "songs"} • Auto Playlist",
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+        if (showDivider) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 86.dp, end = 16.dp),
+                thickness = ThemeTokens.DividerThickness,
+                color = ThemeTokens.HairlineDivider,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LikedSongsDetailView(
+    tracks: List<AudioTrack>,
+    state: PlayerUiState,
+    callbacks: PlayerCallbacks,
+    bottomDockClearance: Dp,
+    onBack: () -> Unit,
+    onOpenPlaylistSheet: (AudioTrack) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("liked_songs_detail_screen"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 6.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .tactilePress(onClick = onBack)
+                    .testTag("liked_songs_back_button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = ThemeTokens.TextPrimary,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+            Text(
+                text = "Playlists",
+                color = ThemeTokens.CrimsonAccent,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.tactilePress(onClick = onBack),
+            )
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = bottomDockClearance),
+        ) {
+            item(key = "liked_songs_hero_header") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(144.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        ThemeTokens.CrimsonAccent,
+                                        Color(0xFF7D1128),
+                                    )
+                                )
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Favorite,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(62.dp),
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = "Liked Songs",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${tracks.size} ${if (tracks.size == 1) "song" else "songs"}",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+
+                    if (tracks.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        DetailPlayShuffleRow(
+                            onPlay = { callbacks.onPlayTrack(tracks.first(), tracks) },
+                            onShuffle = { callbacks.onPlayShuffled(tracks) },
+                            playTag = "liked_songs_play_button",
+                            shuffleTag = "liked_songs_shuffle_button",
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+
+            if (tracks.isEmpty()) {
+                item(key = "liked_songs_empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 36.dp, vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "No Liked Songs Yet",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = "Tap the heart button or double-tap album artwork in the player to add songs here.",
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    items = tracks,
+                    key = { _, track -> "liked_${track.id}" },
+                ) { index, track ->
+                    TrackRow(
+                        track = track,
+                        isActive = state.currentTrack?.id == track.id,
+                        isPlaying = state.isPlaying && state.currentTrack?.id == track.id,
+                        isFavorite = track.id in state.favoriteTrackIds,
+                        showDivider = index < tracks.lastIndex,
+                        onClick = { callbacks.onPlayTrack(track, tracks) },
+                        onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
+                        onLongPress = { onOpenPlaylistSheet(track) },
+                        endPadding = 16.dp,
+                        modifier = Modifier.animateItem(),
+                    )
+                }
+            }
+        }
     }
 }
 
