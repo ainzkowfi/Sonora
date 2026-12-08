@@ -110,6 +110,7 @@ class PlaybackService : MediaSessionService() {
     private var sleepFadeMultiplier: Float = 1.0f
     private var playPauseFadeMultiplier: Float = 1.0f
     private var crossfadeIncomingGain: Float = 1.0f
+    private var eqTransitionDuckMultiplier: Float = 1.0f
 
     private var favoriteTrackIdsCache: Set<Long> = emptySet()
 
@@ -126,13 +127,14 @@ class PlaybackService : MediaSessionService() {
     private var crossfadeTriggeredTransition: Boolean = false
     private var tailBaseLinearGain: Float = 1.0f
 
-    // Persistent Listening Duration & Strict Natural Completion (>= 90%) Play Count tracking
+    // Persistent Listening Duration, 5s Recent Play & Strict Natural Completion (>= 90%) Play Count tracking
     private var activeStatsTrackId: Long? = null
     private var activeStatsTrackDurationMs: Long = 0L
     private var activeTrackAccumulatedPlayMs: Long = 0L
     private var activeListeningLastTickElapsedMs: Long = 0L
     private var activeUnflushedListeningMs: Long = 0L
     private var activePlayCountRecorded: Boolean = false
+    private var activeRecentPlayRecorded: Boolean = false
 
     private var replayGainJob: Job? = null
     private var volumeEaseJob: Job? = null
@@ -263,6 +265,7 @@ class PlaybackService : MediaSessionService() {
             activeTrackAccumulatedPlayMs = 0L
             activeUnflushedListeningMs = 0L
             activePlayCountRecorded = false
+            activeRecentPlayRecorded = false
             activeListeningLastTickElapsedMs = if (p?.isPlaying == true) SystemClock.elapsedRealtime() else 0L
 
             if (sleepTimerOption == SleepTimerOption.END_OF_TRACK && p != null) {
@@ -308,6 +311,12 @@ class PlaybackService : MediaSessionService() {
                 if (sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
                     clearSleepTimerState()
                 }
+            }
+        }
+
+        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                persistCurrentPlaybackSnapshot()
             }
         }
     }
@@ -388,11 +397,15 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         serviceStartedElapsedMs = SystemClock.elapsedRealtime()
         effectsManager = AudioEffectsManager.getInstance(applicationContext)
+        effectsManager.setVolumeDuckCallback { multiplier ->
+            eqTransitionDuckMultiplier = multiplier.coerceIn(0f, 1f)
+            applyCombinedVolume()
+        }
         repository = LibraryPreferencesRepository(AppDatabase.getInstance(applicationContext))
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         renderersFactory = DefaultRenderersFactory(this)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -581,6 +594,14 @@ class PlaybackService : MediaSessionService() {
             val delta = (now - activeListeningLastTickElapsedMs).coerceAtLeast(0L)
             activeUnflushedListeningMs += delta
             activeTrackAccumulatedPlayMs += delta
+            val trackId = activeStatsTrackId
+            if (trackId != null && !activeRecentPlayRecorded && activeTrackAccumulatedPlayMs >= RECENT_PLAY_MIN_THRESHOLD_MS) {
+                activeRecentPlayRecorded = true
+                val playedAt = System.currentTimeMillis()
+                ioStatsScope.launch {
+                    repository.recordRecentPlay(trackId, playedAt)
+                }
+            }
         }
         activeListeningLastTickElapsedMs = if (currentPlayer?.isPlaying == true) now else 0L
     }
@@ -835,8 +856,13 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun applyCombinedVolume() {
-        val target = (currentNormalizedVolume * sleepFadeMultiplier * playPauseFadeMultiplier * crossfadeIncomingGain)
-            .coerceIn(0f, 1.0f)
+        val target = (
+            currentNormalizedVolume *
+                sleepFadeMultiplier *
+                playPauseFadeMultiplier *
+                crossfadeIncomingGain *
+                eqTransitionDuckMultiplier
+            ).coerceIn(0f, 1.0f)
         player?.volume = target
     }
 
@@ -1009,6 +1035,7 @@ class PlaybackService : MediaSessionService() {
         crossfadeRampJob?.cancel()
         replayGainJob?.cancel()
         periodicSnapshotJob?.cancel()
+        effectsManager.setVolumeDuckCallback(null)
         tailPlayer?.release()
         tailPlayer = null
         player?.removeListener(playerListener)
@@ -1083,6 +1110,7 @@ class PlaybackService : MediaSessionService() {
         private const val MIN_REPLAY_GAIN_LINEAR = 0.15f
         private const val DEVICE_CALLBACK_GRACE_MS = 2_500L
         private const val COMPLETION_THRESHOLD_RATIO = 0.90
+        private const val RECENT_PLAY_MIN_THRESHOLD_MS = 5_000L
 
         private val EXTERNAL_AUDIO_OUTPUT_TYPES = setOf(
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,

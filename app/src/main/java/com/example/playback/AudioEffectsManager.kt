@@ -8,10 +8,16 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 @Immutable
 data class EqBand(
@@ -36,11 +42,22 @@ data class EqState(
 
 class AudioEffectsManager private constructor() {
 
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
+    private var toggleTransitionJob: Job? = null
+    private var volumeDuckCallback: ((Float) -> Unit)? = null
 
     private val _state = MutableStateFlow(EqState())
     val state: StateFlow<EqState> = _state.asStateFlow()
+
+    fun setVolumeDuckCallback(callback: ((Float) -> Unit)?) {
+        volumeDuckCallback = callback
+        if (callback != null) {
+            callback(1.0f)
+        }
+    }
 
     @Synchronized
     fun attachToAudioSession(sessionId: Int) {
@@ -61,9 +78,16 @@ class AudioEffectsManager private constructor() {
 
         runCatching {
             newBass = BassBoost(0, sessionId).apply {
-                enabled = previousState.isEnabled && previousState.bassBoostStrength > 0
-                if (strengthSupported) {
-                    setStrength(previousState.bassBoostStrength.coerceIn(0, 1000))
+                if (previousState.isEnabled && previousState.bassBoostStrength > 0) {
+                    if (strengthSupported) {
+                        setStrength(previousState.bassBoostStrength.coerceIn(0, 1000))
+                    }
+                    enabled = true
+                } else {
+                    if (strengthSupported) {
+                        setStrength(0)
+                    }
+                    enabled = false
                 }
             }
         }
@@ -91,12 +115,19 @@ class AudioEffectsManager private constructor() {
         val bands = (0 until bandCount).map { idx ->
             val shortIdx = idx.toShort()
             val savedLevel = previousState.bands.getOrNull(idx)?.levelMb
-            if (savedLevel != null) {
-                runCatching { eq.setBandLevel(shortIdx, savedLevel.coerceIn(minLevel, maxLevel)) }
+            val desiredUiLevel = savedLevel?.coerceIn(minLevel, maxLevel)
+                ?: runCatching { eq.getBandLevel(shortIdx) }.getOrDefault(0.toShort())
+
+            if (previousState.isEnabled) {
+                if (savedLevel != null) {
+                    runCatching { eq.setBandLevel(shortIdx, desiredUiLevel) }
+                }
+            } else {
+                runCatching { eq.setBandLevel(shortIdx, 0.toShort()) }
             }
-            val currentLevel = runCatching { eq.getBandLevel(shortIdx) }.getOrDefault(0.toShort())
+
             val centerHz = runCatching { eq.getCenterFreq(shortIdx) / 1000 }.getOrDefault(1000)
-            EqBand(index = shortIdx, centerFreqHz = centerHz, levelMb = currentLevel)
+            EqBand(index = shortIdx, centerFreqHz = centerHz, levelMb = desiredUiLevel)
         }
 
         val presetCount = runCatching { eq.numberOfPresets.toInt() }.getOrDefault(0)
@@ -118,22 +149,84 @@ class AudioEffectsManager private constructor() {
         )
     }
 
-    @Synchronized
     fun setEnabled(enabled: Boolean) {
-        runCatching { equalizer?.enabled = enabled }
-        runCatching {
-            bassBoost?.let { bb ->
-                bb.enabled = enabled && _state.value.bassBoostStrength > 0
+        _state.update { it.copy(isEnabled = enabled) }
+        toggleTransitionJob?.cancel()
+        toggleTransitionJob = mainScope.launch {
+            if (!enabled) {
+                // Smoothly duck volume, flatten hardware bands/bass first, disable DSP, then restore volume
+                val duckSteps = 4
+                for (i in 1..duckSteps) {
+                    val t = i / duckSteps.toFloat()
+                    volumeDuckCallback?.invoke(1.0f - (0.30f * t))
+                    delay(12L)
+                }
+
+                synchronized(this@AudioEffectsManager) {
+                    val current = _state.value
+                    val zero: Short = 0
+                    current.bands.forEach { band ->
+                        runCatching { equalizer?.setBandLevel(band.index, zero) }
+                    }
+                    runCatching {
+                        bassBoost?.let { bb ->
+                            if (bb.strengthSupported) bb.setStrength(zero)
+                            bb.enabled = false
+                        }
+                    }
+                    runCatching { equalizer?.enabled = false }
+                }
+
+                val restoreSteps = 5
+                for (i in 1..restoreSteps) {
+                    val t = i / restoreSteps.toFloat()
+                    volumeDuckCallback?.invoke(0.70f + (0.30f * t))
+                    delay(14L)
+                }
+                volumeDuckCallback?.invoke(1.0f)
+            } else {
+                // Smoothly duck slightly, restore saved UI fader levels into hardware, enable DSP, then restore volume
+                val duckSteps = 3
+                for (i in 1..duckSteps) {
+                    val t = i / duckSteps.toFloat()
+                    volumeDuckCallback?.invoke(1.0f - (0.22f * t))
+                    delay(10L)
+                }
+
+                synchronized(this@AudioEffectsManager) {
+                    val current = _state.value
+                    runCatching { equalizer?.enabled = true }
+                    current.bands.forEach { band ->
+                        val clamped = band.levelMb.coerceIn(current.minBandLevelMb, current.maxBandLevelMb)
+                        runCatching { equalizer?.setBandLevel(band.index, clamped) }
+                    }
+                    runCatching {
+                        bassBoost?.let { bb ->
+                            val strength = current.bassBoostStrength.coerceIn(0, 1000)
+                            if (bb.strengthSupported) bb.setStrength(strength)
+                            bb.enabled = strength > 0
+                        }
+                    }
+                }
+
+                val restoreSteps = 4
+                for (i in 1..restoreSteps) {
+                    val t = i / restoreSteps.toFloat()
+                    volumeDuckCallback?.invoke(0.78f + (0.22f * t))
+                    delay(12L)
+                }
+                volumeDuckCallback?.invoke(1.0f)
             }
         }
-        _state.update { it.copy(isEnabled = enabled) }
     }
 
     @Synchronized
     fun setBandLevel(bandIndex: Short, levelMb: Short) {
         val current = _state.value
         val clamped = levelMb.coerceIn(current.minBandLevelMb, current.maxBandLevelMb)
-        runCatching { equalizer?.setBandLevel(bandIndex, clamped) }
+        if (current.isEnabled) {
+            runCatching { equalizer?.setBandLevel(bandIndex, clamped) }
+        }
         val updatedBands = current.bands.map { band ->
             if (band.index == bandIndex) band.copy(levelMb = clamped) else band
         }
@@ -154,6 +247,9 @@ class AudioEffectsManager private constructor() {
         runCatching { eq.usePreset(presetIndex.toShort()) }
         val refreshedBands = current.bands.map { band ->
             val lvl = runCatching { eq.getBandLevel(band.index) }.getOrDefault(band.levelMb)
+            if (!current.isEnabled) {
+                runCatching { eq.setBandLevel(band.index, 0.toShort()) }
+            }
             band.copy(levelMb = lvl)
         }
         _state.update {
@@ -167,11 +263,19 @@ class AudioEffectsManager private constructor() {
     @Synchronized
     fun setBassBoostStrength(strength: Short) {
         val clamped = strength.coerceIn(0, 1000)
+        val isEqOn = _state.value.isEnabled
         runCatching {
             bassBoost?.let { bb ->
-                bb.enabled = _state.value.isEnabled && clamped > 0
-                if (bb.strengthSupported) {
-                    bb.setStrength(clamped)
+                if (isEqOn) {
+                    bb.enabled = clamped > 0
+                    if (bb.strengthSupported) {
+                        bb.setStrength(clamped)
+                    }
+                } else {
+                    if (bb.strengthSupported) {
+                        bb.setStrength(0)
+                    }
+                    bb.enabled = false
                 }
             }
         }
@@ -203,6 +307,8 @@ class AudioEffectsManager private constructor() {
 
     @Synchronized
     fun release() {
+        toggleTransitionJob?.cancel()
+        volumeDuckCallback?.invoke(1.0f)
         releaseEffectsOnly()
         _state.update { it.copy(audioSessionId = 0, isSupported = false) }
     }

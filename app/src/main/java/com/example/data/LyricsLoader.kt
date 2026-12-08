@@ -101,7 +101,7 @@ object LyricsLoader {
 
             val matches = LRC_TAG_REGEX.findAll(line).toList()
             if (matches.isNotEmpty()) {
-                val contentText = LRC_TAG_REGEX.replace(line, "").trim()
+                val contentText = sanitizeLyricText(LRC_TAG_REGEX.replace(line, ""))
                 for (m in matches) {
                     val minutes = m.groupValues[1].toLongOrNull() ?: 0L
                     val seconds = m.groupValues[2].toLongOrNull() ?: 0L
@@ -126,13 +126,19 @@ object LyricsLoader {
         }
 
         val plainLines = normalized.lines()
-            .map { it.trim() }
+            .map { sanitizeLyricText(it) }
             .filter { it.isNotEmpty() && !METADATA_TAG_REGEX.matches(it) }
             .map { LyricLine(timestampMs = null, text = it) }
 
         if (plainLines.isEmpty()) return null
         return LyricsContent(lines = plainLines, isSynced = false, sourceLabel = sourceLabel)
     }
+
+    private fun sanitizeLyricText(raw: String): String =
+        raw.replace("\\\"", "\"")
+            .replace("\\'", "'")
+            .replace("\\\\", "\\")
+            .trim()
 
     private fun readEmbeddedLyrics(context: Context, track: AudioTrack): String? {
         val parsedFromHeader = runCatching {

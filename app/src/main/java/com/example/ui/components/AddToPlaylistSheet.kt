@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
@@ -81,6 +82,7 @@ fun AddToPlaylistSheet(
     onCreatePlaylistAndAdd: (name: String, trackId: Long) -> Unit,
     onHideSong: (AudioTrack) -> Unit,
     onDeleteFromDevice: (AudioTrack) -> Unit,
+    onEditMetadata: (AudioTrack) -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptic = LocalHapticFeedback.current
@@ -364,6 +366,39 @@ fun AddToPlaylistSheet(
                     .clip(RoundedCornerShape(14.dp))
                     .background(ThemeTokens.ElevatedSurfaceSecondary),
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tactilePress {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onDismiss()
+                            onEditMetadata(track)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("track_action_edit_metadata"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        tint = ThemeTokens.TextPrimary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Edit Metadata",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 48.dp),
+                    thickness = ThemeTokens.DividerThickness,
+                    color = ThemeTokens.HairlineDivider,
+                )
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

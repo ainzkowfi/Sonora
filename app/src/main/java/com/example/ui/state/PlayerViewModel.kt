@@ -19,6 +19,7 @@ import com.example.data.AppDatabase
 import com.example.data.AppSettingsEntity
 import com.example.data.AudioFolder
 import com.example.data.AudioTrack
+import com.example.data.EditableTrackMetadata
 import com.example.data.ExcludedFolderEntity
 import com.example.data.LibraryPreferencesRepository
 import com.example.data.LyricsLoader
@@ -79,7 +80,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var activeTrackMetadataJob: Job? = null
     private var positionTickerJob: Job? = null
     private var attemptedColdRestore: Boolean = false
-    private var pendingTransitionDirection: Int = 1
+    private var explicitTransitionDirection: Int? = null
 
     @Volatile
     private var anchorPositionMs: Long = 0L
@@ -240,6 +241,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         0L
                     }
 
+                    val playCountsByTrackId = bundle.stats.associate { it.trackId to it.playCount }
+
                     recomputeFilteredCollections(
                         state.copy(
                             favoriteTrackIds = bundle.favorites,
@@ -263,6 +266,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             trackLyricOffsets = bundle.lyricOffsets,
                             activeLyricOffsetMs = activeOffset,
                             hiddenTrackIds = bundle.hiddenTracks,
+                            trackPlayCounts = playCountsByTrackId,
+                            hasLoadedSettings = true,
+                            hasPromptedBackgroundUsage = bundle.settings.hasPromptedBackgroundUsage,
                         )
                     )
                 }
@@ -530,7 +536,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = sourceList.ifEmpty { listOf(track) }
         val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         val controller = mediaController ?: return
-        pendingTransitionDirection = 1
+        explicitTransitionDirection = 1
 
         val mediaItems = queue.map { it.toMediaItem() }
         controller.setMediaItems(mediaItems, startIndex, 0L)
@@ -565,12 +571,38 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = _uiState.value.queue
         if (index !in queue.indices) return
         val controller = mediaController ?: return
-        pendingTransitionDirection = if (index >= _uiState.value.currentQueueIndex) 1 else -1
+        explicitTransitionDirection = if (index >= _uiState.value.currentQueueIndex) 1 else -1
         if (controller.playbackState == Player.STATE_IDLE) {
             controller.prepare()
         }
         controller.seekToDefaultPosition(index)
         controller.play()
+    }
+
+    override fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val controller = mediaController ?: return
+        val currentState = _uiState.value
+        val currentIdx = currentState.currentQueueIndex
+        val queue = currentState.queue
+        if (fromIndex == toIndex) return
+        if (fromIndex !in queue.indices || toIndex !in queue.indices) return
+        if (fromIndex <= currentIdx || toIndex <= currentIdx) return
+        if (fromIndex >= controller.mediaItemCount || toIndex >= controller.mediaItemCount) return
+
+        controller.moveMediaItem(fromIndex, toIndex)
+
+        val reorderedQueue = queue.toMutableList()
+        val moved = reorderedQueue.removeAt(fromIndex)
+        reorderedQueue.add(toIndex, moved)
+        val updatedActiveIdx = controller.currentMediaItemIndex.takeIf { it in reorderedQueue.indices }
+            ?: currentIdx
+
+        _uiState.update {
+            it.copy(
+                queue = reorderedQueue,
+                currentQueueIndex = updatedActiveIdx,
+            )
+        }
     }
 
     override fun playNext(track: AudioTrack) {
@@ -633,6 +665,62 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         onRefreshLibrary()
     }
 
+    override fun onTrackMetadataUpdated(trackId: Long, edited: EditableTrackMetadata) {
+        fun AudioTrack.withEditedMetadata(): AudioTrack = if (id == trackId) {
+            copy(
+                title = edited.title,
+                artist = edited.artist,
+                album = edited.album,
+            )
+        } else {
+            this
+        }
+
+        allScannedTracks = allScannedTracks.map { it.withEditedMetadata() }
+        var updatedActiveTrack: AudioTrack? = null
+
+        _uiState.update { state ->
+            val updatedTracks = state.tracks.map { it.withEditedMetadata() }
+            val updatedQueue = state.queue.map { it.withEditedMetadata() }
+            val updatedCurrent = state.currentTrack?.withEditedMetadata()
+            if (updatedCurrent?.id == trackId) {
+                updatedActiveTrack = updatedCurrent
+            }
+            val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, updatedTracks)
+            val homeStats = buildHomeStats(
+                tracks = updatedTracks,
+                statsById = statsMap,
+                favoriteTrackIds = state.favoriteTrackIds,
+            )
+            recomputeFilteredCollections(
+                state.copy(
+                    tracks = updatedTracks,
+                    queue = updatedQueue,
+                    currentTrack = updatedCurrent,
+                    playlists = resolvedPlaylists,
+                    homeStats = homeStats,
+                )
+            )
+        }
+
+        val controller = mediaController
+        if (controller != null) {
+            val currentIdx = controller.currentMediaItemIndex
+            val activeFromQueue = _uiState.value.queue.firstOrNull { it.id == trackId }
+                ?: allScannedTracks.firstOrNull { it.id == trackId }
+            if (activeFromQueue != null) {
+                for (i in 0 until controller.mediaItemCount) {
+                    if (i != currentIdx && controller.getMediaItemAt(i).mediaId.toLongOrNull() == trackId) {
+                        controller.replaceMediaItem(i, activeFromQueue.toMediaItem())
+                    }
+                }
+            }
+        }
+
+        updatedActiveTrack?.let { loadActiveTrackDetails(it) }
+        onRefreshLibrary()
+    }
+
     private fun removeTrackFromActiveQueue(trackId: Long) {
         val controller = mediaController
         if (controller != null && controller.mediaItemCount > 0) {
@@ -674,7 +762,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onSkipNext() {
         val controller = mediaController ?: return
-        pendingTransitionDirection = 1
+        explicitTransitionDirection = 1
         if (controller.playbackState == Player.STATE_IDLE && controller.mediaItemCount > 0) {
             controller.prepare()
         }
@@ -695,14 +783,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
             _uiState.update { it.copy(positionMs = 0L) }
         } else if (controller.hasPreviousMediaItem()) {
-            pendingTransitionDirection = -1
+            explicitTransitionDirection = -1
             if (controller.playbackState == Player.STATE_IDLE) {
                 controller.prepare()
             }
             controller.seekToPreviousMediaItem()
             controller.play()
         } else {
-            pendingTransitionDirection = -1
+            explicitTransitionDirection = -1
             if (controller.mediaItemCount > 1 && controller.repeatMode == Player.REPEAT_MODE_ALL) {
                 controller.seekToDefaultPosition(controller.mediaItemCount - 1)
                 controller.play()
@@ -843,6 +931,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         onRefreshBatteryStatus()
     }
 
+    override fun markBackgroundUsagePrompted() {
+        _uiState.update { it.copy(hasPromptedBackgroundUsage = true) }
+        viewModelScope.launch {
+            repository.markBackgroundUsagePrompted()
+        }
+    }
+
     private fun syncFullControllerState(controller: MediaController) {
         syncAnchorFromPlayer()
         _uiState.update {
@@ -884,7 +979,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             ?: allScannedTracks.firstOrNull { it.id == mediaId }
 
         val oldIndex = state.currentQueueIndex
+        val userDirection = explicitTransitionDirection
+        explicitTransitionDirection = null
         val resolvedDirection = when {
+            userDirection != null -> userDirection
             oldIndex >= 0 && index in resolvedQueue.indices && index != oldIndex -> {
                 when {
                     oldIndex == resolvedQueue.lastIndex && index == 0 -> 1
@@ -893,10 +991,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     else -> -1
                 }
             }
-            pendingTransitionDirection != 0 -> pendingTransitionDirection
             else -> 1
         }
-        pendingTransitionDirection = 1
 
         val duration = player.duration.takeIf { it > 0L } ?: matchedTrack?.durationMs ?: 0L
         val resolvedOffset = matchedTrack?.let { state.trackLyricOffsets[it.id] ?: 0L } ?: 0L
@@ -1183,7 +1279,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val recentlyPlayed = trackSummaries
             .filter { it.lastPlayedTimestamp > 0L }
             .sortedByDescending { it.lastPlayedTimestamp }
-            .take(8)
+            .take(20)
 
         val favoriteTrack = mostPlayed.firstOrNull()
             ?: favoriteTrackIds.firstNotNullOfOrNull { favId ->

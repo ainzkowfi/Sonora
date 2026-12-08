@@ -35,10 +35,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -333,6 +335,66 @@ private fun SonoraMainShell(
                 positionProvider = positionProvider,
                 backdrop = glassLayer,
                 onExpandProgressChanged = { p -> expandProgressState.floatValue = p },
+            )
+        }
+
+        // First-use prompt to allow unrestricted background usage for uninterrupted lossless playback
+        if (state.hasAudioPermission &&
+            state.hasLoadedSettings &&
+            !state.hasPromptedBackgroundUsage &&
+            !state.isIgnoringBatteryOptimizations
+        ) {
+            AlertDialog(
+                onDismissRequest = { callbacks.markBackgroundUsagePrompted() },
+                containerColor = ThemeTokens.ElevatedSurface,
+                titleContentColor = ThemeTokens.TextPrimary,
+                textContentColor = ThemeTokens.TextSecondary,
+                shape = RoundedCornerShape(20.dp),
+                title = {
+                    Text(
+                        text = "Allow Background Playback",
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Allow unrestricted background usage so Android won't pause lossless playback or kill lock-screen controls while your screen is off.",
+                        fontSize = 14.sp,
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            callbacks.markBackgroundUsagePrompted()
+                            callbacks.onRequestIgnoreBatteryOptimizations()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ThemeTokens.CrimsonAccent,
+                            contentColor = ThemeTokens.TextPrimary,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("background_usage_allow_button"),
+                    ) {
+                        Text(
+                            text = "Allow",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { callbacks.markBackgroundUsagePrompted() },
+                        modifier = Modifier.testTag("background_usage_later_button"),
+                    ) {
+                        Text(
+                            text = "Not Now",
+                            color = ThemeTokens.TextSecondary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                },
+                modifier = Modifier.testTag("background_usage_prompt_dialog"),
             )
         }
     }

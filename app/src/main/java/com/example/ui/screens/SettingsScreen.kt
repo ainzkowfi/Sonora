@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
@@ -42,11 +45,13 @@ import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -61,12 +66,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -77,11 +84,17 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.BuildConfig
+import com.example.data.AppUpdater
 import com.example.data.MediaStoreScanner
+import com.example.data.ReleaseInfo
+import com.example.data.UpdateCheckResult
 import com.example.ui.components.tactilePress
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.theme.ThemeTokens
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -100,8 +113,28 @@ fun SettingsScreen(
     bottomDockClearance: Dp,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     var showExcludedFoldersSheet by remember { mutableStateOf(false) }
+
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var availableRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var updateStatusText by remember { mutableStateOf("Current version v${BuildConfig.VERSION_NAME}") }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apk = downloadedApkFile
+        if (apk != null && AppUpdater.canRequestPackageInstalls(context)) {
+            AppUpdater.installApk(context, apk).onFailure { err ->
+                updateStatusText = err.message ?: "Unable to launch installer."
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -623,8 +656,8 @@ fun SettingsScreen(
                     label = "Output Pipeline",
                     value = when {
                         state.crossfadeDurationSec > 0 -> "Crossfade ${state.crossfadeDurationSec}s • Dual Player"
-                        state.gaplessPlaybackEnabled -> "Gapless • Audio Offload • Extension Preferred"
-                        else -> "Standard • Extension Preferred"
+                        state.gaplessPlaybackEnabled -> "Gapless • Audio Offload • Extension On"
+                        else -> "Standard • Extension On"
                     },
                 )
                 SettingsInfoDivider()
@@ -641,6 +674,195 @@ fun SettingsScreen(
                     label = "Active Stream",
                     value = state.activeAudioSpec?.toDisplayLabel() ?: "No track playing",
                 )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // In-App GitHub Releases App Updater Card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(ThemeTokens.ElevatedSurface)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = ThemeTokens.CrimsonAccent,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "App Updates",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = updateStatusText,
+                            color = if (availableRelease != null) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                            fontSize = 12.5.sp,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ThemeTokens.ElevatedSurfaceSecondary)
+                            .tactilePress(enabled = !isCheckingUpdate && !isDownloadingUpdate) {
+                                scope.launch {
+                                    isCheckingUpdate = true
+                                    updateStatusText = "Checking GitHub Releases..."
+                                    when (val res = AppUpdater.checkLatestRelease()) {
+                                        is UpdateCheckResult.UpToDate -> {
+                                            availableRelease = null
+                                            downloadedApkFile = null
+                                            updateStatusText = "Up to date (v${res.currentVersion})"
+                                        }
+                                        is UpdateCheckResult.UpdateAvailable -> {
+                                            availableRelease = res.release
+                                            downloadedApkFile = null
+                                            updateStatusText = "Update available: v${res.release.versionName}"
+                                        }
+                                        is UpdateCheckResult.Error -> {
+                                            availableRelease = null
+                                            updateStatusText = res.message
+                                        }
+                                    }
+                                    isCheckingUpdate = false
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("settings_check_updates_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                color = ThemeTokens.CrimsonAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else {
+                            Text(
+                                text = "Check",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+
+                availableRelease?.let { release ->
+                    if (release.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = release.releaseNotes.trim(),
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 12.5.sp,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (isDownloadingUpdate) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinearProgressIndicator(
+                                progress = { downloadProgress },
+                                color = ThemeTokens.CrimsonAccent,
+                                trackColor = ThemeTokens.ElevatedSurfaceSecondary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                            )
+                            Text(
+                                text = "Downloading APK... ${(downloadProgress * 100f).roundToInt()}%",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 12.sp,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                    } else if (downloadedApkFile != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(ThemeTokens.CrimsonAccent)
+                                .tactilePress {
+                                    val apk = downloadedApkFile ?: return@tactilePress
+                                    if (!AppUpdater.canRequestPackageInstalls(context)) {
+                                        unknownSourcesLauncher.launch(AppUpdater.createUnknownSourcesIntent(context))
+                                    } else {
+                                        AppUpdater.installApk(context, apk).onFailure { err ->
+                                            updateStatusText = err.message ?: "Unable to launch installer."
+                                        }
+                                    }
+                                }
+                                .padding(vertical = 12.dp)
+                                .testTag("settings_install_update_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Install v${release.versionName}",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(ThemeTokens.CrimsonAccent)
+                                .tactilePress {
+                                    scope.launch {
+                                        isDownloadingUpdate = true
+                                        downloadProgress = 0f
+                                        val dlResult = AppUpdater.downloadApk(
+                                            context = context,
+                                            downloadUrl = release.downloadUrl,
+                                            onProgress = { p -> downloadProgress = p },
+                                        )
+                                        isDownloadingUpdate = false
+                                        dlResult.onSuccess { file ->
+                                            downloadedApkFile = file
+                                            updateStatusText = "Ready to install v${release.versionName}"
+                                        }.onFailure { err ->
+                                            updateStatusText = err.message ?: "APK download failed."
+                                        }
+                                    }
+                                }
+                                .padding(vertical = 12.dp)
+                                .testTag("settings_download_update_button"),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = null,
+                                tint = ThemeTokens.TextPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Download & Install v${release.versionName}",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

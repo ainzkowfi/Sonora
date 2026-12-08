@@ -15,6 +15,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -174,6 +175,7 @@ fun MorphingPlayerSheet(
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showAudioSpecPopover by remember { mutableStateOf(false) }
+    var showEditMetadataSheet by remember { mutableStateOf(false) }
     var showLyricOffsetBar by remember { mutableStateOf(false) }
 
     var coverHeartBurstTrigger by remember { mutableIntStateOf(0) }
@@ -587,8 +589,9 @@ fun MorphingPlayerSheet(
                             .navigationBarsPadding()
                             .padding(horizontal = 24.dp, vertical = 14.dp),
                     ) {
-                        // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp)
+                        // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with track-transition sweep
                         FrameSyncedScrubber(
+                            trackId = activeTrack.id,
                             durationMs = state.durationMs,
                             isPlaying = state.isPlaying,
                             positionProvider = positionProvider,
@@ -813,12 +816,14 @@ fun MorphingPlayerSheet(
                     contentKey = { it.id },
                     transitionSpec = {
                         (slideInHorizontally(
-                            animationSpec = spring(dampingRatio = 0.86f, stiffness = 280f)
-                        ) { fullWidth -> transitionDir * (fullWidth / 3) } + fadeIn(tween(240)))
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
+                        ) { fullWidth -> transitionDir * fullWidth } + fadeIn(tween(240)))
                             .togetherWith(
                                 slideOutHorizontally(
-                                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 280f)
-                                ) { fullWidth -> -transitionDir * (fullWidth / 3) } + fadeOut(tween(200))
+                                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
+                                ) { fullWidth -> -transitionDir * fullWidth } +
+                                    scaleOut(targetScale = 0.88f, animationSpec = tween(220)) +
+                                    fadeOut(tween(200))
                             )
                             .using(SizeTransform(clip = true))
                     },
@@ -986,18 +991,24 @@ fun MorphingPlayerSheet(
     }
 
     if (showAudioSpecPopover) {
-        ModalBottomSheet(
-            onDismissRequest = { showAudioSpecPopover = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = ThemeTokens.ElevatedSurface,
-            contentColor = ThemeTokens.TextPrimary,
-        ) {
-            AudioSpecDetailSheet(
-                track = activeTrack,
-                spec = state.activeAudioSpec,
-                replayGainDb = state.activeReplayGainDb,
-            )
-        }
+        SongInfoSheet(
+            track = activeTrack,
+            spec = state.activeAudioSpec,
+            playCount = state.trackPlayCounts[activeTrack.id] ?: 0,
+            replayGainDb = state.activeReplayGainDb,
+            onDismiss = { showAudioSpecPopover = false },
+            onEditMetadata = { showEditMetadataSheet = true },
+        )
+    }
+
+    if (showEditMetadataSheet) {
+        EditMetadataSheet(
+            track = activeTrack,
+            onDismiss = { showEditMetadataSheet = false },
+            onMetadataSaved = { trackId, edited ->
+                callbacks.onTrackMetadataUpdated(trackId, edited)
+            },
+        )
     }
 
     if (showQueueSheet) {
@@ -1298,173 +1309,8 @@ private fun CrispForegroundCoverArt(
 }
 
 @Composable
-private fun AudioSpecDetailSheet(
-    track: AudioTrack,
-    spec: AudioSpec?,
-    replayGainDb: Float?,
-) {
-    val fullFilePath = remember(track.folderPath, track.fileName) {
-        if (track.folderPath.isBlank()) track.fileName else "${track.folderPath}/${track.fileName}"
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 24.dp)
-            .testTag("audio_spec_popover"),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.GraphicEq,
-                contentDescription = null,
-                tint = ThemeTokens.CrimsonAccent,
-                modifier = Modifier.size(22.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = track.title,
-                    color = ThemeTokens.TextPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = spec?.toDisplayLabel() ?: "Inspecting audio stream...",
-                    color = ThemeTokens.CrimsonAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(ThemeTokens.ElevatedSurfaceSecondary),
-        ) {
-            SpecDetailRow(label = "Format / Codec", value = spec?.codec ?: "Detecting...")
-            SpecDetailDivider()
-            SpecDetailRow(
-                label = "Bit Depth",
-                value = spec?.bitDepth?.let { "$it-bit PCM" } ?: if (spec == null) "..." else "Floating / Encoded",
-            )
-            SpecDetailDivider()
-            SpecDetailRow(
-                label = "Sample Rate",
-                value = if (spec != null && spec.sampleRateHz > 0) {
-                    "${spec.sampleRateHz} Hz (${spec.formattedSampleRate()})"
-                } else {
-                    "Unknown"
-                },
-            )
-            SpecDetailDivider()
-            SpecDetailRow(label = "Bitrate", value = spec?.formattedBitrate() ?: "Variable")
-            SpecDetailDivider()
-            SpecDetailRow(label = "File Size", value = spec?.formattedFileSize() ?: "Unknown")
-            if (replayGainDb != null) {
-                SpecDetailDivider()
-                SpecDetailRow(
-                    label = "ReplayGain",
-                    value = String.format(Locale.US, "%+.2f dB", replayGainDb),
-                )
-            }
-            SpecDetailDivider()
-            SpecDetailRow(label = "Storage Path", value = fullFilePath)
-        }
-    }
-}
-
-@Composable
-private fun SpecDetailRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top,
-    ) {
-        Text(
-            text = label,
-            color = ThemeTokens.TextSecondary,
-            fontSize = 13.sp,
-            modifier = Modifier.padding(end = 16.dp),
-        )
-        Text(
-            text = value,
-            color = ThemeTokens.TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            style = TextStyle(fontFeatureSettings = "tnum"),
-            modifier = Modifier.weight(1f, fill = false),
-        )
-    }
-}
-
-@Composable
-private fun SpecDetailDivider() {
-    HorizontalDivider(
-        modifier = Modifier.padding(start = 16.dp),
-        thickness = ThemeTokens.DividerThickness,
-        color = ThemeTokens.HairlineDivider,
-    )
-}
-
-@Composable
-private fun SmallQueueCoverArt(
-    track: AudioTrack,
-    size: Dp,
-    cornerRadius: Dp,
-) {
-    val context = LocalContext.current
-    var loadFailed by remember(track.artworkUri) { mutableStateOf(false) }
-
-    Box(
-        modifier = Modifier
-            .size(size)
-            .clip(RoundedCornerShape(cornerRadius))
-            .background(ThemeTokens.ElevatedSurface),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (loadFailed) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = ThemeTokens.TextSecondary,
-                modifier = Modifier.size(18.dp),
-            )
-        } else {
-            AsyncImage(
-                model = remember(track.artworkUri) {
-                    ImageRequest.Builder(context)
-                        .data(track.artworkUri)
-                        .crossfade(true)
-                        .build()
-                },
-                contentDescription = "${track.album} cover art",
-                contentScale = ContentScale.Crop,
-                onSuccess = { loadFailed = false },
-                onError = { loadFailed = true },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-    }
-}
-
-@Composable
 private fun FrameSyncedScrubber(
+    trackId: Long,
     durationMs: Long,
     isPlaying: Boolean,
     positionProvider: () -> Long,
@@ -1476,7 +1322,13 @@ private fun FrameSyncedScrubber(
     var trackWidthPx by remember { mutableFloatStateOf(1f) }
     var framePosMs by remember { mutableLongStateOf(positionProvider()) }
 
-    LaunchedEffect(isPlaying, durationMs) {
+    LaunchedEffect(trackId) {
+        if (!isDragging) {
+            framePosMs = positionProvider()
+        }
+    }
+
+    LaunchedEffect(isPlaying, durationMs, trackId) {
         while (true) {
             withFrameNanos {
                 if (!isDragging) {
@@ -1488,7 +1340,13 @@ private fun FrameSyncedScrubber(
 
     val safeDuration = durationMs.coerceAtLeast(1L)
     val displayPosMs = if (isDragging) (dragFraction * safeDuration).toLong() else framePosMs
-    val progress = if (isDragging) dragFraction else (framePosMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    val rawProgress = if (isDragging) dragFraction else (framePosMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = rawProgress,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 200f),
+        label = "scrubber_transition_sweep",
+    )
+    val progress = if (isDragging) dragFraction else animatedProgress.coerceIn(0f, 1f)
 
     val barHeight by animateDpAsState(
         targetValue = if (isDragging) 10.dp else 6.dp,
@@ -1571,137 +1429,6 @@ private fun FrameSyncedScrubber(
                 fontSize = 12.sp,
                 style = TextStyle(fontFeatureSettings = "tnum"),
             )
-        }
-    }
-}
-
-@Composable
-private fun QueueAndModesSheet(
-    state: PlayerUiState,
-    callbacks: PlayerCallbacks,
-    onDismiss: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(bottom = 16.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Playing Next",
-                color = ThemeTokens.TextPrimary,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (state.shuffleEnabled) ThemeTokens.CrimsonAccent.copy(alpha = 0.2f)
-                            else ThemeTokens.ElevatedSurfaceSecondary
-                        )
-                        .tactilePress { callbacks.onToggleShuffle() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("queue_shuffle_button"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shuffle,
-                        contentDescription = "Toggle shuffle",
-                        tint = if (state.shuffleEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-
-                val repeatActive = state.repeatMode != RepeatModeState.OFF
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (repeatActive) ThemeTokens.CrimsonAccent.copy(alpha = 0.2f)
-                            else ThemeTokens.ElevatedSurfaceSecondary
-                        )
-                        .tactilePress { callbacks.onCycleRepeatMode() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("queue_repeat_button"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (state.repeatMode == RepeatModeState.ONE) {
-                            Icons.Rounded.RepeatOne
-                        } else {
-                            Icons.Rounded.Repeat
-                        },
-                        contentDescription = "Cycle repeat mode",
-                        tint = if (repeatActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
-
-        HorizontalDivider(color = ThemeTokens.HairlineDivider, thickness = ThemeTokens.DividerThickness)
-
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(360.dp),
-            contentPadding = PaddingValues(vertical = 8.dp),
-        ) {
-            itemsIndexed(
-                items = state.queue,
-                key = { idx, track -> "${idx}_${track.id}" },
-            ) { index, track ->
-                val isCurrent = index == state.currentQueueIndex
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            callbacks.onPlayQueueIndex(index)
-                            onDismiss()
-                        }
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SmallQueueCoverArt(
-                        track = track,
-                        size = 42.dp,
-                        cornerRadius = ThemeTokens.ThumbCornerRadius,
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = track.title,
-                            color = if (isCurrent) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = track.artist,
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (isCurrent) {
-                        AnimatedEqualizerBars(isPlaying = state.isPlaying)
-                    }
-                }
-            }
         }
     }
 }

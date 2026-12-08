@@ -103,6 +103,7 @@ import com.example.data.AudioFolder
 import com.example.data.AudioTrack
 import com.example.ui.components.AddToPlaylistSheet
 import com.example.ui.components.AlphabetIndexRail
+import com.example.ui.components.EditMetadataSheet
 import com.example.ui.components.LiquidGlassSegmentedPill
 import com.example.ui.components.NewPlaylistInputDialog
 import com.example.ui.components.PlaylistCoverCollage
@@ -129,6 +130,7 @@ fun LibraryScreen(
     val context = LocalContext.current
     var showSortMenu by remember { mutableStateOf(false) }
     var trackForPlaylistSheet by remember { mutableStateOf<AudioTrack?>(null) }
+    var trackForMetadataEdit by remember { mutableStateOf<AudioTrack?>(null) }
     var pendingDeleteTrack by remember { mutableStateOf<AudioTrack?>(null) }
     val subTabGlassLayer = rememberPrismalGlassLayer()
 
@@ -410,6 +412,19 @@ fun LibraryScreen(
                 deleteRequestLauncher.launch(
                     IntentSenderRequest.Builder(deletePendingIntent.intentSender).build()
                 )
+            },
+            onEditMetadata = { track ->
+                trackForMetadataEdit = track
+            },
+        )
+    }
+
+    trackForMetadataEdit?.let { editTrack ->
+        EditMetadataSheet(
+            track = editTrack,
+            onDismiss = { trackForMetadataEdit = null },
+            onMetadataSaved = { trackId, edited ->
+                callbacks.onTrackMetadataUpdated(trackId, edited)
             },
         )
     }

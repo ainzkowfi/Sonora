@@ -114,6 +114,7 @@ data class AppSettingsEntity(
     val crossfadeDurationSec: Int = 0,
     val playPauseFadeEnabled: Boolean = true,
     val playPauseFadeMs: Int = 350,
+    val hasPromptedBackgroundUsage: Boolean = false,
 )
 
 @Immutable
@@ -272,6 +273,42 @@ interface TrackStatsDao {
             )
         }
         upsertStats(updated)
+        pruneRecentlyPlayedTimestamps()
+    }
+
+    @Query(
+        """
+        UPDATE track_playback_stats
+        SET lastPlayedTimestamp = 0
+        WHERE lastPlayedTimestamp > 0
+          AND trackId NOT IN (
+              SELECT trackId FROM track_playback_stats
+              WHERE lastPlayedTimestamp > 0
+              ORDER BY lastPlayedTimestamp DESC
+              LIMIT 20
+          )
+        """
+    )
+    suspend fun pruneRecentlyPlayedTimestamps()
+
+    @Transaction
+    suspend fun recordRecentPlay(
+        trackId: Long,
+        playedAtMs: Long,
+    ) {
+        val current = getStatsForTrack(trackId)
+        val updated = if (current == null) {
+            TrackPlaybackStatsEntity(
+                trackId = trackId,
+                playCount = 0,
+                lastPlayedTimestamp = playedAtMs,
+                totalListeningDurationMs = 0L,
+            )
+        } else {
+            current.copy(lastPlayedTimestamp = playedAtMs)
+        }
+        upsertStats(updated)
+        pruneRecentlyPlayedTimestamps()
     }
 
     @Transaction
@@ -346,7 +383,7 @@ interface TrackLyricOffsetDao {
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -510,6 +547,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `hasPromptedBackgroundUsage` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -525,6 +570,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_5_6,
                         MIGRATION_6_7,
                         MIGRATION_7_8,
+                        MIGRATION_8_9,
                     )
                     .build()
                     .also { instance = it }
@@ -633,6 +679,10 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         trackStatsDao.recordQualifiedPlay(trackId, playedAtMs, listeningDeltaMs)
     }
 
+    suspend fun recordRecentPlay(trackId: Long, playedAtMs: Long) {
+        trackStatsDao.recordRecentPlay(trackId, playedAtMs)
+    }
+
     suspend fun addListeningDuration(trackId: Long, listeningDeltaMs: Long) {
         trackStatsDao.addListeningDuration(trackId, listeningDeltaMs)
     }
@@ -702,6 +752,12 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         val current = getAppSettings()
         val clamped = durationMs.coerceIn(0, 800)
         appSettingsDao.upsertSettings(current.copy(playPauseFadeMs = clamped))
+    }
+
+    suspend fun markBackgroundUsagePrompted() {
+        val current = getAppSettings()
+        if (current.hasPromptedBackgroundUsage) return
+        appSettingsDao.upsertSettings(current.copy(hasPromptedBackgroundUsage = true))
     }
 
     suspend fun setTrackLyricOffset(trackId: Long, offsetMs: Long) {

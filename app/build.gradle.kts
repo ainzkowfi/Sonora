@@ -16,10 +16,15 @@ android {
     applicationId = "com.aistudio.sonora.lslsmx"
     minSdk = 33
     targetSdk = 35
-    versionCode = 5
-    versionName = "1.4"
+    versionCode = 6
+    versionName = "1.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val githubRepoPath = providers.environmentVariable("GITHUB_REPOSITORY")
+      .map { if (it.startsWith("/")) it else "/$it" }
+      .getOrElse("/chassxenpai/Sonora")
+    buildConfigField("String", "GITHUB_REPO", "\"$githubRepoPath\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -111,6 +116,7 @@ dependencies {
   implementation(libs.androidx.media3.common)
   implementation(libs.media3.ffmpeg.decoder)
   implementation(libs.prismal.agsl)
+  implementation(libs.jaudiotagger)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:

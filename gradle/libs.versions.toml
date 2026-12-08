@@ -43,6 +43,7 @@ googleid = "1.1.1"
 media3 = "1.9.0"
 media3Ffmpeg = "1.9.0+1"
 prismalAgsl = "1.0.0"
+jaudiotagger = "3.0.1"
 
 
 [libraries]
@@ -102,6 +103,7 @@ androidx-media3-session = { group = "androidx.media3", name = "media3-session", 
 androidx-media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
 media3-ffmpeg-decoder = { group = "org.jellyfin.media3", name = "media3-ffmpeg-decoder", version.ref = "media3Ffmpeg" }
 prismal-agsl = { group = "com.github.styropyr0", name = "PrismalAGSL", version.ref = "prismalAgsl" }
+jaudiotagger = { group = "net.jthink", name = "jaudiotagger", version.ref = "jaudiotagger" }
 
 
 [plugins]

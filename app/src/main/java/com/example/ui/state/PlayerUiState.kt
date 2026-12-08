@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import com.example.data.AudioFolder
 import com.example.data.AudioTrack
+import com.example.data.EditableTrackMetadata
 import com.example.data.ExcludedFolderEntity
 import com.example.data.LyricsContent
 import com.example.playback.AudioSpec
@@ -171,6 +172,9 @@ data class PlayerUiState(
     val trackLyricOffsets: Map<Long, Long> = emptyMap(),
     val activeLyricOffsetMs: Long = 0L,
     val hiddenTrackIds: Set<Long> = emptySet(),
+    val trackPlayCounts: Map<Long, Int> = emptyMap(),
+    val hasLoadedSettings: Boolean = false,
+    val hasPromptedBackgroundUsage: Boolean = false,
 )
 
 @Immutable
@@ -200,10 +204,12 @@ interface PlayerCallbacks {
     fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>)
     fun onPlayShuffled(sourceList: List<AudioTrack>)
     fun onPlayQueueIndex(index: Int)
+    fun moveQueueItem(fromIndex: Int, toIndex: Int)
     fun playNext(track: AudioTrack)
     fun addToQueue(track: AudioTrack)
     fun hideTrack(trackId: Long)
     fun onTrackDeletedFromDevice(trackId: Long)
+    fun onTrackMetadataUpdated(trackId: Long, edited: EditableTrackMetadata)
     fun onTogglePlayPause()
     fun onSkipNext()
     fun onSkipPrevious()
@@ -229,4 +235,5 @@ interface PlayerCallbacks {
     fun onResetEqFlat()
     fun onRefreshBatteryStatus()
     fun onRequestIgnoreBatteryOptimizations()
+    fun markBackgroundUsagePrompted()
 }
