@@ -89,7 +89,7 @@ class PlaybackService : MediaSessionService() {
     private val ioStatsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var player: ExoPlayer? = null
-    private var tailPlayer: ExoPlayer? = null
+    private var outgoingPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private lateinit var effectsManager: AudioEffectsManager
     private lateinit var repository: LibraryPreferencesRepository
@@ -125,7 +125,7 @@ class PlaybackService : MediaSessionService() {
     private var isPausingWithFade: Boolean = false
     private var isCrossfadeHandoffActive: Boolean = false
     private var crossfadeTriggeredTransition: Boolean = false
-    private var tailBaseLinearGain: Float = 1.0f
+    private var outgoingStartLinearGain: Float = 1.0f
 
     // Persistent Listening Duration, 5s Recent Play & Strict Natural Completion (>= 90%) Play Count tracking
     private var activeStatsTrackId: Long? = null
@@ -401,6 +401,9 @@ class PlaybackService : MediaSessionService() {
             eqTransitionDuckMultiplier = multiplier.coerceIn(0f, 1f)
             applyCombinedVolume()
         }
+        effectsManager.setAuxEffectCallback { auxInfo ->
+            player?.setAuxEffectInfo(auxInfo)
+        }
         repository = LibraryPreferencesRepository(AppDatabase.getInstance(applicationContext))
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -420,8 +423,8 @@ class PlaybackService : MediaSessionService() {
 
         exoPlayer.repeatMode = Player.REPEAT_MODE_ALL
         exoPlayer.addListener(playerListener)
-        effectsManager.attachToAudioSession(exoPlayer.audioSessionId)
         player = exoPlayer
+        effectsManager.attachToAudioSession(exoPlayer.audioSessionId)
         applyAudioPipelineParameters()
 
         val sessionPlayer = SmoothFadeForwardingPlayer(exoPlayer)
@@ -502,7 +505,6 @@ class PlaybackService : MediaSessionService() {
         restorePersistedRepeatMode()
         observeAppSettingsAndFavorites()
         registerAccessoryMonitors()
-        startCrossfadeMonitor()
         startPeriodicPlaybackCheckpoint()
     }
 
@@ -648,8 +650,14 @@ class PlaybackService : MediaSessionService() {
 
                 if (pipelineChanged) {
                     applyAudioPipelineParameters()
-                    if (crossfadeDurationSec == 0 && isCrossfadeHandoffActive) {
-                        cancelActiveCrossfade()
+                    if (crossfadeDurationSec == 0) {
+                        crossfadeMonitorJob?.cancel()
+                        crossfadeMonitorJob = null
+                        if (isCrossfadeHandoffActive || outgoingPlayer != null) {
+                            cancelActiveCrossfade()
+                        }
+                    } else if (crossfadeMonitorJob?.isActive != true) {
+                        startCrossfadeMonitor()
                     }
                 }
                 if (replayGainChanged) {
@@ -706,78 +714,167 @@ class PlaybackService : MediaSessionService() {
 
     private fun startCrossfadeMonitor() {
         crossfadeMonitorJob?.cancel()
+        if (crossfadeDurationSec <= 0) {
+            crossfadeMonitorJob = null
+            return
+        }
         crossfadeMonitorJob = mainScope.launch {
             while (isActive) {
+                val crossfadeSec = crossfadeDurationSec.coerceIn(0, 12)
+                if (crossfadeSec <= 0) {
+                    break
+                }
+                val crossfadeMs = crossfadeSec * 1000L
                 val p = player
-                val crossfadeMs = crossfadeDurationSec.coerceIn(0, 12) * 1000L
                 val isPlaying = p?.isPlaying == true
-                if (p != null && isPlaying && crossfadeMs > 0L && !isCrossfadeHandoffActive && !isPausingWithFade) {
+                if (p != null &&
+                    isPlaying &&
+                    p.playbackState == Player.STATE_READY &&
+                    !isCrossfadeHandoffActive &&
+                    !isPausingWithFade &&
+                    p.repeatMode != Player.REPEAT_MODE_ONE
+                ) {
+                    val nextIndex = p.nextMediaItemIndex
                     val duration = p.duration
-                    val position = p.currentPosition
-                    if (duration > crossfadeMs * 2L &&
-                        position >= 0L &&
-                        p.hasNextMediaItem() &&
-                        p.repeatMode != Player.REPEAT_MODE_ONE
+                    val position = p.currentPosition.coerceAtLeast(0L)
+                    if (nextIndex != C.INDEX_UNSET &&
+                        duration != C.TIME_UNSET &&
+                        duration > crossfadeMs + 1_500L
                     ) {
                         val remainingMs = (duration - position).coerceAtLeast(0L)
-                        if (remainingMs in 1L..crossfadeMs) {
-                            beginDualPlayerCrossfade(p, remainingMs)
+                        if (remainingMs in 350L..crossfadeMs) {
+                            beginDualPlayerCrossfade(
+                                oldPrimary = p,
+                                nextIndex = nextIndex,
+                                remainingMs = remainingMs,
+                            )
+                            delay(250L)
+                            continue
                         }
-                        if (remainingMs <= crossfadeMs + 1_200L) {
-                            delay(70L)
+                        if (remainingMs <= crossfadeMs + 1_500L) {
+                            delay(60L)
                             continue
                         }
                     }
-                    delay(280L)
+                    delay(260L)
                 } else {
-                    delay(400L)
+                    delay(360L)
                 }
             }
         }
     }
 
-    private fun ensureTailPlayer(): ExoPlayer {
-        tailPlayer?.let { return it }
+    private fun beginDualPlayerCrossfade(
+        oldPrimary: ExoPlayer,
+        nextIndex: Int,
+        remainingMs: Long,
+    ) {
+        val queueCount = oldPrimary.mediaItemCount
+        if (nextIndex !in 0 until queueCount) return
+
+        val queueItems = (0 until queueCount).map { oldPrimary.getMediaItemAt(it) }
+        val outgoingIndex = oldPrimary.currentMediaItemIndex
+        val currentShuffle = oldPrimary.shuffleModeEnabled
+        val currentRepeat = oldPrimary.repeatMode
+
+        // Finalize stats on outgoing track cleanly before detaching its listener
+        accumulateActiveListeningDelta()
+        val prevTrackId = activeStatsTrackId
+        val prevDurationMs = activeStatsTrackDurationMs
+        val prevAccumulatedPlayMs = activeTrackAccumulatedPlayMs
+        val prevPlayRecorded = activePlayCountRecorded
+        val meetsCompletion = prevDurationMs > 0L &&
+            (prevAccumulatedPlayMs + remainingMs.coerceAtMost(crossfadeDurationSec * 1000L)) >=
+            (prevDurationMs * COMPLETION_THRESHOLD_RATIO).toLong()
+        if (prevTrackId != null && !prevPlayRecorded && meetsCompletion) {
+            activePlayCountRecorded = true
+            val delta = activeUnflushedListeningMs.coerceAtLeast(0L)
+            activeUnflushedListeningMs = 0L
+            val playedAt = System.currentTimeMillis()
+            ioStatsScope.launch {
+                repository.recordQualifiedPlay(prevTrackId, playedAt, delta)
+            }
+        } else {
+            flushListeningDurationOnly()
+        }
+
+        // Release any stale previous outgoing player just in case
+        outgoingPlayer?.let { stale ->
+            stale.volume = 0f
+            stale.pause()
+            stale.stop()
+            stale.clearMediaItems()
+            stale.release()
+        }
+        outgoingPlayer = null
+
+        // Lock oldPrimary as single-item outgoing-only so it can NEVER replay or auto-advance
+        oldPrimary.removeListener(playerListener)
+        oldPrimary.repeatMode = Player.REPEAT_MODE_OFF
+        if (outgoingIndex in 0 until oldPrimary.mediaItemCount) {
+            if (oldPrimary.mediaItemCount - 1 > outgoingIndex) {
+                oldPrimary.removeMediaItems(outgoingIndex + 1, oldPrimary.mediaItemCount)
+            }
+            if (outgoingIndex > 0) {
+                oldPrimary.removeMediaItems(0, outgoingIndex)
+            }
+        }
         val nonFocusingAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.CONTENT_TYPE_MUSIC)
             .build()
-        return ExoPlayer.Builder(this, renderersFactory)
-            .setAudioAttributes(nonFocusingAttributes, false)
-            .setWakeMode(C.WAKE_MODE_NONE)
-            .build()
-            .also { tailPlayer = it }
-    }
+        oldPrimary.setAudioAttributes(nonFocusingAttributes, false)
 
-    private fun beginDualPlayerCrossfade(primary: ExoPlayer, remainingMs: Long) {
-        val outgoingItem = primary.currentMediaItem ?: return
-        val outgoingPos = primary.currentPosition.coerceAtLeast(0L)
-        if (!primary.hasNextMediaItem()) return
-
+        outgoingStartLinearGain = (currentNormalizedVolume * sleepFadeMultiplier * eqTransitionDuckMultiplier)
+            .coerceIn(0f, 1f)
         isCrossfadeHandoffActive = true
-        tailBaseLinearGain = currentNormalizedVolume
-
-        val tail = ensureTailPlayer()
-        tail.stop()
-        tail.clearMediaItems()
-        tail.setMediaItem(outgoingItem, outgoingPos)
-        tail.volume = (tailBaseLinearGain * sleepFadeMultiplier * playPauseFadeMultiplier).coerceIn(0f, 1f)
-        tail.prepare()
-        tail.play()
-
-        crossfadeIncomingGain = 0f
-        applyCombinedVolume()
-
         crossfadeTriggeredTransition = true
-        primary.seekToNextMediaItem()
+        crossfadeIncomingGain = 0f
+
+        val musicAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.CONTENT_TYPE_MUSIC)
+            .build()
+        val incomingPlayer = ExoPlayer.Builder(this, renderersFactory)
+            .setAudioAttributes(musicAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .build()
+
+        incomingPlayer.volume = 0f
+        incomingPlayer.repeatMode = currentRepeat
+        incomingPlayer.shuffleModeEnabled = currentShuffle
+        incomingPlayer.addListener(playerListener)
+
+        outgoingPlayer = oldPrimary
+        player = incomingPlayer
+        applyAudioPipelineParameters()
+
+        incomingPlayer.setMediaItems(queueItems, nextIndex, 0L)
+        incomingPlayer.prepare()
+        incomingPlayer.play()
+
+        mediaSession?.player = SmoothFadeForwardingPlayer(incomingPlayer)
+        effectsManager.attachToAudioSession(incomingPlayer.audioSessionId)
+        applyCombinedVolume()
 
         crossfadeRampJob?.cancel()
         crossfadeRampJob = mainScope.launch {
-            val durationMs = remainingMs.coerceIn(300L, 12_000L)
-            val steps = (durationMs / 24L).toInt().coerceIn(10, 500)
-            val stepDelay = (durationMs / steps).coerceAtLeast(16L)
+            var waitElapsed = 0L
+            while (isActive &&
+                incomingPlayer.playbackState != Player.STATE_READY &&
+                waitElapsed < 180L
+            ) {
+                delay(15L)
+                waitElapsed += 15L
+            }
+
+            val fadeDurationMs = (remainingMs - 60L).coerceIn(350L, crossfadeDurationSec * 1000L)
+            val steps = (fadeDurationMs / 20L).toInt().coerceIn(14, 600)
+            val stepDelay = (fadeDurationMs / steps).coerceAtLeast(16L)
 
             for (i in 1..steps) {
+                if (!isActive) break
                 val t = (i / steps.toFloat()).coerceIn(0f, 1f)
                 val angle = t * (PI / 2.0)
                 val incomingCurve = sin(angle).toFloat()
@@ -786,15 +883,21 @@ class PlaybackService : MediaSessionService() {
                 crossfadeIncomingGain = incomingCurve
                 applyCombinedVolume()
 
-                tail.volume = (tailBaseLinearGain * outgoingCurve * sleepFadeMultiplier * playPauseFadeMultiplier)
+                oldPrimary.volume = (outgoingStartLinearGain * outgoingCurve * sleepFadeMultiplier * playPauseFadeMultiplier)
                     .coerceIn(0f, 1f)
                 delay(stepDelay)
             }
 
             crossfadeIncomingGain = 1.0f
             applyCombinedVolume()
-            tail.stop()
-            tail.clearMediaItems()
+            oldPrimary.volume = 0f
+            oldPrimary.pause()
+            oldPrimary.stop()
+            oldPrimary.clearMediaItems()
+            oldPrimary.release()
+            if (outgoingPlayer === oldPrimary) {
+                outgoingPlayer = null
+            }
             isCrossfadeHandoffActive = false
         }
     }
@@ -806,10 +909,14 @@ class PlaybackService : MediaSessionService() {
         isCrossfadeHandoffActive = false
         crossfadeIncomingGain = 1.0f
         applyCombinedVolume()
-        tailPlayer?.let { tail ->
-            tail.stop()
-            tail.clearMediaItems()
+        outgoingPlayer?.let { out ->
+            out.volume = 0f
+            out.pause()
+            out.stop()
+            out.clearMediaItems()
+            out.release()
         }
+        outgoingPlayer = null
     }
 
     private fun applyReplayGainForMediaItem(mediaItem: MediaItem?) {
@@ -841,6 +948,10 @@ class PlaybackService : MediaSessionService() {
         _runtimeInfo.update { it.copy(activeReplayGainDb = if (replayGainEnabled) db else null) }
 
         volumeEaseJob?.cancel()
+        if (kotlin.math.abs(currentNormalizedVolume - linear) < 0.002f) {
+            currentNormalizedVolume = linear
+            return
+        }
         volumeEaseJob = mainScope.launch {
             val start = currentNormalizedVolume
             val steps = 12
@@ -1036,8 +1147,9 @@ class PlaybackService : MediaSessionService() {
         replayGainJob?.cancel()
         periodicSnapshotJob?.cancel()
         effectsManager.setVolumeDuckCallback(null)
-        tailPlayer?.release()
-        tailPlayer = null
+        effectsManager.setAuxEffectCallback(null)
+        outgoingPlayer?.release()
+        outgoingPlayer = null
         player?.removeListener(playerListener)
         mediaSession?.run {
             player.release()

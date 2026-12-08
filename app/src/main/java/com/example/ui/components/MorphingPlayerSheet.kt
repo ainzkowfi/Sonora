@@ -65,6 +65,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
@@ -100,12 +102,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Fill
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -115,10 +112,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -263,12 +256,6 @@ fun MorphingPlayerSheet(
             label = "lyrics_mode_fraction",
         )
 
-        val playScale by animateFloatAsState(
-            targetValue = if (state.isPlaying) 1.0f else 0.90f,
-            animationSpec = ThemeTokens.fluidSpring(),
-            label = "hero_cover_play_scale",
-        )
-
         // Mini-player horizontal swipe-to-skip (active ONLY when strictly collapsed)
         var miniSwipeTranslationPx by remember { mutableFloatStateOf(0f) }
         var swipeHapticFired by remember { mutableStateOf(false) }
@@ -294,7 +281,7 @@ fun MorphingPlayerSheet(
         // --- Shared Coordinate Target Positions (Hero vs Docked Lyrics vs Collapsed Mini) ---
         val topHandleBottomY = statusTopPadding + 30.dp
         val bottomNavSafePad = navBottomPadding + 14.dp
-        val lowerStackHeight = 204.dp
+        val lowerStackHeight = 210.dp
         val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - 66.dp)
             .coerceAtLeast(topHandleBottomY + 230.dp)
 
@@ -479,8 +466,6 @@ fun MorphingPlayerSheet(
                         .fillMaxSize()
                         .graphicsLayer {
                             alpha = fullControlsAlpha
-                            scaleX = fullControlsScale
-                            scaleY = fullControlsScale
                         },
                 ) {
                     // Subtle Top Drag-Handle Pill
@@ -495,24 +480,8 @@ fun MorphingPlayerSheet(
                             .testTag("player_drag_handle"),
                     )
 
-                    // Top-Right Action beside Title/Artist:
-                    // Hero Mode -> Heart with Spring Bounce + Particle Pop | Lyrics Mode -> Offset Chip
-                    if (!state.isLyricsExpanded) {
-                        AnimatedFavoriteHeartButton(
-                            isFavorite = isFavorite,
-                            burstTrigger = titleHeartBurstTrigger,
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (!isFavorite) {
-                                    titleHeartBurstTrigger++
-                                }
-                                callbacks.onToggleFavorite(activeTrack.id)
-                            },
-                            modifier = Modifier
-                                .offset(x = totalWidth - 24.dp - 44.dp, y = expandedTitleY)
-                                .testTag("full_player_favorite_button"),
-                        )
-                    } else if (state.lyrics?.isSynced == true) {
+                    // Lyrics Mode -> Offset Chip in Top-Right
+                    if (state.isLyricsExpanded && state.lyrics?.isSynced == true) {
                         val offsetSec = state.activeLyricOffsetMs / 1000f
                         val offsetButtonText = when {
                             state.activeLyricOffsetMs > 0L -> String.format(Locale.US, "+%.1fs", offsetSec)
@@ -581,14 +550,41 @@ fun MorphingPlayerSheet(
                         )
                     }
 
-                    // Bottom Controls Column: Thicker Scrubber + 5 Transport (Morphing Play/Pause) + 3 Icon Utility
+                    // Bottom Controls Column: Favorite Heart + Thicker Scrubber + 5 Transport + 3 Icon Utility
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .padding(horizontal = 24.dp, vertical = 14.dp),
+                            .padding(horizontal = 24.dp, vertical = 14.dp)
+                            .graphicsLayer {
+                                scaleX = fullControlsScale
+                                scaleY = fullControlsScale
+                            },
                     ) {
+                        if (!state.isLyricsExpanded) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(54.dp),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                AnimatedFavoriteHeartButton(
+                                    isFavorite = isFavorite,
+                                    burstTrigger = titleHeartBurstTrigger,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (!isFavorite) {
+                                            titleHeartBurstTrigger++
+                                        }
+                                        callbacks.onToggleFavorite(activeTrack.id)
+                                    },
+                                    modifier = Modifier.testTag("full_player_favorite_button"),
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+
                         // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with track-transition sweep
                         FrameSyncedScrubber(
                             trackId = activeTrack.id,
@@ -766,8 +762,7 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 4: Unblurred Foreground Cover Art with Directional Slide Transition & Double-Tap Like Heart Burst
-            val effectiveCoverScale = 1f + (playScale - 1f) * progress * (1f - lyricsFraction)
+            // Layer 4: Unblurred Foreground Cover Art at Full 1.0f Scale with Directional Slide Transition & Double-Tap Heart Burst
             val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded
             val transitionDir = if (state.trackTransitionDirection >= 0) 1 else -1
 
@@ -775,10 +770,6 @@ fun MorphingPlayerSheet(
                 modifier = Modifier
                     .offset(x = coverX + swipeDeltaDp, y = coverY)
                     .size(coverSize)
-                    .graphicsLayer {
-                        scaleX = effectiveCoverScale
-                        scaleY = effectiveCoverScale
-                    }
                     .then(
                         if (progress > 0.25f && !state.isLyricsExpanded) {
                             Modifier.shadow(
@@ -1053,66 +1044,29 @@ private fun MorphingPlayPauseIcon(
     contentDescription: String,
     modifier: Modifier = Modifier,
 ) {
-    val morph by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
-        label = "play_pause_morph",
-    )
-
-    Canvas(
-        modifier = modifier.semantics {
-            this.contentDescription = contentDescription
-            this.role = Role.Image
+    AnimatedContent(
+        targetState = isPlaying,
+        contentKey = { it },
+        transitionSpec = {
+            (scaleIn(
+                initialScale = 0.72f,
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 420f),
+            ) + fadeIn(tween(150)))
+                .togetherWith(
+                    scaleOut(
+                        targetScale = 0.72f,
+                        animationSpec = tween(120),
+                    ) + fadeOut(tween(120))
+                )
         },
-    ) {
-        val w = size.width
-        val h = size.height
-
-        // Left half: left wedge of Play triangle -> Left Pause bar
-        val l0x = lerpFloat(0.26f, 0.21f, morph) * w
-        val l0y = lerpFloat(0.16f, 0.17f, morph) * h
-        val l1x = lerpFloat(0.55f, 0.41f, morph) * w
-        val l1y = lerpFloat(0.33f, 0.17f, morph) * h
-        val l2x = lerpFloat(0.55f, 0.41f, morph) * w
-        val l2y = lerpFloat(0.67f, 0.83f, morph) * h
-        val l3x = lerpFloat(0.26f, 0.21f, morph) * w
-        val l3y = lerpFloat(0.84f, 0.83f, morph) * h
-
-        val leftPath = Path().apply {
-            moveTo(l0x, l0y)
-            lineTo(l1x, l1y)
-            lineTo(l2x, l2y)
-            lineTo(l3x, l3y)
-            close()
-        }
-
-        // Right half: tip of Play triangle -> Right Pause bar
-        val r0x = lerpFloat(0.54f, 0.59f, morph) * w
-        val r0y = lerpFloat(0.325f, 0.17f, morph) * h
-        val r1x = lerpFloat(0.84f, 0.79f, morph) * w
-        val r1y = lerpFloat(0.50f, 0.17f, morph) * h
-        val r2x = lerpFloat(0.84f, 0.79f, morph) * w
-        val r2y = lerpFloat(0.50f, 0.83f, morph) * h
-        val r3x = lerpFloat(0.54f, 0.59f, morph) * w
-        val r3y = lerpFloat(0.675f, 0.83f, morph) * h
-
-        val rightPath = Path().apply {
-            moveTo(r0x, r0y)
-            lineTo(r1x, r1y)
-            lineTo(r2x, r2y)
-            lineTo(r3x, r3y)
-            close()
-        }
-
-        val edgeStroke = Stroke(
-            width = minOf(w, h) * 0.08f,
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round,
+        label = "play_pause_icon_morph",
+    ) { playing ->
+        Icon(
+            imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+            contentDescription = contentDescription,
+            tint = color,
+            modifier = modifier,
         )
-        drawPath(leftPath, color = color, style = Fill)
-        drawPath(leftPath, color = color, style = edgeStroke)
-        drawPath(rightPath, color = color, style = Fill)
-        drawPath(rightPath, color = color, style = edgeStroke)
     }
 }
 

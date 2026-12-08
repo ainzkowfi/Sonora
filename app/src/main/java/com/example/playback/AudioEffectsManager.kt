@@ -4,10 +4,14 @@ import android.content.Context
 import android.content.Intent
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
+import android.media.audiofx.PresetReverb
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.annotation.OptIn
 import androidx.compose.runtime.Immutable
+import androidx.media3.common.AuxEffectInfo
+import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +22,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+enum class ReverbPreset(val presetId: Short, val label: String) {
+    NONE(PresetReverb.PRESET_NONE, "None"),
+    SMALL_ROOM(PresetReverb.PRESET_SMALLROOM, "Small Room"),
+    MEDIUM_ROOM(PresetReverb.PRESET_MEDIUMROOM, "Medium Room"),
+    LARGE_ROOM(PresetReverb.PRESET_LARGEROOM, "Large Room"),
+    MEDIUM_HALL(PresetReverb.PRESET_MEDIUMHALL, "Medium Hall"),
+    LARGE_HALL(PresetReverb.PRESET_LARGEHALL, "Large Hall"),
+    PLATE(PresetReverb.PRESET_PLATE, "Plate"),
+}
 
 @Immutable
 data class EqBand(
@@ -38,16 +52,22 @@ data class EqState(
     val selectedPresetIndex: Int? = null,
     val bassBoostSupported: Boolean = false,
     val bassBoostStrength: Short = 0,
+    val reverbSupported: Boolean = false,
+    val reverbPreset: ReverbPreset = ReverbPreset.NONE,
 )
 
+@OptIn(UnstableApi::class)
 class AudioEffectsManager private constructor() {
 
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
+    private var presetReverb: PresetReverb? = null
     private var toggleTransitionJob: Job? = null
+    private var reverbTransitionJob: Job? = null
     private var volumeDuckCallback: ((Float) -> Unit)? = null
+    private var auxEffectCallback: ((AuxEffectInfo) -> Unit)? = null
 
     private val _state = MutableStateFlow(EqState())
     val state: StateFlow<EqState> = _state.asStateFlow()
@@ -59,16 +79,37 @@ class AudioEffectsManager private constructor() {
         }
     }
 
+    fun setAuxEffectCallback(callback: ((AuxEffectInfo) -> Unit)?) {
+        auxEffectCallback = callback
+        if (callback != null) {
+            callback(buildCurrentAuxEffectInfo())
+        }
+    }
+
+    private fun buildCurrentAuxEffectInfo(): AuxEffectInfo {
+        val currentPreset = _state.value.reverbPreset
+        val reverb = presetReverb
+        return if (reverb != null && currentPreset != ReverbPreset.NONE) {
+            AuxEffectInfo(reverb.id, DEFAULT_REVERB_SEND_LEVEL)
+        } else {
+            AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f)
+        }
+    }
+
     @Synchronized
     fun attachToAudioSession(sessionId: Int) {
         if (sessionId == 0) return
-        if (_state.value.audioSessionId == sessionId && equalizer != null) return
+        if (_state.value.audioSessionId == sessionId && equalizer != null) {
+            auxEffectCallback?.invoke(buildCurrentAuxEffectInfo())
+            return
+        }
 
         val previousState = _state.value
         releaseEffectsOnly()
 
         var newEq: Equalizer? = null
         var newBass: BassBoost? = null
+        var newReverb: PresetReverb? = null
 
         runCatching {
             newEq = Equalizer(0, sessionId).apply {
@@ -92,8 +133,34 @@ class AudioEffectsManager private constructor() {
             }
         }
 
+        newReverb = runCatching {
+            PresetReverb(0, sessionId)
+        }.getOrNull() ?: runCatching {
+            PresetReverb(0, 0)
+        }.getOrNull()
+
+        newReverb?.let { reverb ->
+            runCatching {
+                if (previousState.reverbPreset != ReverbPreset.NONE) {
+                    reverb.preset = previousState.reverbPreset.presetId
+                    reverb.enabled = true
+                } else {
+                    reverb.preset = PresetReverb.PRESET_NONE
+                    reverb.enabled = false
+                }
+            }
+        }
+
         equalizer = newEq
         bassBoost = newBass
+        presetReverb = newReverb
+
+        val auxInfo = if (newReverb != null && previousState.reverbPreset != ReverbPreset.NONE) {
+            AuxEffectInfo(newReverb.id, DEFAULT_REVERB_SEND_LEVEL)
+        } else {
+            AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f)
+        }
+        auxEffectCallback?.invoke(auxInfo)
 
         val eq = newEq
         if (eq == null) {
@@ -102,6 +169,7 @@ class AudioEffectsManager private constructor() {
                     isSupported = false,
                     audioSessionId = sessionId,
                     bassBoostSupported = newBass?.strengthSupported == true,
+                    reverbSupported = newReverb != null,
                 )
             }
             return
@@ -146,6 +214,8 @@ class AudioEffectsManager private constructor() {
             selectedPresetIndex = previousState.selectedPresetIndex?.takeIf { it in presets.indices },
             bassBoostSupported = newBass?.strengthSupported == true,
             bassBoostStrength = previousState.bassBoostStrength,
+            reverbSupported = newReverb != null,
+            reverbPreset = previousState.reverbPreset,
         )
     }
 
@@ -214,6 +284,70 @@ class AudioEffectsManager private constructor() {
                     val t = i / restoreSteps.toFloat()
                     volumeDuckCallback?.invoke(0.78f + (0.22f * t))
                     delay(12L)
+                }
+                volumeDuckCallback?.invoke(1.0f)
+            }
+        }
+    }
+
+    fun setReverbPreset(preset: ReverbPreset) {
+        val previous = _state.value.reverbPreset
+        _state.update { it.copy(reverbPreset = preset) }
+        if (previous == preset) return
+
+        reverbTransitionJob?.cancel()
+        reverbTransitionJob = mainScope.launch {
+            if (preset == ReverbPreset.NONE) {
+                // Smoothly duck volume before zeroing aux send & disabling PresetReverb to prevent spikes
+                val duckSteps = 4
+                for (i in 1..duckSteps) {
+                    val t = i / duckSteps.toFloat()
+                    volumeDuckCallback?.invoke(1.0f - (0.28f * t))
+                    delay(10L)
+                }
+
+                auxEffectCallback?.invoke(AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f))
+                synchronized(this@AudioEffectsManager) {
+                    runCatching {
+                        presetReverb?.let { pr ->
+                            pr.preset = PresetReverb.PRESET_NONE
+                            pr.enabled = false
+                        }
+                    }
+                }
+
+                val restoreSteps = 5
+                for (i in 1..restoreSteps) {
+                    val t = i / restoreSteps.toFloat()
+                    volumeDuckCallback?.invoke(0.72f + (0.28f * t))
+                    delay(12L)
+                }
+                volumeDuckCallback?.invoke(1.0f)
+            } else {
+                val duckSteps = 3
+                for (i in 1..duckSteps) {
+                    val t = i / duckSteps.toFloat()
+                    volumeDuckCallback?.invoke(1.0f - (0.20f * t))
+                    delay(8L)
+                }
+
+                var updatedAux: AuxEffectInfo? = null
+                synchronized(this@AudioEffectsManager) {
+                    runCatching {
+                        presetReverb?.let { pr ->
+                            pr.preset = preset.presetId
+                            pr.enabled = true
+                            updatedAux = AuxEffectInfo(pr.id, DEFAULT_REVERB_SEND_LEVEL)
+                        }
+                    }
+                }
+                updatedAux?.let { auxEffectCallback?.invoke(it) }
+
+                val restoreSteps = 4
+                for (i in 1..restoreSteps) {
+                    val t = i / restoreSteps.toFloat()
+                    volumeDuckCallback?.invoke(0.80f + (0.20f * t))
+                    delay(10L)
                 }
                 volumeDuckCallback?.invoke(1.0f)
             }
@@ -308,19 +442,32 @@ class AudioEffectsManager private constructor() {
     @Synchronized
     fun release() {
         toggleTransitionJob?.cancel()
+        reverbTransitionJob?.cancel()
         volumeDuckCallback?.invoke(1.0f)
+        auxEffectCallback?.invoke(AuxEffectInfo(AuxEffectInfo.NO_AUX_EFFECT_ID, 0f))
         releaseEffectsOnly()
-        _state.update { it.copy(audioSessionId = 0, isSupported = false) }
+        _state.update {
+            it.copy(
+                audioSessionId = 0,
+                isSupported = false,
+                bassBoostSupported = false,
+                reverbSupported = false,
+            )
+        }
     }
 
     private fun releaseEffectsOnly() {
         runCatching { equalizer?.release() }
         runCatching { bassBoost?.release() }
+        runCatching { presetReverb?.release() }
         equalizer = null
         bassBoost = null
+        presetReverb = null
     }
 
     companion object {
+        private const val DEFAULT_REVERB_SEND_LEVEL = 0.85f
+
         @Volatile
         private var instance: AudioEffectsManager? = null
 

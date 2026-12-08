@@ -7,6 +7,8 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.SurroundSound
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -59,6 +62,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.playback.EqBand
+import com.example.playback.ReverbPreset
 import com.example.ui.components.tactilePress
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
@@ -66,6 +70,7 @@ import com.example.ui.theme.ThemeTokens
 import java.util.Locale
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EqualizerScreen(
     state: PlayerUiState,
@@ -291,6 +296,94 @@ fun EqualizerScreen(
                     .fillMaxWidth()
                     .testTag("bass_boost_slider"),
             )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // Hardware Reverb Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+                .clip(RoundedCornerShape(18.dp))
+                .background(ThemeTokens.ElevatedSurface)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SurroundSound,
+                        contentDescription = null,
+                        tint = if (state.reverbPreset != ReverbPreset.NONE) {
+                            ThemeTokens.CrimsonAccent
+                        } else {
+                            ThemeTokens.TextSecondary
+                        },
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Reverb",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Text(
+                    text = state.reverbPreset.label,
+                    color = if (state.reverbPreset != ReverbPreset.NONE) {
+                        ThemeTokens.CrimsonAccent
+                    } else {
+                        ThemeTokens.TextSecondary
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ReverbPreset.entries.forEach { preset ->
+                    val isSelected = state.reverbPreset == preset
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(
+                                if (isSelected) ThemeTokens.CrimsonAccent
+                                else ThemeTokens.ElevatedSurfaceSecondary
+                            )
+                            .tactilePress { callbacks.onSetReverbPreset(preset) }
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                            .testTag("reverb_preset_${preset.name.lowercase()}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = preset.label,
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            if (eq.audioSessionId != 0 && !eq.reverbSupported) {
+                Text(
+                    text = "Hardware reverb is unavailable on this audio output.",
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 12.sp,
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(14.dp))

@@ -1,12 +1,18 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +35,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesomeMotion
 import androidx.compose.material.icons.rounded.AutoFixHigh
@@ -41,6 +48,7 @@ import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -73,6 +81,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -98,6 +107,17 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private enum class SettingsDestination(
+    val title: String,
+    val subtitle: String,
+) {
+    HUB("Settings", "Audio transitions, library & system preferences"),
+    AUDIO_PLAYBACK("Audio & Playback", "Gapless, crossfade, ReplayGain & Bluetooth"),
+    LIBRARY_FOLDERS("Library & Folders", "Excluded folders, auto-ignore & local storage"),
+    SYSTEM_POWER("System & Power", "Background survival & lossless engine"),
+    APP_UPDATES("App Updates & About", "Version info & in-app release installer"),
+}
+
 private data class FolderExclusionToggleItem(
     val path: String,
     val name: String,
@@ -116,6 +136,8 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    var currentDestination by remember { mutableStateOf(SettingsDestination.HUB) }
     var showExcludedFoldersSheet by remember { mutableStateOf(false) }
 
     var isCheckingUpdate by remember { mutableStateOf(false) }
@@ -124,6 +146,10 @@ fun SettingsScreen(
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+
+    BackHandler(enabled = currentDestination != SettingsDestination.HUB) {
+        currentDestination = SettingsDestination.HUB
+    }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -185,15 +211,172 @@ fun SettingsScreen(
         mutableFloatStateOf(state.playPauseFadeMs.toFloat())
     }
 
-    LazyColumn(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(ThemeTokens.OledBlack)
             .statusBarsPadding()
             .testTag("settings_screen"),
-        contentPadding = PaddingValues(bottom = bottomDockClearance + 16.dp),
     ) {
-        item(key = "settings_header") {
+        AnimatedContent(
+            targetState = currentDestination,
+            transitionSpec = {
+                if (targetState != SettingsDestination.HUB) {
+                    (slideInHorizontally(animationSpec = tween(260)) { it / 3 } + fadeIn(tween(220)))
+                        .togetherWith(
+                            slideOutHorizontally(animationSpec = tween(240)) { -it / 6 } + fadeOut(tween(180))
+                        )
+                } else {
+                    (slideInHorizontally(animationSpec = tween(260)) { -it / 4 } + fadeIn(tween(220)))
+                        .togetherWith(
+                            slideOutHorizontally(animationSpec = tween(240)) { it / 3 } + fadeOut(tween(180))
+                        )
+                }
+            },
+            label = "settings_category_navigation",
+        ) { destination ->
+            when (destination) {
+                SettingsDestination.HUB -> {
+                    SettingsCategoryHub(
+                        state = state,
+                        excludedCount = excludedCount,
+                        availableRelease = availableRelease,
+                        bottomDockClearance = bottomDockClearance,
+                        onOpenCategory = { target -> currentDestination = target },
+                    )
+                }
+
+                SettingsDestination.AUDIO_PLAYBACK -> {
+                    AudioPlaybackSettingsPage(
+                        state = state,
+                        callbacks = callbacks,
+                        crossfadeSliderSec = crossfadeSliderSec,
+                        onCrossfadeSliderChange = { crossfadeSliderSec = it },
+                        playPauseFadeSliderMs = playPauseFadeSliderMs,
+                        onPlayPauseFadeSliderChange = { playPauseFadeSliderMs = it },
+                        bottomDockClearance = bottomDockClearance,
+                        onBack = { currentDestination = SettingsDestination.HUB },
+                    )
+                }
+
+                SettingsDestination.LIBRARY_FOLDERS -> {
+                    LibraryFoldersSettingsPage(
+                        state = state,
+                        callbacks = callbacks,
+                        excludedCount = excludedCount,
+                        bottomDockClearance = bottomDockClearance,
+                        onOpenExcludedFolders = { showExcludedFoldersSheet = true },
+                        onBack = { currentDestination = SettingsDestination.HUB },
+                    )
+                }
+
+                SettingsDestination.SYSTEM_POWER -> {
+                    SystemPowerSettingsPage(
+                        state = state,
+                        callbacks = callbacks,
+                        bottomDockClearance = bottomDockClearance,
+                        onBack = { currentDestination = SettingsDestination.HUB },
+                    )
+                }
+
+                SettingsDestination.APP_UPDATES -> {
+                    AppUpdatesAboutPage(
+                        isCheckingUpdate = isCheckingUpdate,
+                        availableRelease = availableRelease,
+                        updateStatusText = updateStatusText,
+                        isDownloadingUpdate = isDownloadingUpdate,
+                        downloadProgress = downloadProgress,
+                        downloadedApkFile = downloadedApkFile,
+                        bottomDockClearance = bottomDockClearance,
+                        onBack = { currentDestination = SettingsDestination.HUB },
+                        onCheckForUpdates = {
+                            scope.launch {
+                                isCheckingUpdate = true
+                                updateStatusText = "Checking GitHub Releases..."
+                                when (val res = AppUpdater.checkLatestRelease()) {
+                                    is UpdateCheckResult.UpToDate -> {
+                                        availableRelease = null
+                                        downloadedApkFile = null
+                                        updateStatusText = "Up to date (v${res.currentVersion})"
+                                    }
+                                    is UpdateCheckResult.UpdateAvailable -> {
+                                        availableRelease = res.release
+                                        downloadedApkFile = null
+                                        updateStatusText = "Update available: v${res.release.versionName}"
+                                    }
+                                    is UpdateCheckResult.Error -> {
+                                        availableRelease = null
+                                        updateStatusText = res.message
+                                    }
+                                }
+                                isCheckingUpdate = false
+                            }
+                        },
+                        onDownloadUpdate = { release ->
+                            scope.launch {
+                                isDownloadingUpdate = true
+                                downloadProgress = 0f
+                                val dlResult = AppUpdater.downloadApk(
+                                    context = context,
+                                    downloadUrl = release.downloadUrl,
+                                    onProgress = { p -> downloadProgress = p },
+                                )
+                                isDownloadingUpdate = false
+                                dlResult.onSuccess { file ->
+                                    downloadedApkFile = file
+                                    updateStatusText = "Ready to install v${release.versionName}"
+                                }.onFailure { err ->
+                                    updateStatusText = err.message ?: "APK download failed."
+                                }
+                            }
+                        },
+                        onInstallDownloadedApk = { apk ->
+                            if (!AppUpdater.canRequestPackageInstalls(context)) {
+                                unknownSourcesLauncher.launch(AppUpdater.createUnknownSourcesIntent(context))
+                            } else {
+                                AppUpdater.installApk(context, apk).onFailure { err ->
+                                    updateStatusText = err.message ?: "Unable to launch installer."
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showExcludedFoldersSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showExcludedFoldersSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ThemeTokens.ElevatedSurface,
+            contentColor = ThemeTokens.TextPrimary,
+        ) {
+            ExcludedFoldersManagerSheet(
+                items = folderToggleItems,
+                onExcludeFolder = { item -> callbacks.excludeFolder(item.path, item.name) },
+                onIncludeFolder = { item -> callbacks.includeFolder(item.path) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsCategoryHub(
+    state: PlayerUiState,
+    excludedCount: Int,
+    availableRelease: ReleaseInfo?,
+    bottomDockClearance: Dp,
+    onOpenCategory: (SettingsDestination) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_category_hub"),
+        contentPadding = PaddingValues(bottom = bottomDockClearance + 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "settings_hub_header") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -215,9 +398,206 @@ fun SettingsScreen(
             }
         }
 
-        // Category 1: Audio & Playback
-        item(key = "audio_playback_section") {
-            SettingsSectionLabel(title = "AUDIO & PLAYBACK")
+        item(key = "cat_audio") {
+            val crossfadeTag = if (state.crossfadeDurationSec > 0) "Crossfade ${state.crossfadeDurationSec}s" else "Gapless"
+            val rgTag = if (state.replayGainEnabled) "ReplayGain On" else "ReplayGain Off"
+            SettingsCategoryCard(
+                icon = Icons.Rounded.Tune,
+                title = "Audio & Playback",
+                subtitle = "$crossfadeTag • $rgTag • Fade & Bluetooth",
+                onClick = { onOpenCategory(SettingsDestination.AUDIO_PLAYBACK) },
+                testTag = "settings_category_audio",
+            )
+        }
+
+        item(key = "cat_library") {
+            val folderSummary = if (excludedCount > 0) {
+                "${state.tracks.size} songs • $excludedCount excluded"
+            } else {
+                "${state.tracks.size} songs • ${state.folders.size} folders"
+            }
+            SettingsCategoryCard(
+                icon = Icons.Rounded.Folder,
+                title = "Library & Folders",
+                subtitle = "$folderSummary • Filters & rescan",
+                onClick = { onOpenCategory(SettingsDestination.LIBRARY_FOLDERS) },
+                testTag = "settings_category_library",
+            )
+        }
+
+        item(key = "cat_system") {
+            val batteryStatus = if (state.isIgnoringBatteryOptimizations) {
+                "Unrestricted battery"
+            } else {
+                "Optimization active"
+            }
+            SettingsCategoryCard(
+                icon = Icons.Rounded.BatteryChargingFull,
+                title = "System & Power",
+                subtitle = "$batteryStatus • Media3 & FFmpeg core",
+                onClick = { onOpenCategory(SettingsDestination.SYSTEM_POWER) },
+                testTag = "settings_category_system",
+            )
+        }
+
+        item(key = "cat_updates") {
+            val releaseTag = if (availableRelease != null) {
+                "Update v${availableRelease.versionName} available"
+            } else {
+                "Version v${BuildConfig.VERSION_NAME} • GitHub Releases"
+            }
+            SettingsCategoryCard(
+                icon = Icons.Rounded.SystemUpdate,
+                title = "App Updates & About",
+                subtitle = releaseTag,
+                highlightSubtitle = availableRelease != null,
+                onClick = { onOpenCategory(SettingsDestination.APP_UPDATES) },
+                testTag = "settings_category_updates",
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsCategoryCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    highlightSubtitle: Boolean = false,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+            .clip(RoundedCornerShape(18.dp))
+            .background(ThemeTokens.ElevatedSurface)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 18.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(ThemeTokens.CrimsonAccent.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = ThemeTokens.CrimsonAccent,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = ThemeTokens.TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = if (highlightSubtitle) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = "Open $title",
+            tint = ThemeTokens.TextSecondary,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+@Composable
+private fun SettingsSubPageHeader(
+    title: String,
+    subtitle: String,
+    onBack: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(10.dp))
+                .tactilePress(onClick = onBack)
+                .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
+                .testTag("settings_back_button"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                contentDescription = "Back to Settings",
+                tint = ThemeTokens.CrimsonAccent,
+                modifier = Modifier.size(24.dp),
+            )
+            Text(
+                text = "Settings",
+                color = ThemeTokens.CrimsonAccent,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = title,
+            color = ThemeTokens.TextPrimary,
+            fontSize = 28.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.4).sp,
+        )
+        Text(
+            text = subtitle,
+            color = ThemeTokens.TextSecondary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun AudioPlaybackSettingsPage(
+    state: PlayerUiState,
+    callbacks: PlayerCallbacks,
+    crossfadeSliderSec: Float,
+    onCrossfadeSliderChange: (Float) -> Unit,
+    playPauseFadeSliderMs: Float,
+    onPlayPauseFadeSliderChange: (Float) -> Unit,
+    bottomDockClearance: Dp,
+    onBack: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_audio_page"),
+        contentPadding = PaddingValues(bottom = bottomDockClearance + 20.dp),
+    ) {
+        item(key = "header") {
+            SettingsSubPageHeader(
+                title = SettingsDestination.AUDIO_PLAYBACK.title,
+                subtitle = SettingsDestination.AUDIO_PLAYBACK.subtitle,
+                onBack = onBack,
+            )
+        }
+
+        item(key = "audio_card") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -225,7 +605,6 @@ fun SettingsScreen(
                     .clip(RoundedCornerShape(18.dp))
                     .background(ThemeTokens.ElevatedSurface),
             ) {
-                // Gapless Playback Toggle
                 SettingsToggleRow(
                     icon = Icons.Rounded.LinearScale,
                     iconActive = state.gaplessPlaybackEnabled,
@@ -242,7 +621,6 @@ fun SettingsScreen(
 
                 SettingsInfoDivider()
 
-                // Crossfade Duration Slider (0s - 12s)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -283,7 +661,7 @@ fun SettingsScreen(
                     }
                     Slider(
                         value = crossfadeSliderSec,
-                        onValueChange = { crossfadeSliderSec = it },
+                        onValueChange = onCrossfadeSliderChange,
                         onValueChangeFinished = {
                             callbacks.setCrossfadeDurationSec(crossfadeSliderSec.roundToInt())
                         },
@@ -304,7 +682,6 @@ fun SettingsScreen(
 
                 SettingsInfoDivider()
 
-                // Play/Pause Volume Fade Toggle + Duration Slider (0ms - 800ms)
                 SettingsToggleRow(
                     icon = Icons.Rounded.Tune,
                     iconActive = state.playPauseFadeEnabled,
@@ -350,10 +727,10 @@ fun SettingsScreen(
                         }
                         Slider(
                             value = playPauseFadeSliderMs,
-                            onValueChange = { playPauseFadeSliderMs = it },
+                            onValueChange = onPlayPauseFadeSliderChange,
                             onValueChangeFinished = {
                                 val snapped = ((playPauseFadeSliderMs / 50f).roundToInt() * 50).coerceIn(0, 800)
-                                playPauseFadeSliderMs = snapped.toFloat()
+                                onPlayPauseFadeSliderChange(snapped.toFloat())
                                 callbacks.setPlayPauseFadeMs(snapped)
                             },
                             valueRange = 0f..800f,
@@ -374,7 +751,6 @@ fun SettingsScreen(
 
                 SettingsInfoDivider()
 
-                // ReplayGain Normalization
                 val rgSubtitle = when {
                     !state.replayGainEnabled -> "Disabled • Play tracks at native master level"
                     state.activeReplayGainDb != null -> String.format(
@@ -396,7 +772,6 @@ fun SettingsScreen(
 
                 SettingsInfoDivider()
 
-                // Bluetooth / Wired Auto-Resume
                 SettingsToggleRow(
                     icon = Icons.Rounded.BluetoothAudio,
                     iconActive = state.bluetoothAutoResumeEnabled,
@@ -407,12 +782,34 @@ fun SettingsScreen(
                     testTag = "settings_bluetooth_autoresume_switch",
                 )
             }
-            Spacer(modifier = Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun LibraryFoldersSettingsPage(
+    state: PlayerUiState,
+    callbacks: PlayerCallbacks,
+    excludedCount: Int,
+    bottomDockClearance: Dp,
+    onOpenExcludedFolders: () -> Unit,
+    onBack: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_library_page"),
+        contentPadding = PaddingValues(bottom = bottomDockClearance + 20.dp),
+    ) {
+        item(key = "header") {
+            SettingsSubPageHeader(
+                title = SettingsDestination.LIBRARY_FOLDERS.title,
+                subtitle = SettingsDestination.LIBRARY_FOLDERS.subtitle,
+                onBack = onBack,
+            )
         }
 
-        // Category 2: Library & Storage
-        item(key = "library_storage_section") {
-            SettingsSectionLabel(title = "LIBRARY & STORAGE")
+        item(key = "library_card") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -501,7 +898,7 @@ fun SettingsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { showExcludedFoldersSheet = true }
+                        .clickable(onClick = onOpenExcludedFolders)
                         .padding(horizontal = 16.dp, vertical = 14.dp)
                         .testTag("settings_excluded_folders_row"),
                     verticalAlignment = Alignment.CenterVertically,
@@ -542,12 +939,32 @@ fun SettingsScreen(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun SystemPowerSettingsPage(
+    state: PlayerUiState,
+    callbacks: PlayerCallbacks,
+    bottomDockClearance: Dp,
+    onBack: () -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_system_page"),
+        contentPadding = PaddingValues(bottom = bottomDockClearance + 20.dp),
+    ) {
+        item(key = "header") {
+            SettingsSubPageHeader(
+                title = SettingsDestination.SYSTEM_POWER.title,
+                subtitle = SettingsDestination.SYSTEM_POWER.subtitle,
+                onBack = onBack,
+            )
         }
 
-        // Category 3: System & Power (OriginOS Background Survival + Audio Engine Info)
-        item(key = "system_power_section") {
-            SettingsSectionLabel(title = "SYSTEM & POWER")
+        item(key = "battery_survival") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -576,7 +993,7 @@ fun SettingsScreen(
                             text = if (state.isIgnoringBatteryOptimizations) {
                                 "Unrestricted Battery Active"
                             } else {
-                                "Battery Optimization Enabled"
+                                "OriginOS Background Survival"
                             },
                             color = ThemeTokens.TextPrimary,
                             fontSize = 15.sp,
@@ -586,7 +1003,7 @@ fun SettingsScreen(
                             text = if (state.isIgnoringBatteryOptimizations) {
                                 "OriginOS keeps paused lossless playback and lock-screen controls alive."
                             } else {
-                                "OriginOS may kill paused audio services in the background."
+                                "Battery optimization may kill paused audio services in the background."
                             },
                             color = ThemeTokens.TextSecondary,
                             fontSize = 13.sp,
@@ -614,9 +1031,10 @@ fun SettingsScreen(
                     }
                 }
             }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
+        item(key = "audio_engine_info") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -664,7 +1082,7 @@ fun SettingsScreen(
                 SettingsInfoRow(
                     label = "DSP Session",
                     value = if (state.eqState.isSupported) {
-                        "Session ${state.eqState.audioSessionId} • ${if (state.eqState.isEnabled) "EQ Active" else "Bypassed"}"
+                        "Session ${state.eqState.audioSessionId} • ${if (state.eqState.isEnabled) "EQ Active" else "Bypassed"} • Reverb ${state.reverbPreset.label}"
                     } else {
                         "Idle (binds on playback)"
                     },
@@ -675,10 +1093,39 @@ fun SettingsScreen(
                     value = state.activeAudioSpec?.toDisplayLabel() ?: "No track playing",
                 )
             }
+        }
+    }
+}
 
-            Spacer(modifier = Modifier.height(12.dp))
+@Composable
+private fun AppUpdatesAboutPage(
+    isCheckingUpdate: Boolean,
+    availableRelease: ReleaseInfo?,
+    updateStatusText: String,
+    isDownloadingUpdate: Boolean,
+    downloadProgress: Float,
+    downloadedApkFile: File?,
+    bottomDockClearance: Dp,
+    onBack: () -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onDownloadUpdate: (ReleaseInfo) -> Unit,
+    onInstallDownloadedApk: (File) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_updates_page"),
+        contentPadding = PaddingValues(bottom = bottomDockClearance + 20.dp),
+    ) {
+        item(key = "header") {
+            SettingsSubPageHeader(
+                title = SettingsDestination.APP_UPDATES.title,
+                subtitle = SettingsDestination.APP_UPDATES.subtitle,
+                onBack = onBack,
+            )
+        }
 
-            // In-App GitHub Releases App Updater Card
+        item(key = "updates_card") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -718,29 +1165,7 @@ fun SettingsScreen(
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(12.dp))
                             .background(ThemeTokens.ElevatedSurfaceSecondary)
-                            .tactilePress(enabled = !isCheckingUpdate && !isDownloadingUpdate) {
-                                scope.launch {
-                                    isCheckingUpdate = true
-                                    updateStatusText = "Checking GitHub Releases..."
-                                    when (val res = AppUpdater.checkLatestRelease()) {
-                                        is UpdateCheckResult.UpToDate -> {
-                                            availableRelease = null
-                                            downloadedApkFile = null
-                                            updateStatusText = "Up to date (v${res.currentVersion})"
-                                        }
-                                        is UpdateCheckResult.UpdateAvailable -> {
-                                            availableRelease = res.release
-                                            downloadedApkFile = null
-                                            updateStatusText = "Update available: v${res.release.versionName}"
-                                        }
-                                        is UpdateCheckResult.Error -> {
-                                            availableRelease = null
-                                            updateStatusText = res.message
-                                        }
-                                    }
-                                    isCheckingUpdate = false
-                                }
-                            }
+                            .tactilePress(enabled = !isCheckingUpdate && !isDownloadingUpdate, onClick = onCheckForUpdates)
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                             .testTag("settings_check_updates_button"),
                         contentAlignment = Alignment.Center,
@@ -753,7 +1178,7 @@ fun SettingsScreen(
                             )
                         } else {
                             Text(
-                                text = "Check",
+                                text = "Check for Updates",
                                 color = ThemeTokens.TextPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -768,7 +1193,7 @@ fun SettingsScreen(
                             text = release.releaseNotes.trim(),
                             color = ThemeTokens.TextSecondary,
                             fontSize = 12.5.sp,
-                            maxLines = 4,
+                            maxLines = 6,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -797,16 +1222,7 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(ThemeTokens.CrimsonAccent)
-                                .tactilePress {
-                                    val apk = downloadedApkFile ?: return@tactilePress
-                                    if (!AppUpdater.canRequestPackageInstalls(context)) {
-                                        unknownSourcesLauncher.launch(AppUpdater.createUnknownSourcesIntent(context))
-                                    } else {
-                                        AppUpdater.installApk(context, apk).onFailure { err ->
-                                            updateStatusText = err.message ?: "Unable to launch installer."
-                                        }
-                                    }
-                                }
+                                .tactilePress { onInstallDownloadedApk(downloadedApkFile) }
                                 .padding(vertical = 12.dp)
                                 .testTag("settings_install_update_button"),
                             contentAlignment = Alignment.Center,
@@ -824,24 +1240,7 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(ThemeTokens.CrimsonAccent)
-                                .tactilePress {
-                                    scope.launch {
-                                        isDownloadingUpdate = true
-                                        downloadProgress = 0f
-                                        val dlResult = AppUpdater.downloadApk(
-                                            context = context,
-                                            downloadUrl = release.downloadUrl,
-                                            onProgress = { p -> downloadProgress = p },
-                                        )
-                                        isDownloadingUpdate = false
-                                        dlResult.onSuccess { file ->
-                                            downloadedApkFile = file
-                                            updateStatusText = "Ready to install v${release.versionName}"
-                                        }.onFailure { err ->
-                                            updateStatusText = err.message ?: "APK download failed."
-                                        }
-                                    }
-                                }
+                                .tactilePress { onDownloadUpdate(release) }
                                 .padding(vertical = 12.dp)
                                 .testTag("settings_download_update_button"),
                             horizontalArrangement = Arrangement.Center,
@@ -864,28 +1263,53 @@ fun SettingsScreen(
                     }
                 }
             }
+            Spacer(modifier = Modifier.height(14.dp))
         }
-    }
 
-    if (showExcludedFoldersSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showExcludedFoldersSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = ThemeTokens.ElevatedSurface,
-            contentColor = ThemeTokens.TextPrimary,
-        ) {
-            ExcludedFoldersManagerSheet(
-                items = folderToggleItems,
-                onExcludeFolder = { item -> callbacks.excludeFolder(item.path, item.name) },
-                onIncludeFolder = { item -> callbacks.includeFolder(item.path) },
-            )
+        item(key = "about_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(ThemeTokens.ElevatedSurface),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = ThemeTokens.CrimsonAccent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "About Sonora",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                SettingsInfoDivider()
+                SettingsInfoRow(label = "Version", value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                SettingsInfoDivider()
+                SettingsInfoRow(label = "Release Source", value = BuildConfig.GITHUB_REPO.trimStart('/'))
+                SettingsInfoDivider()
+                SettingsInfoRow(label = "Tag Engine", value = "Jaudiotagger 3.0.1 (FLAC / ID3v2)")
+                SettingsInfoDivider()
+                SettingsInfoRow(label = "UI Renderer", value = "Jetpack Compose • Prismal AGSL")
+            }
         }
     }
 }
 
 @Composable
 private fun SettingsToggleRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     iconActive: Boolean,
     title: String,
     subtitle: String,
@@ -1176,22 +1600,6 @@ private fun ExcludedFoldersManagerSheet(
             }
         }
     }
-}
-
-@Composable
-private fun SettingsSectionLabel(title: String) {
-    Text(
-        text = title,
-        color = ThemeTokens.TextSecondary,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.6.sp,
-        modifier = Modifier.padding(
-            start = ThemeTokens.ScreenHorizontalPadding + 4.dp,
-            end = ThemeTokens.ScreenHorizontalPadding,
-            bottom = 8.dp,
-        ),
-    )
 }
 
 @Composable

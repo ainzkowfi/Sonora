@@ -32,6 +32,7 @@ import com.example.playback.AudioSpecReader
 import com.example.playback.EqState
 import com.example.playback.PlaybackRuntimeInfo
 import com.example.playback.PlaybackService
+import com.example.playback.ReverbPreset
 import com.example.playback.SleepTimerOption
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.FlowPreview
@@ -91,7 +92,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             syncAnchorFromPlayer()
-            _uiState.update { it.copy(isPlaying = isPlaying) }
+            val controller = mediaController
+            val effectivePlaying = if (controller != null) {
+                resolveEffectivePlaying(controller)
+            } else {
+                isPlaying
+            }
+            _uiState.update { it.copy(isPlaying = effectivePlaying) }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -104,6 +111,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             val duration = player.duration.takeIf { it > 0L } ?: _uiState.value.currentTrack?.durationMs ?: 0L
             _uiState.update {
                 it.copy(
+                    isPlaying = resolveEffectivePlaying(player),
                     durationMs = duration,
                     positionMs = player.currentPosition.coerceAtLeast(0L),
                 )
@@ -250,6 +258,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             allDeviceFolders = deviceFolders,
                             playlists = resolvedPlaylists,
                             eqState = bundle.eq,
+                            reverbPreset = bundle.eq.reverbPreset,
                             tracks = visibleTracks,
                             folders = visibleFolders,
                             homeStats = homeStats,
@@ -914,6 +923,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         effectsManager.setBassBoostStrength(strength)
     }
 
+    override fun onSetReverbPreset(preset: ReverbPreset) {
+        effectsManager.setReverbPreset(preset)
+    }
+
     override fun onResetEqFlat() {
         effectsManager.resetFlat()
     }
@@ -938,11 +951,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    private fun resolveEffectivePlaying(player: Player): Boolean {
+        return player.isPlaying ||
+            (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+    }
+
     private fun syncFullControllerState(controller: MediaController) {
         syncAnchorFromPlayer()
         _uiState.update {
             it.copy(
-                isPlaying = controller.isPlaying,
+                isPlaying = resolveEffectivePlaying(controller),
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = mapRepeatMode(controller.repeatMode),
                 durationMs = controller.duration.takeIf { d -> d > 0L } ?: it.durationMs,

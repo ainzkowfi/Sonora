@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -20,11 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.RepeatOne
-import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -40,7 +37,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -50,6 +49,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -61,7 +62,6 @@ import coil.request.ImageRequest
 import com.example.data.AudioTrack
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
-import com.example.ui.state.RepeatModeState
 import com.example.ui.theme.ThemeTokens
 
 @Composable
@@ -100,7 +100,7 @@ fun QueueAndModesSheet(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+                .padding(horizontal = 20.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -117,55 +117,6 @@ fun QueueAndModesSheet(
                         text = if (remainingCount > 0) "$remainingCount upcoming" else "${state.queue.size} in queue",
                         color = ThemeTokens.TextSecondary,
                         fontSize = 12.sp,
-                    )
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (state.shuffleEnabled) ThemeTokens.CrimsonAccent.copy(alpha = 0.2f)
-                            else ThemeTokens.ElevatedSurfaceSecondary
-                        )
-                        .tactilePress { callbacks.onToggleShuffle() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("queue_shuffle_button"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shuffle,
-                        contentDescription = "Toggle shuffle",
-                        tint = if (state.shuffleEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-
-                val repeatActive = state.repeatMode != RepeatModeState.OFF
-                Box(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (repeatActive) ThemeTokens.CrimsonAccent.copy(alpha = 0.2f)
-                            else ThemeTokens.ElevatedSurfaceSecondary
-                        )
-                        .tactilePress { callbacks.onCycleRepeatMode() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("queue_repeat_button"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (state.repeatMode == RepeatModeState.ONE) {
-                            Icons.Rounded.RepeatOne
-                        } else {
-                            Icons.Rounded.Repeat
-                        },
-                        contentDescription = "Cycle repeat mode",
-                        tint = if (repeatActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
-                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
@@ -188,6 +139,7 @@ fun QueueAndModesSheet(
                 val isDragging = draggingIndex == index
                 val currentIdxSnapshot by rememberUpdatedState(index)
                 val stableKey = stableQueueKeys[index]
+                val liftedElevationPx = with(density) { 12.dp.toPx() }
 
                 Row(
                     modifier = Modifier
@@ -206,12 +158,14 @@ fun QueueAndModesSheet(
                         }
                         .graphicsLayer {
                             translationY = if (isDragging) dragOffsetY else 0f
-                            val scale = if (isDragging) 1.02f else 1f
+                            val scale = if (isDragging) 1.025f else 1f
                             scaleX = scale
                             scaleY = scale
+                            shadowElevation = if (isDragging) liftedElevationPx else 0f
                         }
                         .background(
-                            if (isDragging) ThemeTokens.ElevatedSurfaceSecondary else Color.Transparent
+                            if (isDragging) ThemeTokens.ElevatedSurfaceSecondary else Color.Transparent,
+                            shape = RoundedCornerShape(12.dp),
                         )
                         .clickable {
                             callbacks.onPlayQueueIndex(index)
@@ -252,6 +206,7 @@ fun QueueAndModesSheet(
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
+                                .semantics { contentDescription = "Reorder ${track.title}" }
                                 .pointerInput(stableKey) {
                                     detectDragGestures(
                                         onDragStart = {
@@ -296,11 +251,8 @@ fun QueueAndModesSheet(
                                 .testTag("queue_drag_handle_${track.id}"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DragHandle,
-                                contentDescription = "Reorder ${track.title}",
-                                tint = if (isDragging) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                                modifier = Modifier.size(22.dp),
+                            TwoLineDragHandle(
+                                color = if (isDragging) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
                             )
                         }
                     } else {
@@ -309,6 +261,32 @@ fun QueueAndModesSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TwoLineDragHandle(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(width = 20.dp, height = 14.dp)) {
+        val strokePx = 2.2.dp.toPx()
+        val topY = size.height * 0.30f
+        val bottomY = size.height * 0.70f
+        drawLine(
+            color = color,
+            start = Offset(0f, topY),
+            end = Offset(size.width, topY),
+            strokeWidth = strokePx,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(0f, bottomY),
+            end = Offset(size.width, bottomY),
+            strokeWidth = strokePx,
+            cap = StrokeCap.Round,
+        )
     }
 }
 

@@ -9,6 +9,7 @@ import com.example.data.ExcludedFolderEntity
 import com.example.data.LyricsContent
 import com.example.playback.AudioSpec
 import com.example.playback.EqState
+import com.example.playback.ReverbPreset
 import com.example.playback.SleepTimerOption
 
 enum class AppTab(val index: Int) {
@@ -158,6 +159,7 @@ data class PlayerUiState(
     val isLoadingLyrics: Boolean = false,
     val isLyricsExpanded: Boolean = false,
     val eqState: EqState = EqState(),
+    val reverbPreset: ReverbPreset = ReverbPreset.NONE,
     val isIgnoringBatteryOptimizations: Boolean = true,
     val replayGainEnabled: Boolean = true,
     val bluetoothAutoResumeEnabled: Boolean = false,
@@ -232,6 +234,7 @@ interface PlayerCallbacks {
     fun onSetEqBandLevel(bandIndex: Short, levelMb: Short)
     fun onApplyEqPreset(presetIndex: Int)
     fun onSetBassBoost(strength: Short)
+    fun onSetReverbPreset(preset: ReverbPreset)
     fun onResetEqFlat()
     fun onRefreshBatteryStatus()
     fun onRequestIgnoreBatteryOptimizations()
