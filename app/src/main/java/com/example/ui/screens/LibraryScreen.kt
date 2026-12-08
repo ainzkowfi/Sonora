@@ -322,6 +322,8 @@ fun LibraryScreen(
             backdrop = subTabGlassLayer,
             pillHeight = 42.dp,
             containerTint = ThemeTokens.ElevatedSurface.copy(alpha = 0.85f),
+            dropletTint = ThemeTokens.CrimsonAccent.copy(alpha = 0.26f),
+            dropletHoldingTint = ThemeTokens.CrimsonAccent.copy(alpha = 0.38f),
             itemTestTag = { _, subTab -> "library_subtab_${subTab.name.lowercase()}" },
             modifier = Modifier
                 .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 8.dp),

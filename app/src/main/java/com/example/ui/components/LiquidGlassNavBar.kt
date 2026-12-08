@@ -111,6 +111,8 @@ fun <T> LiquidGlassSegmentedPill(
     modifier: Modifier = Modifier,
     pillHeight: Dp = ThemeTokens.NavBarHeight,
     containerTint: Color = Color(0x9A161618),
+    dropletTint: Color = Color(0x1EFFFFFF),
+    dropletHoldingTint: Color = Color(0x28FFFFFF),
     itemTestTag: (Int, T) -> String = { idx, _ -> "pill_tab_$idx" },
     itemContent: @Composable (item: T, index: Int, isActive: Boolean) -> Unit,
 ) {
@@ -321,7 +323,7 @@ fun <T> LiquidGlassSegmentedPill(
                             )
                         },
                         onDrawSurface = {
-                            drawRect(if (isHolding) Color(0x28FFFFFF) else Color(0x1EFFFFFF))
+                            drawRect(if (isHolding) dropletHoldingTint else dropletTint)
                         },
                     ),
             )

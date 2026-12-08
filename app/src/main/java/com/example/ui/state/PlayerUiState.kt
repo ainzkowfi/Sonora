@@ -9,7 +9,6 @@ import com.example.data.ExcludedFolderEntity
 import com.example.data.LyricsContent
 import com.example.playback.AudioSpec
 import com.example.playback.EqState
-import com.example.playback.ReverbPreset
 import com.example.playback.SleepTimerOption
 
 enum class AppTab(val index: Int) {
@@ -47,6 +46,13 @@ enum class RepeatModeState {
     ALL,
     ONE,
 }
+
+@Immutable
+data class TrackTransitionState(
+    val track: AudioTrack,
+    val sequenceId: Int = 0,
+    val direction: Int = 1,
+)
 
 @Immutable
 data class ArtistGroup(
@@ -146,6 +152,8 @@ data class PlayerUiState(
     val favoriteTrackIds: Set<Long> = emptySet(),
     val homeStats: HomeStats = HomeStats(),
     val currentTrack: AudioTrack? = null,
+    val trackTransitionState: TrackTransitionState? = null,
+    val trackTransitionSequence: Int = 0,
     val queue: List<AudioTrack> = emptyList(),
     val currentQueueIndex: Int = -1,
     val trackTransitionDirection: Int = 1,
@@ -159,7 +167,6 @@ data class PlayerUiState(
     val isLoadingLyrics: Boolean = false,
     val isLyricsExpanded: Boolean = false,
     val eqState: EqState = EqState(),
-    val reverbPreset: ReverbPreset = ReverbPreset.NONE,
     val isIgnoringBatteryOptimizations: Boolean = true,
     val replayGainEnabled: Boolean = true,
     val bluetoothAutoResumeEnabled: Boolean = false,
@@ -230,11 +237,20 @@ interface PlayerCallbacks {
     fun setCrossfadeDurationSec(seconds: Int)
     fun setPlayPauseFadeEnabled(enabled: Boolean)
     fun setPlayPauseFadeMs(durationMs: Int)
+    fun onSetDirectBypassEnabled(enabled: Boolean)
     fun onSetEqEnabled(enabled: Boolean)
     fun onSetEqBandLevel(bandIndex: Short, levelMb: Short)
     fun onApplyEqPreset(presetIndex: Int)
     fun onSetBassBoost(strength: Short)
-    fun onSetReverbPreset(preset: ReverbPreset)
+    fun onSetPreampGainDb(gainDb: Float)
+    fun onSetLimiterEnabled(enabled: Boolean)
+    fun onSetStereoExpand(strength: Float)
+    fun onSetChannelBalance(balance: Float)
+    fun onSetReverbMix(mix: Float)
+    fun onSetReverbDecaySec(decaySec: Float)
+    fun onSetReverbDiffusion(diffusion: Float)
+    fun onSetReverbWarmth(warmth: Float)
+    fun onSetPlaybackSpeed(speed: Float)
     fun onResetEqFlat()
     fun onRefreshBatteryStatus()
     fun onRequestIgnoreBatteryOptimizations()

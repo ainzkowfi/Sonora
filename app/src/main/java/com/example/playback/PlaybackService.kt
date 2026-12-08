@@ -24,6 +24,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.BitmapLoader
@@ -97,6 +98,8 @@ class PlaybackService : MediaSessionService() {
     private lateinit var renderersFactory: DefaultRenderersFactory
 
     private var replayGainEnabled: Boolean = true
+    private var directBypassEnabled: Boolean = false
+    private var playbackSpeed: Float = 1.0f
     private var bluetoothAutoResumeEnabled: Boolean = false
     private var gaplessPlaybackEnabled: Boolean = true
     private var crossfadeDurationSec: Int = 0
@@ -559,7 +562,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun applyAudioPipelineParameters() {
         val exoPlayer = player ?: return
-        val useOffload = gaplessPlaybackEnabled && crossfadeDurationSec == 0
+        val useOffload = gaplessPlaybackEnabled && crossfadeDurationSec == 0 && directBypassEnabled
         val offloadMode = if (useOffload) {
             TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
         } else {
@@ -671,6 +674,24 @@ class PlaybackService : MediaSessionService() {
                 if (favorites != favoriteTrackIdsCache) {
                     favoriteTrackIdsCache = favorites
                     updateNotificationMediaButtons()
+                }
+            }
+        }
+
+        mainScope.launch {
+            effectsManager.state.collect { eqState ->
+                val bypassChanged = eqState.directBypassEnabled != directBypassEnabled
+                val clampedSpeed = eqState.playbackSpeed.coerceIn(0.50f, 1.50f)
+                val speedChanged = kotlin.math.abs(clampedSpeed - playbackSpeed) > 0.001f
+
+                if (bypassChanged) {
+                    directBypassEnabled = eqState.directBypassEnabled
+                    applyAudioPipelineParameters()
+                    recomputeReplayGainTargetVolume()
+                }
+                if (speedChanged) {
+                    playbackSpeed = clampedSpeed
+                    player?.playbackParameters = PlaybackParameters(playbackSpeed, 1.0f)
                 }
             }
         }
@@ -844,6 +865,7 @@ class PlaybackService : MediaSessionService() {
         incomingPlayer.volume = 0f
         incomingPlayer.repeatMode = currentRepeat
         incomingPlayer.shuffleModeEnabled = currentShuffle
+        incomingPlayer.playbackParameters = PlaybackParameters(playbackSpeed.coerceIn(0.50f, 1.50f), 1.0f)
         incomingPlayer.addListener(playerListener)
 
         outgoingPlayer = oldPrimary
@@ -939,13 +961,14 @@ class PlaybackService : MediaSessionService() {
 
     private fun recomputeReplayGainTargetVolume() {
         val db = activeReplayGainDb
-        val linear = if (replayGainEnabled && db != null) {
+        val effectiveReplayGain = replayGainEnabled && !directBypassEnabled
+        val linear = if (effectiveReplayGain && db != null) {
             10f.pow(db / 20f).coerceIn(MIN_REPLAY_GAIN_LINEAR, 1.0f)
         } else {
             1.0f
         }
         replayGainTargetLinear = linear
-        _runtimeInfo.update { it.copy(activeReplayGainDb = if (replayGainEnabled) db else null) }
+        _runtimeInfo.update { it.copy(activeReplayGainDb = if (effectiveReplayGain) db else null) }
 
         volumeEaseJob?.cancel()
         if (kotlin.math.abs(currentNormalizedVolume - linear) < 0.002f) {

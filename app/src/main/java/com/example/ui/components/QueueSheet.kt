@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MusicNote
@@ -27,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,9 +80,16 @@ fun QueueAndModesSheet(
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
 
     val latestQueue by rememberUpdatedState(state.queue)
-    val latestCurrentIdx by rememberUpdatedState(state.currentQueueIndex)
+    val lazyListState = rememberLazyListState()
 
-    // Occurrence-based stable keys so dragging an upcoming item never cancels pointerInput mid-drag
+    LaunchedEffect(Unit) {
+        val targetIdx = state.currentQueueIndex
+        if (targetIdx in state.queue.indices) {
+            lazyListState.scrollToItem(targetIdx)
+        }
+    }
+
+    // Occurrence-based stable keys so dragging any item never cancels pointerInput mid-drag
     val stableQueueKeys = remember(state.queue) {
         val counts = HashMap<Long, Int>(state.queue.size)
         state.queue.map { track ->
@@ -125,6 +134,7 @@ fun QueueAndModesSheet(
         HorizontalDivider(color = ThemeTokens.HairlineDivider, thickness = ThemeTokens.DividerThickness)
 
         LazyColumn(
+            state = lazyListState,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(380.dp),
@@ -135,7 +145,6 @@ fun QueueAndModesSheet(
                 key = { idx, _ -> stableQueueKeys[idx] },
             ) { index, track ->
                 val isCurrent = index == state.currentQueueIndex
-                val isUpcoming = index > state.currentQueueIndex
                 val isDragging = draggingIndex == index
                 val currentIdxSnapshot by rememberUpdatedState(index)
                 val stableKey = stableQueueKeys[index]
@@ -199,64 +208,61 @@ fun QueueAndModesSheet(
                     }
 
                     if (isCurrent) {
-                        Box(modifier = Modifier.padding(end = 12.dp)) {
+                        Box(modifier = Modifier.padding(end = 4.dp)) {
                             AnimatedEqualizerBars(isPlaying = state.isPlaying)
                         }
-                    } else if (isUpcoming) {
-                        Box(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .semantics { contentDescription = "Reorder ${track.title}" }
-                                .pointerInput(stableKey) {
-                                    detectDragGestures(
-                                        onDragStart = {
-                                            draggingIndex = currentIdxSnapshot
-                                            dragOffsetY = 0f
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        },
-                                        onDrag = { change, dragAmount ->
-                                            change.consume()
-                                            val curIdx = if (draggingIndex >= 0) draggingIndex else currentIdxSnapshot
-                                            val minUpcoming = (latestCurrentIdx + 1).coerceAtLeast(0)
-                                            val maxIdx = latestQueue.lastIndex
-                                            if (curIdx !in minUpcoming..maxIdx) return@detectDragGestures
+                    }
 
-                                            dragOffsetY += dragAmount.y
-                                            val stepPx = measuredItemHeightPx.coerceAtLeast(48f)
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .semantics { contentDescription = "Reorder ${track.title}" }
+                            .pointerInput(stableKey) {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        draggingIndex = currentIdxSnapshot
+                                        dragOffsetY = 0f
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        val curIdx = if (draggingIndex >= 0) draggingIndex else currentIdxSnapshot
+                                        val maxIdx = latestQueue.lastIndex
+                                        if (curIdx !in 0..maxIdx) return@detectDragGestures
 
-                                            if (dragOffsetY > stepPx * 0.55f && curIdx < maxIdx) {
-                                                val targetIdx = curIdx + 1
-                                                callbacks.moveQueueItem(curIdx, targetIdx)
-                                                draggingIndex = targetIdx
-                                                dragOffsetY -= stepPx
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            } else if (dragOffsetY < -stepPx * 0.55f && curIdx > minUpcoming) {
-                                                val targetIdx = curIdx - 1
-                                                callbacks.moveQueueItem(curIdx, targetIdx)
-                                                draggingIndex = targetIdx
-                                                dragOffsetY += stepPx
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            draggingIndex = -1
-                                            dragOffsetY = 0f
-                                        },
-                                        onDragCancel = {
-                                            draggingIndex = -1
-                                            dragOffsetY = 0f
-                                        },
-                                    )
-                                }
-                                .testTag("queue_drag_handle_${track.id}"),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            TwoLineDragHandle(
-                                color = if (isDragging) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
-                            )
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.width(12.dp))
+                                        dragOffsetY += dragAmount.y
+                                        val stepPx = measuredItemHeightPx.coerceAtLeast(48f)
+
+                                        if (dragOffsetY > stepPx * 0.55f && curIdx < maxIdx) {
+                                            val targetIdx = curIdx + 1
+                                            callbacks.moveQueueItem(curIdx, targetIdx)
+                                            draggingIndex = targetIdx
+                                            dragOffsetY -= stepPx
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } else if (dragOffsetY < -stepPx * 0.55f && curIdx > 0) {
+                                            val targetIdx = curIdx - 1
+                                            callbacks.moveQueueItem(curIdx, targetIdx)
+                                            draggingIndex = targetIdx
+                                            dragOffsetY += stepPx
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        draggingIndex = -1
+                                        dragOffsetY = 0f
+                                    },
+                                    onDragCancel = {
+                                        draggingIndex = -1
+                                        dragOffsetY = 0f
+                                    },
+                                )
+                            }
+                            .testTag("queue_drag_handle_${track.id}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TwoLineDragHandle(
+                            color = if (isDragging) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        )
                     }
                 }
             }

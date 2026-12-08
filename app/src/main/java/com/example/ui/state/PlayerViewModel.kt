@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
@@ -32,7 +33,6 @@ import com.example.playback.AudioSpecReader
 import com.example.playback.EqState
 import com.example.playback.PlaybackRuntimeInfo
 import com.example.playback.PlaybackService
-import com.example.playback.ReverbPreset
 import com.example.playback.SleepTimerOption
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.FlowPreview
@@ -81,7 +81,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var activeTrackMetadataJob: Job? = null
     private var positionTickerJob: Job? = null
     private var attemptedColdRestore: Boolean = false
-    private var explicitTransitionDirection: Int? = null
+    private val pendingSkipDirections = ArrayDeque<Int>()
+    private var transitionSequenceCounter: Int = 0
 
     @Volatile
     private var anchorPositionMs: Long = 0L
@@ -258,7 +259,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             allDeviceFolders = deviceFolders,
                             playlists = resolvedPlaylists,
                             eqState = bundle.eq,
-                            reverbPreset = bundle.eq.reverbPreset,
                             tracks = visibleTracks,
                             folders = visibleFolders,
                             homeStats = homeStats,
@@ -545,7 +545,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = sourceList.ifEmpty { listOf(track) }
         val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         val controller = mediaController ?: return
-        explicitTransitionDirection = 1
+        pendingSkipDirections.clear()
+        val transition = nextTransitionState(queue[startIndex], 1)
 
         val mediaItems = queue.map { it.toMediaItem() }
         controller.setMediaItems(mediaItems, startIndex, 0L)
@@ -560,6 +561,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 queue = queue,
                 currentQueueIndex = startIndex,
                 currentTrack = queue[startIndex],
+                trackTransitionState = transition,
+                trackTransitionSequence = transition.sequenceId,
                 trackTransitionDirection = 1,
                 isPlaying = true,
                 positionMs = 0L,
@@ -580,7 +583,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = _uiState.value.queue
         if (index !in queue.indices) return
         val controller = mediaController ?: return
-        explicitTransitionDirection = if (index >= _uiState.value.currentQueueIndex) 1 else -1
+        enqueueSkipDirection(if (index >= _uiState.value.currentQueueIndex) 1 else -1)
         if (controller.playbackState == Player.STATE_IDLE) {
             controller.prepare()
         }
@@ -595,7 +598,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val queue = currentState.queue
         if (fromIndex == toIndex) return
         if (fromIndex !in queue.indices || toIndex !in queue.indices) return
-        if (fromIndex <= currentIdx || toIndex <= currentIdx) return
         if (fromIndex >= controller.mediaItemCount || toIndex >= controller.mediaItemCount) return
 
         controller.moveMediaItem(fromIndex, toIndex)
@@ -604,7 +606,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val moved = reorderedQueue.removeAt(fromIndex)
         reorderedQueue.add(toIndex, moved)
         val updatedActiveIdx = controller.currentMediaItemIndex.takeIf { it in reorderedQueue.indices }
-            ?: currentIdx
+            ?: when {
+                currentIdx == fromIndex -> toIndex
+                fromIndex < currentIdx && toIndex >= currentIdx -> currentIdx - 1
+                fromIndex > currentIdx && toIndex <= currentIdx -> currentIdx + 1
+                else -> currentIdx
+            }
 
         _uiState.update {
             it.copy(
@@ -771,7 +778,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onSkipNext() {
         val controller = mediaController ?: return
-        explicitTransitionDirection = 1
+        enqueueSkipDirection(1)
         if (controller.playbackState == Player.STATE_IDLE && controller.mediaItemCount > 0) {
             controller.prepare()
         }
@@ -792,19 +799,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
             _uiState.update { it.copy(positionMs = 0L) }
         } else if (controller.hasPreviousMediaItem()) {
-            explicitTransitionDirection = -1
+            enqueueSkipDirection(-1)
             if (controller.playbackState == Player.STATE_IDLE) {
                 controller.prepare()
             }
             controller.seekToPreviousMediaItem()
             controller.play()
         } else {
-            explicitTransitionDirection = -1
             if (controller.mediaItemCount > 1 && controller.repeatMode == Player.REPEAT_MODE_ALL) {
+                enqueueSkipDirection(-1)
                 controller.seekToDefaultPosition(controller.mediaItemCount - 1)
                 controller.play()
             } else {
                 controller.seekTo(0L)
+                anchorPositionMs = 0L
+                anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                _uiState.update { it.copy(positionMs = 0L) }
             }
         }
     }
@@ -907,6 +917,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    override fun onSetDirectBypassEnabled(enabled: Boolean) {
+        effectsManager.setDirectBypassEnabled(enabled)
+    }
+
     override fun onSetEqEnabled(enabled: Boolean) {
         effectsManager.setEnabled(enabled)
     }
@@ -923,8 +937,42 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         effectsManager.setBassBoostStrength(strength)
     }
 
-    override fun onSetReverbPreset(preset: ReverbPreset) {
-        effectsManager.setReverbPreset(preset)
+    override fun onSetPreampGainDb(gainDb: Float) {
+        effectsManager.setPreampGainDb(gainDb)
+    }
+
+    override fun onSetLimiterEnabled(enabled: Boolean) {
+        effectsManager.setLimiterEnabled(enabled)
+    }
+
+    override fun onSetStereoExpand(strength: Float) {
+        effectsManager.setStereoExpand(strength)
+    }
+
+    override fun onSetChannelBalance(balance: Float) {
+        effectsManager.setChannelBalance(balance)
+    }
+
+    override fun onSetReverbMix(mix: Float) {
+        effectsManager.setReverbMix(mix)
+    }
+
+    override fun onSetReverbDecaySec(decaySec: Float) {
+        effectsManager.setReverbDecaySec(decaySec)
+    }
+
+    override fun onSetReverbDiffusion(diffusion: Float) {
+        effectsManager.setReverbDiffusion(diffusion)
+    }
+
+    override fun onSetReverbWarmth(warmth: Float) {
+        effectsManager.setReverbWarmth(warmth)
+    }
+
+    override fun onSetPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.50f, 1.50f)
+        effectsManager.setPlaybackSpeed(clamped)
+        mediaController?.playbackParameters = PlaybackParameters(clamped, 1.0f)
     }
 
     override fun onResetEqFlat() {
@@ -976,6 +1024,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
     }
 
+    private fun enqueueSkipDirection(dir: Int) {
+        while (pendingSkipDirections.size >= 8) {
+            pendingSkipDirections.removeFirst()
+        }
+        pendingSkipDirections.addLast(if (dir >= 0) 1 else -1)
+    }
+
+    private fun nextTransitionState(track: AudioTrack, direction: Int): TrackTransitionState {
+        transitionSequenceCounter += 1
+        return TrackTransitionState(
+            track = track,
+            sequenceId = transitionSequenceCounter,
+            direction = if (direction >= 0) 1 else -1,
+        )
+    }
+
     private fun syncActiveTrackFromPlayer() {
         val player = mediaController ?: return
         syncAnchorFromPlayer()
@@ -997,8 +1061,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             ?: allScannedTracks.firstOrNull { it.id == mediaId }
 
         val oldIndex = state.currentQueueIndex
-        val userDirection = explicitTransitionDirection
-        explicitTransitionDirection = null
+        val userDirection = if (pendingSkipDirections.isNotEmpty()) pendingSkipDirections.removeFirst() else null
         val resolvedDirection = when {
             userDirection != null -> userDirection
             oldIndex >= 0 && index in resolvedQueue.indices && index != oldIndex -> {
@@ -1012,12 +1075,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             else -> 1
         }
 
+        val nextTransition = if (matchedTrack != null) {
+            val prevTransition = state.trackTransitionState
+            if (prevTransition == null || prevTransition.track.id != matchedTrack.id || userDirection != null) {
+                nextTransitionState(matchedTrack, resolvedDirection)
+            } else {
+                prevTransition
+            }
+        } else {
+            state.trackTransitionState
+        }
+
         val duration = player.duration.takeIf { it > 0L } ?: matchedTrack?.durationMs ?: 0L
         val resolvedOffset = matchedTrack?.let { state.trackLyricOffsets[it.id] ?: 0L } ?: 0L
         _uiState.update {
             it.copy(
                 queue = resolvedQueue,
                 currentTrack = matchedTrack ?: it.currentTrack,
+                trackTransitionState = nextTransition,
+                trackTransitionSequence = nextTransition?.sequenceId ?: it.trackTransitionSequence,
                 currentQueueIndex = if (index in resolvedQueue.indices) index else it.currentQueueIndex,
                 trackTransitionDirection = resolvedDirection,
                 positionMs = player.currentPosition.coerceAtLeast(0L),
@@ -1077,11 +1153,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             anchorPositionMs = clampedPos
             anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
 
+            val restoredTransition = nextTransitionState(targetTrack, 1)
             _uiState.update { state ->
                 state.copy(
                     queue = restoredQueue,
                     currentQueueIndex = startIndex,
                     currentTrack = targetTrack,
+                    trackTransitionState = restoredTransition,
+                    trackTransitionSequence = restoredTransition.sequenceId,
                     isPlaying = false,
                     positionMs = clampedPos,
                     durationMs = targetTrack.durationMs,

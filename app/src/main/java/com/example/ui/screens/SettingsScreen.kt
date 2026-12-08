@@ -1074,7 +1074,9 @@ private fun SystemPowerSettingsPage(
                     label = "Output Pipeline",
                     value = when {
                         state.crossfadeDurationSec > 0 -> "Crossfade ${state.crossfadeDurationSec}s • Dual Player"
-                        state.gaplessPlaybackEnabled -> "Gapless • Audio Offload • Extension On"
+                        state.eqState.directBypassEnabled && state.gaplessPlaybackEnabled ->
+                            "Gapless • Direct Bit-Perfect • Offload"
+                        state.gaplessPlaybackEnabled -> "Gapless • DSP Active • Extension On"
                         else -> "Standard • Extension On"
                     },
                 )
@@ -1082,7 +1084,13 @@ private fun SystemPowerSettingsPage(
                 SettingsInfoRow(
                     label = "DSP Session",
                     value = if (state.eqState.isSupported) {
-                        "Session ${state.eqState.audioSessionId} • ${if (state.eqState.isEnabled) "EQ Active" else "Bypassed"} • Reverb ${state.reverbPreset.label}"
+                        val dspMode = when {
+                            state.eqState.directBypassEnabled -> "Direct Bypass"
+                            state.eqState.isEnabled -> "EQ Active"
+                            else -> "EQ Off"
+                        }
+                        val reverbPct = (state.eqState.reverbMix * 100f).roundToInt()
+                        "Session ${state.eqState.audioSessionId} • $dspMode • Reverb $reverbPct%"
                     } else {
                         "Idle (binds on playback)"
                     },

@@ -131,6 +131,7 @@ import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.state.RepeatModeState
+import com.example.ui.state.TrackTransitionState
 import com.example.ui.theme.ThemeTokens
 import com.styropyr0.prismal.PrismalBackdrop
 import kotlinx.coroutines.launch
@@ -281,11 +282,12 @@ fun MorphingPlayerSheet(
         // --- Shared Coordinate Target Positions (Hero vs Docked Lyrics vs Collapsed Mini) ---
         val topHandleBottomY = statusTopPadding + 30.dp
         val bottomNavSafePad = navBottomPadding + 14.dp
-        val lowerStackHeight = 210.dp
-        val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - 66.dp)
+        val lowerStackHeight = 198.dp
+        val expandedTitleRowHeight = 54.dp
+        val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - expandedTitleRowHeight)
             .coerceAtLeast(topHandleBottomY + 230.dp)
 
-        val availableHeroVertical = (expandedTitleY - topHandleBottomY - 24.dp).coerceAtLeast(180.dp)
+        val availableHeroVertical = (expandedTitleY - topHandleBottomY - 26.dp).coerceAtLeast(180.dp)
         val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
         val heroTargetX = (totalWidth - heroTargetSize) / 2f
         val heroTargetY = topHandleBottomY + ((expandedTitleY - topHandleBottomY - heroTargetSize) / 2f)
@@ -311,11 +313,11 @@ fun MorphingPlayerSheet(
 
         // Title & Artist/Album Interpolated Coordinates
         val miniTitleX = miniCoverX + miniCoverSize + 12.dp // 76.dp
-        val miniTitleY = (ThemeTokens.MiniPlayerHeight - 40.dp) / 2f
+        val miniTitleY = (ThemeTokens.MiniPlayerHeight - 42.dp) / 2f
         val miniTitleWidth = (totalWidth - miniTitleX - 110.dp).coerceAtLeast(96.dp)
 
         val heroTitleX = 24.dp
-        val heroTitleWidth = (totalWidth - 48.dp - 52.dp).coerceAtLeast(140.dp)
+        val heroTitleWidth = (totalWidth - 48.dp - 56.dp).coerceAtLeast(140.dp)
         val lyricsTitleX = lyricsCoverX + lyricsCoverSize + 12.dp
         val lyricsTitleY = topHandleBottomY + 10.dp
         val lyricsTitleWidth = (totalWidth - lyricsTitleX - 24.dp - 64.dp).coerceAtLeast(120.dp)
@@ -323,9 +325,10 @@ fun MorphingPlayerSheet(
         val titleX = lerp(miniTitleX, lerp(heroTitleX, lyricsTitleX, lyricsFraction), progress)
         val titleY = lerp(miniTitleY, lerp(expandedTitleY, lyricsTitleY, lyricsFraction), progress)
         val titleWidth = lerp(miniTitleWidth, lerp(heroTitleWidth, lyricsTitleWidth, lyricsFraction), progress)
+        val titleBoxHeight = lerp(42.dp, lerp(expandedTitleRowHeight, 44.dp, lyricsFraction), progress)
 
         val titleFontSp = lerpFloat(14.5f, lerpFloat(22f, 16f, lyricsFraction), progress)
-        val subtitleFontSp = lerpFloat(12f, lerpFloat(15f, 13f, lyricsFraction), progress)
+        val subtitleFontSp = lerpFloat(12f, lerpFloat(16f, 13f, lyricsFraction), progress)
 
         val isFavorite = activeTrack.id in state.favoriteTrackIds
         val swipeDeltaDp = with(density) { (animatedMiniSwipe * (1f - progress)).toDp() }
@@ -563,12 +566,14 @@ fun MorphingPlayerSheet(
                             },
                     ) {
                         if (!state.isLyricsExpanded) {
-                            Box(
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(54.dp),
-                                contentAlignment = Alignment.CenterEnd,
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.End,
                             ) {
+                                Spacer(modifier = Modifier.weight(1f))
                                 AnimatedFavoriteHeartButton(
                                     isFavorite = isFavorite,
                                     burstTrigger = titleHeartBurstTrigger,
@@ -582,7 +587,7 @@ fun MorphingPlayerSheet(
                                     modifier = Modifier.testTag("full_player_favorite_button"),
                                 )
                             }
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                         }
 
                         // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with track-transition sweep
@@ -594,7 +599,7 @@ fun MorphingPlayerSheet(
                             onSeekTo = callbacks::onSeekTo,
                         )
 
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
 
                         // 5-Button Transport Row: [Shuffle] — [Previous] — [Morphing Play/Pause] — [Next] — [Repeat]
                         val repeatActive = state.repeatMode != RepeatModeState.OFF
@@ -691,7 +696,7 @@ fun MorphingPlayerSheet(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
                         // 3 Equal Icon-Only Utility Buttons: [Lyrics] | [Sleep Timer] | [Queue]
                         val sleepActive = state.sleepTimerOption != SleepTimerOption.OFF
@@ -764,7 +769,11 @@ fun MorphingPlayerSheet(
 
             // Layer 4: Unblurred Foreground Cover Art at Full 1.0f Scale with Directional Slide Transition & Double-Tap Heart Burst
             val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded
-            val transitionDir = if (state.trackTransitionDirection >= 0) 1 else -1
+            val transitionState = state.trackTransitionState ?: TrackTransitionState(
+                track = activeTrack,
+                sequenceId = state.trackTransitionSequence,
+                direction = state.trackTransitionDirection,
+            )
 
             Box(
                 modifier = Modifier
@@ -803,25 +812,26 @@ fun MorphingPlayerSheet(
                     ),
             ) {
                 AnimatedContent(
-                    targetState = activeTrack,
-                    contentKey = { it.id },
+                    targetState = transitionState,
+                    contentKey = { "${it.track.id}_${it.sequenceId}" },
                     transitionSpec = {
+                        val dir = if (targetState.direction >= 0) 1 else -1
                         (slideInHorizontally(
                             animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
-                        ) { fullWidth -> transitionDir * fullWidth } + fadeIn(tween(240)))
+                        ) { fullWidth -> dir * fullWidth } + fadeIn(tween(240)))
                             .togetherWith(
                                 slideOutHorizontally(
                                     animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
-                                ) { fullWidth -> -transitionDir * fullWidth } +
+                                ) { fullWidth -> -dir * fullWidth } +
                                     scaleOut(targetScale = 0.88f, animationSpec = tween(220)) +
                                     fadeOut(tween(200))
                             )
                             .using(SizeTransform(clip = true))
                     },
                     label = "hero_cover_directional_transition",
-                ) { renderedTrack ->
+                ) { renderedTransition ->
                     CrispForegroundCoverArt(
-                        track = renderedTrack,
+                        track = renderedTransition.track,
                         displaySize = coverSize,
                         cornerRadius = coverCornerRadius,
                     )
@@ -838,11 +848,13 @@ fun MorphingPlayerSheet(
             Box(
                 modifier = Modifier
                     .offset(x = titleX + swipeDeltaDp, y = titleY)
-                    .width(titleWidth),
+                    .width(titleWidth)
+                    .height(titleBoxHeight),
+                contentAlignment = Alignment.CenterStart,
             ) {
                 AnimatedContent(
-                    targetState = activeTrack,
-                    contentKey = { it.id },
+                    targetState = transitionState,
+                    contentKey = { "${it.track.id}_${it.sequenceId}" },
                     transitionSpec = {
                         fadeIn(
                             animationSpec = tween(durationMillis = 220, delayMillis = 150)
@@ -851,8 +863,12 @@ fun MorphingPlayerSheet(
                         )
                     },
                     label = "track_title_sequential_fade",
-                ) { renderedTrack ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                ) { renderedTransition ->
+                    val renderedTrack = renderedTransition.track
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
                         val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded
                         Text(
                             text = renderedTrack.title,
