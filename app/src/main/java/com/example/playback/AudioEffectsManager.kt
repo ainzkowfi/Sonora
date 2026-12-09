@@ -2,7 +2,6 @@ package com.example.playback
 
 import android.content.Context
 import android.content.Intent
-import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.net.Uri
@@ -19,7 +18,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -43,10 +44,10 @@ data class EqState(
     val presets: List<String> = emptyList(),
     val selectedPresetIndex: Int? = null,
     val preampGainDb: Float = 0f,
+    val bassToneDb: Float = 0f,
+    val trebleToneDb: Float = 0f,
     val autoHeadroomCompensationDb: Float = 0f,
     val dynamicsSupported: Boolean = false,
-    val bassBoostSupported: Boolean = false,
-    val bassBoostStrength: Short = 0,
     val channelBalance: Float = 0f,
     val reverbSupported: Boolean = true,
     val reverbMix: Float = 0f,
@@ -61,11 +62,12 @@ class AudioEffectsManager private constructor() {
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var equalizer: Equalizer? = null
-    private var bassBoost: BassBoost? = null
     private var dynamicsProcessing: DynamicsProcessing? = null
+    private var postEqSupported: Boolean = false
 
     private var toggleTransitionJob: Job? = null
     private var volumeDuckCallback: ((Float) -> Unit)? = null
+    private var currentVolumeMultiplier: Float = 1.0f
 
     private val _state = MutableStateFlow(EqState())
     val state: StateFlow<EqState> = _state.asStateFlow()
@@ -78,8 +80,16 @@ class AudioEffectsManager private constructor() {
     fun setVolumeDuckCallback(callback: ((Float) -> Unit)?) {
         volumeDuckCallback = callback
         if (callback != null) {
-            callback(computeFallbackLinearMultiplier(_state.value))
+            val target = computeTargetVolumeMultiplier(_state.value)
+            currentVolumeMultiplier = target
+            callback(target)
         }
+    }
+
+    private fun dispatchVolumeMultiplier(multiplier: Float) {
+        val clamped = multiplier.coerceIn(0f, 1f)
+        currentVolumeMultiplier = clamped
+        volumeDuckCallback?.invoke(clamped)
     }
 
     @Synchronized
@@ -93,8 +103,8 @@ class AudioEffectsManager private constructor() {
         releaseEffectsOnly()
 
         var newEq: Equalizer? = null
-        var newBass: BassBoost? = null
         var newDp: DynamicsProcessing? = null
+        var hasPostEq = false
 
         val dspActive = !prev.directBypassEnabled
 
@@ -104,17 +114,17 @@ class AudioEffectsManager private constructor() {
             }
         }
 
+        // Prefer DynamicsProcessing with 4-band PostEq (Bass 60-200Hz & Treble 6kHz-16kHz shelves) + Limiter
         runCatching {
-            newBass = BassBoost(0, sessionId).apply {
-                val activeStrength = if (dspActive && prev.isEnabled) prev.bassBoostStrength.coerceIn(0, 1000) else 0
-                if (strengthSupported) {
-                    setStrength(activeStrength.toShort())
+            val postEq = DynamicsProcessing.Eq(true, true, POST_EQ_BAND_COUNT).apply {
+                POST_EQ_CUTOFFS_HZ.forEachIndexed { idx, cutoff ->
+                    getBand(idx).apply {
+                        isEnabled = true
+                        cutoffFrequency = cutoff
+                        gain = 0f
+                    }
                 }
-                enabled = activeStrength > 0
             }
-        }
-
-        runCatching {
             val cfg = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2,
@@ -122,31 +132,43 @@ class AudioEffectsManager private constructor() {
                 0,
                 false,
                 0,
-                false,
-                0,
+                true,
+                POST_EQ_BAND_COUNT,
                 true,
             )
                 .setPreferredFrameDuration(10.0f)
                 .setInputGainAllChannelsTo(0.0f)
-                .setLimiterAllChannelsTo(
-                    DynamicsProcessing.Limiter(
-                        true,
-                        dspActive,
-                        0,
-                        1.0f,
-                        60.0f,
-                        10.0f,
-                        LIMITER_THRESHOLD_DB,
-                        0.0f,
-                    )
-                )
+                .setPostEqAllChannelsTo(postEq)
+                .setLimiterAllChannelsTo(createAntiClippingLimiter(dspActive))
                 .build()
             newDp = DynamicsProcessing(0, sessionId, cfg)
+            hasPostEq = true
+        }.onFailure {
+            // Fallback to Limiter-only DynamicsProcessing if vendor HAL omits PostEq
+            runCatching {
+                val cfg = DynamicsProcessing.Config.Builder(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                    2,
+                    false,
+                    0,
+                    false,
+                    0,
+                    false,
+                    0,
+                    true,
+                )
+                    .setPreferredFrameDuration(10.0f)
+                    .setInputGainAllChannelsTo(0.0f)
+                    .setLimiterAllChannelsTo(createAntiClippingLimiter(dspActive))
+                    .build()
+                newDp = DynamicsProcessing(0, sessionId, cfg)
+                hasPostEq = false
+            }
         }
 
         equalizer = newEq
-        bassBoost = newBass
         dynamicsProcessing = newDp
+        postEqSupported = hasPostEq
 
         val eq = newEq
         val range = eq?.let { runCatching { it.bandLevelRange }.getOrNull() }
@@ -160,15 +182,6 @@ class AudioEffectsManager private constructor() {
             val desiredUiLevel = savedLevel?.coerceIn(minLevel, maxLevel)
                 ?: runCatching { eq?.getBandLevel(shortIdx) }.getOrNull()
                 ?: 0.toShort()
-
-            if (dspActive && prev.isEnabled) {
-                if (savedLevel != null) {
-                    runCatching { eq?.setBandLevel(shortIdx, desiredUiLevel) }
-                }
-            } else {
-                runCatching { eq?.setBandLevel(shortIdx, 0.toShort()) }
-            }
-
             val centerHz = runCatching { (eq?.getCenterFreq(shortIdx) ?: 1000_000) / 1000 }.getOrDefault(1000)
             EqBand(index = shortIdx, centerFreqHz = centerHz, levelMb = desiredUiLevel)
         }
@@ -187,36 +200,104 @@ class AudioEffectsManager private constructor() {
             presets = presets,
             selectedPresetIndex = prev.selectedPresetIndex?.takeIf { it in presets.indices },
             dynamicsSupported = newDp != null,
-            bassBoostSupported = newBass?.strengthSupported == true,
             reverbSupported = true,
             autoHeadroomCompensationDb = computeHeadroomCompensationDb(
                 isEqEnabled = prev.isEnabled,
                 directBypass = prev.directBypassEnabled,
                 bands = bands,
+                bassToneDb = prev.bassToneDb,
+                trebleToneDb = prev.trebleToneDb,
             ),
         )
         _state.value = updatedState
-        syncFreeverbParams(updatedState)
-        applyDynamicsAndBalance(updatedState)
-        volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updatedState))
+        applyAllDspEffectsLocked(updatedState)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updatedState))
     }
 
     fun setDirectBypassEnabled(bypass: Boolean) {
         toggleTransitionJob?.cancel()
-        val updated = synchronized(this) {
-            val s = _state.value.copy(directBypassEnabled = bypass)
+        val prevState = _state.value
+        val nextState = synchronized(this) {
+            val s = prevState.copy(directBypassEnabled = bypass)
             val withHeadroom = s.copy(
                 autoHeadroomCompensationDb = computeHeadroomCompensationDb(
                     isEqEnabled = s.isEnabled,
                     directBypass = bypass,
                     bands = s.bands,
+                    bassToneDb = s.bassToneDb,
+                    trebleToneDb = s.trebleToneDb,
                 )
             )
             _state.value = withHeadroom
-            applyAllDspEffectsLocked(withHeadroom)
+            syncFreeverbParams(withHeadroom)
             withHeadroom
         }
-        volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
+
+        toggleTransitionJob = mainScope.launch {
+            val startVolume = currentVolumeMultiplier
+            val targetVolume = computeTargetVolumeMultiplier(nextState)
+            val steps = BYPASS_RAMP_STEPS
+            val stepMs = BYPASS_RAMP_STEP_MS
+
+            if (bypass) {
+                // Turning Direct Bypass ON:
+                // Ease exoPlayer.volume smoothly down to 0.78f (-2.2 dB HAL headroom offset) over 180ms
+                // while fading active DSP gain to flat and disabling hardware effects cleanly at midpoint.
+                val startMasterDb = (prevState.preampGainDb + prevState.autoHeadroomCompensationDb).coerceIn(-24f, 6f)
+                val midpoint = steps / 2
+                var hardwareDisabled = false
+
+                for (step in 1..steps) {
+                    val norm = step / steps.toFloat()
+                    val ease = (1f - cos(norm * PI.toFloat())) * 0.5f
+                    dispatchVolumeMultiplier(startVolume + (targetVolume - startVolume) * ease)
+
+                    if (step < midpoint) {
+                        val fadeOut = 1f - (step / midpoint.toFloat())
+                        synchronized(this@AudioEffectsManager) {
+                            applyRampedHardwareStateLocked(
+                                s = prevState,
+                                scale = fadeOut,
+                                masterGainDb = startMasterDb * fadeOut,
+                            )
+                        }
+                    } else if (!hardwareDisabled) {
+                        hardwareDisabled = true
+                        synchronized(this@AudioEffectsManager) {
+                            applyAllDspEffectsLocked(nextState)
+                        }
+                    }
+                    delay(stepMs)
+                }
+            } else {
+                // Turning Direct Bypass OFF:
+                // Engage DynamicsProcessing (-0.5 dB anti-clipping limiter) immediately at flat 0 dB gain,
+                // then smoothly ramp volume and DSP effects back in over 180ms.
+                synchronized(this@AudioEffectsManager) {
+                    prepareHardwareForDspEngageLocked(nextState)
+                }
+
+                val targetMasterDb = (nextState.preampGainDb + nextState.autoHeadroomCompensationDb).coerceIn(-24f, 6f)
+                for (step in 1..steps) {
+                    val norm = step / steps.toFloat()
+                    val ease = (1f - cos(norm * PI.toFloat())) * 0.5f
+                    dispatchVolumeMultiplier(startVolume + (targetVolume - startVolume) * ease)
+                    synchronized(this@AudioEffectsManager) {
+                        applyRampedHardwareStateLocked(
+                            s = nextState,
+                            scale = ease,
+                            masterGainDb = targetMasterDb * ease,
+                        )
+                    }
+                    delay(stepMs)
+                }
+            }
+
+            synchronized(this@AudioEffectsManager) {
+                applyAllDspEffectsLocked(_state.value)
+            }
+            dispatchVolumeMultiplier(computeTargetVolumeMultiplier(_state.value))
+        }
     }
 
     fun setEnabled(enabled: Boolean) {
@@ -238,6 +319,8 @@ class AudioEffectsManager private constructor() {
                 isEqEnabled = enabled,
                 directBypass = startState.directBypassEnabled,
                 bands = startState.bands,
+                bassToneDb = startState.bassToneDb,
+                trebleToneDb = startState.trebleToneDb,
             )
             val nextState = startState.copy(
                 isEnabled = enabled,
@@ -245,47 +328,21 @@ class AudioEffectsManager private constructor() {
             )
             _state.value = nextState
 
-            // Apply headroom + hardcoded limiter before flipping hardware Equalizer so HAL gain never jumps
             synchronized(this@AudioEffectsManager) {
-                applyDynamicsAndBalance(nextState)
-                if (!enabled) {
-                    val zero: Short = 0
-                    nextState.bands.forEach { band ->
-                        runCatching { equalizer?.setBandLevel(band.index, zero) }
-                    }
-                    runCatching {
-                        bassBoost?.let { bb ->
-                            if (bb.strengthSupported) bb.setStrength(zero)
-                            bb.enabled = false
-                        }
-                    }
-                    runCatching { equalizer?.enabled = false }
-                } else {
-                    runCatching { equalizer?.enabled = true }
-                    nextState.bands.forEach { band ->
-                        val clamped = band.levelMb.coerceIn(nextState.minBandLevelMb, nextState.maxBandLevelMb)
-                        runCatching { equalizer?.setBandLevel(band.index, clamped) }
-                    }
-                    runCatching {
-                        bassBoost?.let { bb ->
-                            val strength = nextState.bassBoostStrength.coerceIn(0, 1000)
-                            if (bb.strengthSupported) bb.setStrength(strength)
-                            bb.enabled = strength > 0
-                        }
-                    }
-                }
+                applyAllDspEffectsLocked(nextState)
             }
 
             if (dynamicsProcessing == null) {
-                val targetLinear = computeFallbackLinearMultiplier(nextState)
+                val startLinear = currentVolumeMultiplier
+                val targetLinear = computeTargetVolumeMultiplier(nextState)
                 val steps = 4
                 for (i in 1..steps) {
                     val t = i / steps.toFloat()
-                    volumeDuckCallback?.invoke(1.0f + (targetLinear - 1.0f) * t)
+                    dispatchVolumeMultiplier(startLinear + (targetLinear - startLinear) * t)
                     delay(10L)
                 }
             }
-            volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(nextState))
+            dispatchVolumeMultiplier(computeTargetVolumeMultiplier(nextState))
         }
     }
 
@@ -294,8 +351,46 @@ class AudioEffectsManager private constructor() {
         val clamped = gainDb.coerceIn(-12f, 6f)
         val updated = _state.value.copy(preampGainDb = clamped)
         _state.value = updated
-        applyDynamicsAndBalance(updated)
-        volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
+        applyDynamicsToneAndBalance(updated)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+    }
+
+    @Synchronized
+    fun setBassToneDb(gainDb: Float) {
+        val snapped = if (abs(gainDb) < 0.25f) 0f else gainDb.coerceIn(-12f, 12f)
+        val current = _state.value
+        val updated = current.copy(
+            bassToneDb = snapped,
+            autoHeadroomCompensationDb = computeHeadroomCompensationDb(
+                isEqEnabled = current.isEnabled,
+                directBypass = current.directBypassEnabled,
+                bands = current.bands,
+                bassToneDb = snapped,
+                trebleToneDb = current.trebleToneDb,
+            ),
+        )
+        _state.value = updated
+        applyAllDspEffectsLocked(updated)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+    }
+
+    @Synchronized
+    fun setTrebleToneDb(gainDb: Float) {
+        val snapped = if (abs(gainDb) < 0.25f) 0f else gainDb.coerceIn(-12f, 12f)
+        val current = _state.value
+        val updated = current.copy(
+            trebleToneDb = snapped,
+            autoHeadroomCompensationDb = computeHeadroomCompensationDb(
+                isEqEnabled = current.isEnabled,
+                directBypass = current.directBypassEnabled,
+                bands = current.bands,
+                bassToneDb = current.bassToneDb,
+                trebleToneDb = snapped,
+            ),
+        )
+        _state.value = updated
+        applyAllDspEffectsLocked(updated)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
     }
 
     @Synchronized
@@ -303,7 +398,7 @@ class AudioEffectsManager private constructor() {
         val snapped = if (abs(balance) < 0.03f) 0f else balance.coerceIn(-1f, 1f)
         val updated = _state.value.copy(channelBalance = snapped)
         _state.value = updated
-        applyDynamicsAndBalance(updated)
+        applyDynamicsToneAndBalance(updated)
     }
 
     @Synchronized
@@ -348,9 +443,6 @@ class AudioEffectsManager private constructor() {
     fun setBandLevel(bandIndex: Short, levelMb: Short) {
         val current = _state.value
         val clamped = levelMb.coerceIn(current.minBandLevelMb, current.maxBandLevelMb)
-        if (!current.directBypassEnabled && current.isEnabled) {
-            runCatching { equalizer?.setBandLevel(bandIndex, clamped) }
-        }
         val updatedBands = current.bands.map { band ->
             if (band.index == bandIndex) band.copy(levelMb = clamped) else band
         }
@@ -361,11 +453,13 @@ class AudioEffectsManager private constructor() {
                 isEqEnabled = current.isEnabled,
                 directBypass = current.directBypassEnabled,
                 bands = updatedBands,
+                bassToneDb = current.bassToneDb,
+                trebleToneDb = current.trebleToneDb,
             ),
         )
         _state.value = updated
-        applyDynamicsAndBalance(updated)
-        volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
+        applyAllDspEffectsLocked(updated)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
     }
 
     @Synchronized
@@ -377,9 +471,6 @@ class AudioEffectsManager private constructor() {
         runCatching { eq.usePreset(presetIndex.toShort()) }
         val refreshedBands = current.bands.map { band ->
             val lvl = runCatching { eq.getBandLevel(band.index) }.getOrDefault(band.levelMb)
-            if (current.directBypassEnabled || !current.isEnabled) {
-                runCatching { eq.setBandLevel(band.index, 0.toShort()) }
-            }
             band.copy(levelMb = lvl)
         }
         val updated = current.copy(
@@ -389,30 +480,13 @@ class AudioEffectsManager private constructor() {
                 isEqEnabled = current.isEnabled,
                 directBypass = current.directBypassEnabled,
                 bands = refreshedBands,
+                bassToneDb = current.bassToneDb,
+                trebleToneDb = current.trebleToneDb,
             ),
         )
         _state.value = updated
-        applyDynamicsAndBalance(updated)
-        volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
-    }
-
-    @Synchronized
-    fun setBassBoostStrength(strength: Short) {
-        val clamped = strength.coerceIn(0, 1000)
-        val current = _state.value
-        val dspEqActive = !current.directBypassEnabled && current.isEnabled
-        runCatching {
-            bassBoost?.let { bb ->
-                if (dspEqActive) {
-                    bb.enabled = clamped > 0
-                    if (bb.strengthSupported) bb.setStrength(clamped)
-                } else {
-                    if (bb.strengthSupported) bb.setStrength(0)
-                    bb.enabled = false
-                }
-            }
-        }
-        _state.update { it.copy(bassBoostStrength = clamped) }
+        applyAllDspEffectsLocked(updated)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
     }
 
     @Synchronized
@@ -423,50 +497,119 @@ class AudioEffectsManager private constructor() {
             runCatching { equalizer?.setBandLevel(band.index, zero) }
             band.copy(levelMb = zero)
         }
-        runCatching {
-            bassBoost?.let { bb ->
-                if (bb.strengthSupported) bb.setStrength(zero)
-                bb.enabled = false
-            }
-        }
         val updated = current.copy(
             bands = resetBands,
             selectedPresetIndex = null,
-            bassBoostStrength = zero,
             preampGainDb = 0f,
+            bassToneDb = 0f,
+            trebleToneDb = 0f,
             autoHeadroomCompensationDb = 0f,
             channelBalance = 0f,
         )
         _state.value = updated
-        applyDynamicsAndBalance(updated)
-        volumeDuckCallback?.invoke(computeFallbackLinearMultiplier(updated))
+        applyAllDspEffectsLocked(updated)
+        dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
     }
 
     @Synchronized
     fun release() {
         toggleTransitionJob?.cancel()
-        volumeDuckCallback?.invoke(1.0f)
+        dispatchVolumeMultiplier(1.0f)
         releaseEffectsOnly()
         _state.update {
             it.copy(
                 audioSessionId = 0,
                 isSupported = false,
                 dynamicsSupported = false,
-                bassBoostSupported = false,
                 reverbSupported = true,
             )
         }
     }
 
-    private fun applyAllDspEffectsLocked(s: EqState) {
-        val dspActive = !s.directBypassEnabled
+    private fun prepareHardwareForDspEngageLocked(s: EqState) {
+        runCatching {
+            dynamicsProcessing?.let { dp ->
+                dp.setInputGainAllChannelsTo(0f)
+                dp.setLimiterAllChannelsTo(createAntiClippingLimiter(enabled = true))
+                applyPostEqToDpLocked(dp, bassDb = 0f, trebleDb = 0f, enabled = true)
+                dp.enabled = true
+            }
+        }
         runCatching {
             equalizer?.let { eq ->
-                if (dspActive && s.isEnabled) {
+                s.bands.forEach { band -> eq.setBandLevel(band.index, 0.toShort()) }
+                val hasFallbackTone = !postEqSupported && (abs(s.bassToneDb) > 0.05f || abs(s.trebleToneDb) > 0.05f)
+                eq.enabled = s.isEnabled || hasFallbackTone
+            }
+        }
+    }
+
+    private fun applyRampedHardwareStateLocked(
+        s: EqState,
+        scale: Float,
+        masterGainDb: Float,
+    ) {
+        val clampedScale = scale.coerceIn(0f, 1f)
+        val hasFallbackTone = !postEqSupported && (abs(s.bassToneDb) > 0.05f || abs(s.trebleToneDb) > 0.05f)
+
+        runCatching {
+            equalizer?.let { eq ->
+                if (s.isEnabled || hasFallbackTone) {
+                    s.bands.forEach { band ->
+                        val effectiveMb = computeEffectiveBandMb(
+                            band = band,
+                            isEqEnabled = s.isEnabled,
+                            bassToneDb = s.bassToneDb,
+                            trebleToneDb = s.trebleToneDb,
+                            includeFallbackTone = !postEqSupported,
+                            minMb = s.minBandLevelMb,
+                            maxMb = s.maxBandLevelMb,
+                        )
+                        val scaledMb = (effectiveMb * clampedScale).roundToInt()
+                            .toShort()
+                            .coerceIn(s.minBandLevelMb, s.maxBandLevelMb)
+                        eq.setBandLevel(band.index, scaledMb)
+                    }
+                }
+            }
+        }
+
+        runCatching {
+            dynamicsProcessing?.let { dp ->
+                val bal = s.channelBalance.coerceIn(-1f, 1f) * clampedScale
+                val (leftAttenDb, rightAttenDb) = computeBalanceAttenuationDb(bal)
+                dp.setInputGainbyChannel(0, (masterGainDb + leftAttenDb).coerceIn(-72f, 6f))
+                dp.setInputGainbyChannel(1, (masterGainDb + rightAttenDb).coerceIn(-72f, 6f))
+                applyPostEqToDpLocked(
+                    dp = dp,
+                    bassDb = s.bassToneDb * clampedScale,
+                    trebleDb = s.trebleToneDb * clampedScale,
+                    enabled = true,
+                )
+            }
+        }
+    }
+
+    private fun applyAllDspEffectsLocked(s: EqState) {
+        val dspActive = !s.directBypassEnabled
+        val hasToneBoost = abs(s.bassToneDb) > 0.05f || abs(s.trebleToneDb) > 0.05f
+        val needEqForFallbackTone = dspActive && !postEqSupported && hasToneBoost
+
+        runCatching {
+            equalizer?.let { eq ->
+                if (dspActive && (s.isEnabled || needEqForFallbackTone)) {
                     eq.enabled = true
                     s.bands.forEach { band ->
-                        val clamped = band.levelMb.coerceIn(s.minBandLevelMb, s.maxBandLevelMb)
-                        eq.setBandLevel(band.index, clamped)
+                        val levelMb = computeEffectiveBandMb(
+                            band = band,
+                            isEqEnabled = s.isEnabled,
+                            bassToneDb = s.bassToneDb,
+                            trebleToneDb = s.trebleToneDb,
+                            includeFallbackTone = !postEqSupported,
+                            minMb = s.minBandLevelMb,
+                            maxMb = s.maxBandLevelMb,
+                        )
+                        eq.setBandLevel(band.index, levelMb)
                     }
                 } else {
                     s.bands.forEach { band -> eq.setBandLevel(band.index, 0.toShort()) }
@@ -474,18 +617,7 @@ class AudioEffectsManager private constructor() {
                 }
             }
         }
-        runCatching {
-            bassBoost?.let { bb ->
-                if (dspActive && s.isEnabled && s.bassBoostStrength > 0) {
-                    if (bb.strengthSupported) bb.setStrength(s.bassBoostStrength)
-                    bb.enabled = true
-                } else {
-                    if (bb.strengthSupported) bb.setStrength(0)
-                    bb.enabled = false
-                }
-            }
-        }
-        applyDynamicsAndBalance(s)
+        applyDynamicsToneAndBalance(s)
         syncFreeverbParams(s)
     }
 
@@ -499,7 +631,7 @@ class AudioEffectsManager private constructor() {
         )
     }
 
-    private fun applyDynamicsAndBalance(s: EqState) {
+    private fun applyDynamicsToneAndBalance(s: EqState) {
         val dp = dynamicsProcessing ?: return
         val bypass = s.directBypassEnabled
         val masterGainDb = if (bypass) {
@@ -509,18 +641,7 @@ class AudioEffectsManager private constructor() {
         }
 
         val bal = if (bypass) 0f else s.channelBalance.coerceIn(-1f, 1f)
-        val leftAttenDb = if (bal > 0.01f) {
-            val ratio = (1f - bal).coerceIn(0f, 1f)
-            if (ratio <= 0.01f) -72f else (20f * log10(ratio)).coerceAtLeast(-72f)
-        } else {
-            0f
-        }
-        val rightAttenDb = if (bal < -0.01f) {
-            val ratio = (1f + bal).coerceIn(0f, 1f)
-            if (ratio <= 0.01f) -72f else (20f * log10(ratio)).coerceAtLeast(-72f)
-        } else {
-            0f
-        }
+        val (leftAttenDb, rightAttenDb) = computeBalanceAttenuationDb(bal)
 
         // Anti-Clipping Limiter is hardcoded ON whenever audio processing (non-bypass) is active
         val shouldEnableDp = !bypass
@@ -528,49 +649,138 @@ class AudioEffectsManager private constructor() {
         runCatching {
             dp.setInputGainbyChannel(0, (masterGainDb + leftAttenDb).coerceIn(-72f, 6f))
             dp.setInputGainbyChannel(1, (masterGainDb + rightAttenDb).coerceIn(-72f, 6f))
-            dp.setLimiterAllChannelsTo(
-                DynamicsProcessing.Limiter(
-                    true,
-                    !bypass,
-                    0,
-                    1.0f,
-                    60.0f,
-                    10.0f,
-                    LIMITER_THRESHOLD_DB,
-                    0.0f,
-                )
+            applyPostEqToDpLocked(
+                dp = dp,
+                bassDb = if (bypass) 0f else s.bassToneDb,
+                trebleDb = if (bypass) 0f else s.trebleToneDb,
+                enabled = !bypass,
             )
+            dp.setLimiterAllChannelsTo(createAntiClippingLimiter(enabled = !bypass))
             dp.enabled = shouldEnableDp
         }
+    }
+
+    private fun applyPostEqToDpLocked(
+        dp: DynamicsProcessing,
+        bassDb: Float,
+        trebleDb: Float,
+        enabled: Boolean,
+    ) {
+        if (!postEqSupported) return
+        val clampedBass = bassDb.coerceIn(-12f, 12f)
+        val clampedTreble = trebleDb.coerceIn(-12f, 12f)
+        val gains = floatArrayOf(
+            clampedBass,              // 0..200Hz (Bass shelf)
+            0f,                       // 200Hz..6kHz (Flat midrange)
+            clampedTreble,            // 6kHz..16kHz (Treble high-shelf)
+            clampedTreble * 0.85f,    // 16kHz..22kHz (Air extension)
+        )
+        runCatching {
+            for (idx in 0 until POST_EQ_BAND_COUNT) {
+                dp.setPostEqBandAllChannelsTo(
+                    idx,
+                    DynamicsProcessing.EqBand(enabled, POST_EQ_CUTOFFS_HZ[idx], gains[idx]),
+                )
+            }
+        }
+    }
+
+    private fun computeEffectiveBandMb(
+        band: EqBand,
+        isEqEnabled: Boolean,
+        bassToneDb: Float,
+        trebleToneDb: Float,
+        includeFallbackTone: Boolean,
+        minMb: Short,
+        maxMb: Short,
+    ): Short {
+        val baseMb = if (isEqEnabled) band.levelMb.toInt() else 0
+        val toneMb = if (includeFallbackTone) {
+            when {
+                band.centerFreqHz <= 120 -> (bassToneDb * 100f).roundToInt()
+                band.centerFreqHz <= 260 -> (bassToneDb * 75f).roundToInt()
+                band.centerFreqHz in 4_000..5_999 -> (trebleToneDb * 65f).roundToInt()
+                band.centerFreqHz >= 6_000 -> (trebleToneDb * 100f).roundToInt()
+                else -> 0
+            }
+        } else {
+            0
+        }
+        return (baseMb + toneMb).coerceIn(minMb.toInt(), maxMb.toInt()).toShort()
+    }
+
+    private fun computeBalanceAttenuationDb(balance: Float): Pair<Float, Float> {
+        val leftAttenDb = if (balance > 0.01f) {
+            val ratio = (1f - balance).coerceIn(0f, 1f)
+            if (ratio <= 0.01f) -72f else (20f * log10(ratio)).coerceAtLeast(-72f)
+        } else {
+            0f
+        }
+        val rightAttenDb = if (balance < -0.01f) {
+            val ratio = (1f + balance).coerceIn(0f, 1f)
+            if (ratio <= 0.01f) -72f else (20f * log10(ratio)).coerceAtLeast(-72f)
+        } else {
+            0f
+        }
+        return leftAttenDb to rightAttenDb
     }
 
     private fun computeHeadroomCompensationDb(
         isEqEnabled: Boolean,
         directBypass: Boolean,
         bands: List<EqBand>,
+        bassToneDb: Float,
+        trebleToneDb: Float,
     ): Float {
-        if (directBypass || !isEqEnabled || bands.isEmpty()) return 0f
-        val maxBoostMb = bands.maxOfOrNull { it.levelMb.toInt() }?.coerceAtLeast(0) ?: 0
-        return -(maxBoostMb / 100f)
+        if (directBypass) return 0f
+        val eqBoostDb = if (isEqEnabled && bands.isNotEmpty()) {
+            (bands.maxOfOrNull { it.levelMb.toInt() }?.coerceAtLeast(0) ?: 0) / 100f
+        } else {
+            0f
+        }
+        val toneBoostDb = maxOf(0f, bassToneDb, trebleToneDb) * 0.45f
+        return -((eqBoostDb + toneBoostDb).coerceIn(0f, 14f))
     }
 
-    private fun computeFallbackLinearMultiplier(s: EqState): Float {
-        if (s.directBypassEnabled || dynamicsProcessing != null) return 1.0f
+    private fun computeTargetVolumeMultiplier(s: EqState): Float {
+        if (s.directBypassEnabled) {
+            return BYPASS_HEADROOM_MULTIPLIER
+        }
+        if (dynamicsProcessing != null) {
+            return 1.0f
+        }
         val totalDb = (s.preampGainDb + s.autoHeadroomCompensationDb).coerceIn(-24f, 0f)
         return 10f.pow(totalDb / 20f).coerceIn(0.06f, 1.0f)
     }
 
+    private fun createAntiClippingLimiter(enabled: Boolean): DynamicsProcessing.Limiter {
+        return DynamicsProcessing.Limiter(
+            true,
+            enabled,
+            0,
+            1.0f,
+            60.0f,
+            10.0f,
+            LIMITER_THRESHOLD_DB,
+            0.0f,
+        )
+    }
+
     private fun releaseEffectsOnly() {
         runCatching { equalizer?.release() }
-        runCatching { bassBoost?.release() }
         runCatching { dynamicsProcessing?.release() }
         equalizer = null
-        bassBoost = null
         dynamicsProcessing = null
+        postEqSupported = false
     }
 
     companion object {
         private const val LIMITER_THRESHOLD_DB = -0.5f
+        private const val BYPASS_HEADROOM_MULTIPLIER = 0.78f // -2.2 dB HAL DSP insertion match
+        private const val BYPASS_RAMP_STEPS = 12
+        private const val BYPASS_RAMP_STEP_MS = 15L // 12 * 15ms = 180ms smooth ramp
+        private const val POST_EQ_BAND_COUNT = 4
+        private val POST_EQ_CUTOFFS_HZ = floatArrayOf(200f, 6_000f, 16_000f, 22_000f)
 
         @Volatile
         private var instance: AudioEffectsManager? = null

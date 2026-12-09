@@ -1063,6 +1063,7 @@ class PlaybackService : MediaSessionService() {
         volumeEaseJob?.cancel()
         if (kotlin.math.abs(currentNormalizedVolume - linear) < 0.002f) {
             currentNormalizedVolume = linear
+            applyCombinedVolume()
             return
         }
         volumeEaseJob = mainScope.launch {
@@ -1072,7 +1073,7 @@ class PlaybackService : MediaSessionService() {
                 val t = step / steps.toFloat()
                 currentNormalizedVolume = start + (linear - start) * t
                 applyCombinedVolume()
-                delay(24L)
+                delay(15L)
             }
             currentNormalizedVolume = linear
             applyCombinedVolume()

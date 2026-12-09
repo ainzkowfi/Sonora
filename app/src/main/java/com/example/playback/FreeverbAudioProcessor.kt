@@ -13,6 +13,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tanh
 
 @Immutable
 data class FreeverbParams(
@@ -24,11 +25,12 @@ data class FreeverbParams(
 )
 
 /**
- * Pure-Kotlin stereo Schroeder / Freeverb AudioProcessor injected directly into Media3's
- * [androidx.media3.exoplayer.audio.DefaultAudioSink].
+ * Pure-Kotlin high-impact stereo Schroeder / Freeverb AudioProcessor injected directly into
+ * Media3's [androidx.media3.exoplayer.audio.DefaultAudioSink].
  *
- * Uses 4 parallel low-pass-damped comb filters followed by 2 series unity-gain Schroeder
- * allpass diffusers per channel with a 23-sample stereo spread offset.
+ * Uses 6 parallel low-pass-damped comb filters (36ms to 72ms) feeding 3 series unity-gain
+ * allpass diffusers (5.5ms, 8.2ms, 11.7ms) per channel with a +29 sample stereo L/R offset
+ * (scaled proportionally to the active sample rate) and `tanh` soft-clipping protection.
  */
 @UnstableApi
 class FreeverbAudioProcessor(
@@ -82,8 +84,8 @@ class FreeverbAudioProcessor(
         }
         wasBypassedLastFrame = false
 
-        val feedback = 0.70f + params.roomSize.coerceIn(0f, 1f) * 0.27f
-        val damp1 = params.damping.coerceIn(0f, 1f) * 0.48f
+        val feedback = (0.72f + params.roomSize.coerceIn(0f, 1f) * 0.22f).coerceIn(0.72f, 0.94f)
+        val damp1 = params.damping.coerceIn(0f, 1f) * 0.65f
         val damp2 = 1.0f - damp1
         val width = params.stereoWidth.coerceIn(0f, 1f)
 
@@ -111,7 +113,7 @@ class FreeverbAudioProcessor(
                     dryR = mono
                 }
 
-                val monoInput = (dryL + dryR) * 0.5f * COMB_INPUT_GAIN
+                val monoInput = (dryL + dryR) * 0.5f * WET_SCALE
                 var wetL = 0f
                 var wetR = 0f
                 for (c in 0 until COMB_COUNT) {
@@ -123,8 +125,8 @@ class FreeverbAudioProcessor(
                     wetR = rightAllpasses[a].process(wetR)
                 }
 
-                val outL = dryL * dryGain + wetL * wet1 + wetR * wet2
-                val outR = dryR * dryGain + wetR * wet1 + wetL * wet2
+                val outL = tanh((dryL * dryGain + wetL * wet1 + wetR * wet2).toDouble()).toFloat()
+                val outR = tanh((dryR * dryGain + wetR * wet1 + wetL * wet2).toDouble()).toFloat()
 
                 if (channels == 2) {
                     outBuffer.putShort(floatToPcm16(outL))
@@ -133,7 +135,6 @@ class FreeverbAudioProcessor(
                     outBuffer.putShort(floatToPcm16((outL + outR) * 0.5f))
                 }
             }
-            // Copy any trailing partial bytes safely if ever present
             while (inputBuffer.hasRemaining()) {
                 outBuffer.put(inputBuffer.get())
             }
@@ -152,7 +153,7 @@ class FreeverbAudioProcessor(
                     dryR = mono
                 }
 
-                val monoInput = (dryL + dryR) * 0.5f * COMB_INPUT_GAIN
+                val monoInput = (dryL + dryR) * 0.5f * WET_SCALE
                 var wetL = 0f
                 var wetR = 0f
                 for (c in 0 until COMB_COUNT) {
@@ -164,14 +165,14 @@ class FreeverbAudioProcessor(
                     wetR = rightAllpasses[a].process(wetR)
                 }
 
-                val outL = (dryL * dryGain + wetL * wet1 + wetR * wet2).coerceIn(-1.0f, 1.0f)
-                val outR = (dryR * dryGain + wetR * wet1 + wetL * wet2).coerceIn(-1.0f, 1.0f)
+                val outL = tanh((dryL * dryGain + wetL * wet1 + wetR * wet2).toDouble()).toFloat()
+                val outR = tanh((dryR * dryGain + wetR * wet1 + wetL * wet2).toDouble()).toFloat()
 
                 if (channels == 2) {
                     outBuffer.putFloat(outL)
                     outBuffer.putFloat(outR)
                 } else {
-                    outBuffer.putFloat(((outL + outR) * 0.5f).coerceIn(-1.0f, 1.0f))
+                    outBuffer.putFloat((outL + outR) * 0.5f)
                 }
             }
             while (inputBuffer.hasRemaining()) {
@@ -192,16 +193,19 @@ class FreeverbAudioProcessor(
     }
 
     private fun allocateDelayLines(rateHz: Int) {
-        val ratio = rateHz.toDouble() / REFERENCE_SAMPLE_RATE
-        val stereoSpread = (STEREO_SPREAD_44K * ratio).roundToInt().coerceAtLeast(1)
+        val sr = rateHz.toDouble()
+        val stereoSpread = ((STEREO_SPREAD_SAMPLES_44K * sr) / REFERENCE_SAMPLE_RATE)
+            .roundToInt()
+            .coerceAtLeast(STEREO_SPREAD_SAMPLES_44K)
+
         for (i in 0 until COMB_COUNT) {
-            val lenL = (COMB_TUNINGS_44K[i] * ratio).roundToInt().coerceAtLeast(16)
+            val lenL = ((COMB_DELAY_MS[i] / 1000.0) * sr).roundToInt().coerceAtLeast(16)
             val lenR = (lenL + stereoSpread).coerceAtLeast(16)
             leftCombs[i] = CombFilter(lenL)
             rightCombs[i] = CombFilter(lenR)
         }
         for (i in 0 until ALLPASS_COUNT) {
-            val lenL = (ALLPASS_TUNINGS_44K[i] * ratio).roundToInt().coerceAtLeast(16)
+            val lenL = ((ALLPASS_DELAY_MS[i] / 1000.0) * sr).roundToInt().coerceAtLeast(16)
             val lenR = (lenL + stereoSpread).coerceAtLeast(16)
             leftAllpasses[i] = AllpassFilter(lenL)
             rightAllpasses[i] = AllpassFilter(lenR)
@@ -270,17 +274,20 @@ class FreeverbAudioProcessor(
     }
 
     companion object {
-        private const val COMB_COUNT = 4
-        private const val ALLPASS_COUNT = 2
+        private const val COMB_COUNT = 6
+        private const val ALLPASS_COUNT = 3
         private const val REFERENCE_SAMPLE_RATE = 44_100.0
-        private const val STEREO_SPREAD_44K = 23
+        private const val STEREO_SPREAD_SAMPLES_44K = 29
         private const val ALLPASS_FEEDBACK = 0.5f
-        private const val COMB_INPUT_GAIN = 0.028f
+        private const val WET_SCALE = 0.24f
         private const val INV_INT16_SCALE = 1.0f / 32768.0f
         private const val DENORMAL_THRESHOLD = 1e-18f
 
-        private val COMB_TUNINGS_44K = intArrayOf(1116, 1277, 1422, 1617)
-        private val ALLPASS_TUNINGS_44K = intArrayOf(556, 441)
+        // 6 mutually varied parallel comb delay lengths spanning 36ms to 72ms
+        private val COMB_DELAY_MS = doubleArrayOf(36.3, 42.9, 50.1, 57.4, 64.6, 71.8)
+
+        // 3 series Schroeder allpass diffuser delay times
+        private val ALLPASS_DELAY_MS = doubleArrayOf(5.5, 8.2, 11.7)
 
         private fun floatToPcm16(sample: Float): Short {
             val clamped = sample.coerceIn(-1.0f, 1.0f)

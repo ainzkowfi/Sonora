@@ -933,8 +933,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         effectsManager.applyPreset(presetIndex)
     }
 
-    override fun onSetBassBoost(strength: Short) {
-        effectsManager.setBassBoostStrength(strength)
+    override fun onSetBassToneDb(gainDb: Float) {
+        effectsManager.setBassToneDb(gainDb)
+    }
+
+    override fun onSetTrebleToneDb(gainDb: Float) {
+        effectsManager.setTrebleToneDb(gainDb)
     }
 
     override fun onSetPreampGainDb(gainDb: Float) {

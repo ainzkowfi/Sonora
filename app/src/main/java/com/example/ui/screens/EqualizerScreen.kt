@@ -325,20 +325,91 @@ fun EqualizerScreen(
                         }
                     }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = ThemeTokens.HairlineDivider, thickness = ThemeTokens.DividerThickness)
-                Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Dedicated Bass (60Hz–200Hz) & Treble (6kHz–16kHz) Tone Control Gauges
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(ThemeTokens.ElevatedSurface)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = if (dspInteractive && (abs(eq.bassToneDb) > 0.05f || abs(eq.trebleToneDb) > 0.05f)) {
+                                ThemeTokens.CrimsonAccent
+                            } else {
+                                ThemeTokens.TextSecondary
+                            },
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Tone Control",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    if (abs(eq.bassToneDb) > 0.05f || abs(eq.trebleToneDb) > 0.05f) {
+                        Text(
+                            text = "Reset",
+                            color = ThemeTokens.CrimsonAccent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .tactilePress(enabled = dspInteractive) {
+                                    callbacks.onSetBassToneDb(0f)
+                                    callbacks.onSetTrebleToneDb(0f)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .testTag("tone_reset_button"),
+                        )
+                    }
+                }
 
                 HorizontalLineGauge(
-                    label = "Bass Boost",
-                    readout = "${(eq.bassBoostStrength / 10)}%",
-                    value = eq.bassBoostStrength.toFloat(),
-                    valueRange = 0f..1000f,
-                    enabled = dspInteractive && eq.isEnabled && eq.bassBoostSupported,
-                    highlightWhenActive = eq.bassBoostStrength > 0,
-                    onValueChange = { value -> callbacks.onSetBassBoost(value.roundToInt().toShort()) },
-                    testTag = "bass_boost_gauge",
+                    label = "Bass (60Hz–200Hz)",
+                    readout = String.format(Locale.US, "%+.1f dB", eq.bassToneDb),
+                    value = eq.bassToneDb,
+                    valueRange = -12f..12f,
+                    detentValue = 0f,
+                    centerOrigin = true,
+                    enabled = dspInteractive,
+                    highlightWhenActive = abs(eq.bassToneDb) > 0.05f,
+                    onValueChange = callbacks::onSetBassToneDb,
+                    onResetTap = { callbacks.onSetBassToneDb(0f) },
+                    testTag = "tone_bass_gauge",
+                )
+
+                HorizontalLineGauge(
+                    label = "Treble (6kHz–16kHz)",
+                    readout = String.format(Locale.US, "%+.1f dB", eq.trebleToneDb),
+                    value = eq.trebleToneDb,
+                    valueRange = -12f..12f,
+                    detentValue = 0f,
+                    centerOrigin = true,
+                    enabled = dspInteractive,
+                    highlightWhenActive = abs(eq.trebleToneDb) > 0.05f,
+                    onValueChange = callbacks::onSetTrebleToneDb,
+                    onResetTap = { callbacks.onSetTrebleToneDb(0f) },
+                    testTag = "tone_treble_gauge",
                 )
             }
 

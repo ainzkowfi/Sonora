@@ -68,93 +68,93 @@ fun MovingAmbientBackground(
 
     val color0 by animateColorAsState(
         targetValue = targetPalette.getOrElse(0) { FallbackLivingPalette[0] },
-        animationSpec = tween(durationMillis = 1_200),
+        animationSpec = tween(durationMillis = 850),
         label = "ambient_color_0",
     )
     val color1 by animateColorAsState(
         targetValue = targetPalette.getOrElse(1) { FallbackLivingPalette[1] },
-        animationSpec = tween(durationMillis = 1_200),
+        animationSpec = tween(durationMillis = 850),
         label = "ambient_color_1",
     )
     val color2 by animateColorAsState(
         targetValue = targetPalette.getOrElse(2) { FallbackLivingPalette[2] },
-        animationSpec = tween(durationMillis = 1_200),
+        animationSpec = tween(durationMillis = 850),
         label = "ambient_color_2",
     )
     val color3 by animateColorAsState(
         targetValue = targetPalette.getOrElse(3) { FallbackLivingPalette[3] },
-        animationSpec = tween(durationMillis = 1_200),
+        animationSpec = tween(durationMillis = 850),
         label = "ambient_color_3",
     )
 
     val orbitTransition = rememberInfiniteTransition(label = "ambient_living_orbits")
-    val rawPhase16 by orbitTransition.animateFloat(
+    val rawPhase7 by orbitTransition.animateFloat(
         initialValue = 0f,
         targetValue = TWO_PI,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 16_000, easing = LinearEasing),
+            animation = tween(durationMillis = 7_200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "orbit_phase_16s",
+        label = "orbit_phase_7s",
     )
-    val rawPhase19 by orbitTransition.animateFloat(
+    val rawPhase8 by orbitTransition.animateFloat(
         initialValue = 0f,
         targetValue = TWO_PI,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 19_000, easing = LinearEasing),
+            animation = tween(durationMillis = 8_400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "orbit_phase_19s",
+        label = "orbit_phase_8s",
     )
-    val rawPhase22 by orbitTransition.animateFloat(
+    val rawPhase9 by orbitTransition.animateFloat(
         initialValue = 0f,
         targetValue = TWO_PI,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 22_000, easing = LinearEasing),
+            animation = tween(durationMillis = 9_600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "orbit_phase_22s",
+        label = "orbit_phase_9s",
     )
-    val rawPhase24 by orbitTransition.animateFloat(
+    val rawPhase11 by orbitTransition.animateFloat(
         initialValue = 0f,
         targetValue = TWO_PI,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 24_000, easing = LinearEasing),
+            animation = tween(durationMillis = 10_800, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
-        label = "orbit_phase_24s",
+        label = "orbit_phase_11s",
     )
 
     val motionScale by animateFloatAsState(
         targetValue = if (isPlaying) 1f else 0f,
-        animationSpec = tween(durationMillis = 750),
+        animationSpec = tween(durationMillis = 480),
         label = "ambient_motion_pause_scale",
     )
 
-    var prev16 by remember { mutableFloatStateOf(rawPhase16) }
-    var prev19 by remember { mutableFloatStateOf(rawPhase19) }
-    var prev22 by remember { mutableFloatStateOf(rawPhase22) }
-    var prev24 by remember { mutableFloatStateOf(rawPhase24) }
+    var prev7 by remember { mutableFloatStateOf(rawPhase7) }
+    var prev8 by remember { mutableFloatStateOf(rawPhase8) }
+    var prev9 by remember { mutableFloatStateOf(rawPhase9) }
+    var prev11 by remember { mutableFloatStateOf(rawPhase11) }
 
-    var phase16 by remember { mutableFloatStateOf(0.2f) }
-    var phase19 by remember { mutableFloatStateOf(1.7f) }
-    var phase22 by remember { mutableFloatStateOf(3.4f) }
-    var phase24 by remember { mutableFloatStateOf(4.9f) }
+    var phase7 by remember { mutableFloatStateOf(0.2f) }
+    var phase8 by remember { mutableFloatStateOf(1.7f) }
+    var phase9 by remember { mutableFloatStateOf(3.4f) }
+    var phase11 by remember { mutableFloatStateOf(4.9f) }
 
-    val d16 = (rawPhase16 - prev16).let { if (it < 0f) it + TWO_PI else it }
-    val d19 = (rawPhase19 - prev19).let { if (it < 0f) it + TWO_PI else it }
-    val d22 = (rawPhase22 - prev22).let { if (it < 0f) it + TWO_PI else it }
-    val d24 = (rawPhase24 - prev24).let { if (it < 0f) it + TWO_PI else it }
+    val d7 = (rawPhase7 - prev7).let { if (it < 0f) it + TWO_PI else it }
+    val d8 = (rawPhase8 - prev8).let { if (it < 0f) it + TWO_PI else it }
+    val d9 = (rawPhase9 - prev9).let { if (it < 0f) it + TWO_PI else it }
+    val d11 = (rawPhase11 - prev11).let { if (it < 0f) it + TWO_PI else it }
 
-    prev16 = rawPhase16
-    prev19 = rawPhase19
-    prev22 = rawPhase22
-    prev24 = rawPhase24
+    prev7 = rawPhase7
+    prev8 = rawPhase8
+    prev9 = rawPhase9
+    prev11 = rawPhase11
 
-    phase16 = (phase16 + d16 * motionScale) % TWO_PI
-    phase19 = (phase19 + d19 * motionScale) % TWO_PI
-    phase22 = (phase22 + d22 * motionScale) % TWO_PI
-    phase24 = (phase24 + d24 * motionScale) % TWO_PI
+    phase7 = (phase7 + d7 * motionScale) % TWO_PI
+    phase8 = (phase8 + d8 * motionScale) % TWO_PI
+    phase9 = (phase9 + d9 * motionScale) % TWO_PI
+    phase11 = (phase11 + d11 * motionScale) % TWO_PI
 
     Box(
         modifier = modifier
@@ -171,16 +171,16 @@ fun MovingAmbientBackground(
             val minDim = minOf(w, h).coerceAtLeast(1f)
             val maxDim = maxOf(w, h).coerceAtLeast(1f)
 
-            // Blob 0: Upper-left sweeping crimson/primary glow (16s cycle)
+            // Blob 0: Sweeping primary glow (7.2s cycle, wide canvas travel)
             val c0 = Offset(
-                x = w * (0.28f + 0.24f * cos(phase16)),
-                y = h * (0.24f + 0.16f * sin(phase16 * 2f)),
+                x = w * (0.42f + 0.36f * cos(phase7)),
+                y = h * (0.28f + 0.24f * sin(phase7 * 2f)),
             )
-            val r0 = maxDim * (0.62f + 0.08f * sin(phase16))
+            val r0 = maxDim * (0.64f + 0.10f * sin(phase7))
             drawCircle(
                 brush = Brush.radialGradient(
-                    0.00f to color0.copy(alpha = 0.72f),
-                    0.48f to color0.copy(alpha = 0.34f),
+                    0.00f to color0.copy(alpha = 0.76f),
+                    0.48f to color0.copy(alpha = 0.36f),
                     1.00f to Color.Transparent,
                     center = c0,
                     radius = r0,
@@ -189,16 +189,16 @@ fun MovingAmbientBackground(
                 center = c0,
             )
 
-            // Blob 1: Upper-right / center contrasting highlight (19s cycle)
+            // Blob 1: Contrasting highlight (8.4s cycle)
             val c1 = Offset(
-                x = w * (0.74f + 0.22f * sin(phase19)),
-                y = h * (0.34f + 0.18f * cos(phase19)),
+                x = w * (0.58f + 0.34f * sin(phase8)),
+                y = h * (0.42f + 0.26f * cos(phase8)),
             )
-            val r1 = maxDim * (0.58f + 0.07f * cos(phase19 * 2f))
+            val r1 = maxDim * (0.60f + 0.09f * cos(phase8 * 2f))
             drawCircle(
                 brush = Brush.radialGradient(
-                    0.00f to color1.copy(alpha = 0.66f),
-                    0.50f to color1.copy(alpha = 0.28f),
+                    0.00f to color1.copy(alpha = 0.70f),
+                    0.50f to color1.copy(alpha = 0.30f),
                     1.00f to Color.Transparent,
                     center = c1,
                     radius = r1,
@@ -207,16 +207,16 @@ fun MovingAmbientBackground(
                 center = c1,
             )
 
-            // Blob 2: Lower-left atmospheric anchor (22s cycle)
+            // Blob 2: Lower-quadrant atmospheric anchor (9.6s cycle)
             val c2 = Offset(
-                x = w * (0.30f + 0.26f * sin(phase22 + 0.8f)),
-                y = h * (0.72f + 0.15f * cos(phase22 * 2f)),
+                x = w * (0.36f + 0.36f * sin(phase9 + 0.8f)),
+                y = h * (0.68f + 0.24f * cos(phase9 * 2f)),
             )
-            val r2 = maxDim * (0.64f + 0.07f * sin(phase22))
+            val r2 = maxDim * (0.66f + 0.09f * sin(phase9))
             drawCircle(
                 brush = Brush.radialGradient(
-                    0.00f to color2.copy(alpha = 0.68f),
-                    0.52f to color2.copy(alpha = 0.30f),
+                    0.00f to color2.copy(alpha = 0.72f),
+                    0.52f to color2.copy(alpha = 0.32f),
                     1.00f to Color.Transparent,
                     center = c2,
                     radius = r2,
@@ -225,16 +225,16 @@ fun MovingAmbientBackground(
                 center = c2,
             )
 
-            // Blob 3: Deep center-bottom secondary bloom (24s cycle)
+            // Blob 3: Secondary deep bloom (10.8s cycle)
             val c3 = Offset(
-                x = w * (0.68f + 0.24f * cos(phase24 + 1.2f)),
-                y = h * (0.78f + 0.14f * sin(phase24)),
+                x = w * (0.62f + 0.34f * cos(phase11 + 1.2f)),
+                y = h * (0.72f + 0.22f * sin(phase11)),
             )
-            val r3 = (minDim * 0.85f + maxDim * 0.25f) * (0.94f + 0.08f * cos(phase24))
+            val r3 = (minDim * 0.88f + maxDim * 0.26f) * (0.95f + 0.10f * cos(phase11))
             drawCircle(
                 brush = Brush.radialGradient(
-                    0.00f to color3.copy(alpha = 0.64f),
-                    0.52f to color3.copy(alpha = 0.26f),
+                    0.00f to color3.copy(alpha = 0.68f),
+                    0.52f to color3.copy(alpha = 0.28f),
                     1.00f to Color.Transparent,
                     center = c3,
                     radius = r3,
