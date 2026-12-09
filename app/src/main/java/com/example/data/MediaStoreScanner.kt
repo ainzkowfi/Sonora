@@ -93,6 +93,10 @@ object MediaStoreScanner {
         val selectionArgs = arrayOf(minDurationMs.toString())
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
+        val overridesById = runCatching {
+            AppDatabase.getInstance(context).trackOverrideDao().getAllOverrides().associateBy { it.trackId }
+        }.getOrDefault(emptyMap())
+
         val scanned = mutableListOf<AudioTrack>()
         val noMediaFolderCache = HashMap<String, Boolean>()
 
@@ -144,22 +148,21 @@ object MediaStoreScanner {
                 )
                 val artworkUri = ContentUris.withAppendedId(ALBUM_ART_URI, albumId)
 
-                scanned.add(
-                    AudioTrack(
-                        id = id,
-                        title = title,
-                        artist = artist,
-                        album = album,
-                        albumId = albumId,
-                        durationMs = duration,
-                        contentUri = contentUri,
-                        artworkUri = artworkUri,
-                        folderPath = folderPath,
-                        folderName = folderName,
-                        fileName = fileName,
-                        dateAddedSec = cursor.getLong(dateAddedCol),
-                    )
+                val baseTrack = AudioTrack(
+                    id = id,
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    albumId = albumId,
+                    durationMs = duration,
+                    contentUri = contentUri,
+                    artworkUri = artworkUri,
+                    folderPath = folderPath,
+                    folderName = folderName,
+                    fileName = fileName,
+                    dateAddedSec = cursor.getLong(dateAddedCol),
                 )
+                scanned.add(applyTrackOverride(baseTrack, overridesById[id]))
             }
         }
 
@@ -441,6 +444,23 @@ object MediaStoreScanner {
                 )
             }
             .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    }
+
+    fun applyTrackOverride(
+        track: AudioTrack,
+        override: TrackOverrideEntity?,
+    ): AudioTrack {
+        if (override == null) return track
+        val customArtUri = override.customCoverUri
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { Uri.parse(it) }
+        return track.copy(
+            title = override.title?.takeIf { it.isNotBlank() } ?: track.title,
+            artist = override.artist?.takeIf { it.isNotBlank() } ?: track.artist,
+            album = override.album?.takeIf { it.isNotBlank() } ?: track.album,
+            artworkUri = customArtUri ?: track.artworkUri,
+        )
     }
 
     fun normalizeFolderPath(path: String): String = path.trimEnd('/')

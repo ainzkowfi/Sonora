@@ -39,21 +39,32 @@ object LyricsLoader {
 
     suspend fun loadLyrics(context: Context, track: AudioTrack): LyricsContent? =
         withContext(Dispatchers.IO) {
-            // 1. Embedded Audio Tags (Vorbis LYRICS/UNSYNCEDLYRICS, ID3 USLT/SYLT/TXXX, MP4 ©lyr)
+            val db = AppDatabase.getInstance(context)
+
+            // 1. Track metadata override lyrics (saved when editing tags or on fragmented containers)
+            val overrideLyrics = runCatching {
+                db.trackOverrideDao().getOverride(track.id)?.lyrics
+            }.getOrNull()
+            if (!overrideLyrics.isNullOrBlank()) {
+                val parsed = parseLyricsText(overrideLyrics, sourceLabel = "Override")
+                if (parsed != null) return@withContext parsed
+            }
+
+            // 2. Embedded Audio Tags (Vorbis LYRICS/UNSYNCEDLYRICS, ID3 USLT/SYLT/TXXX, MP4 ©lyr)
             readEmbeddedLyrics(context, track)?.let { rawEmbedded ->
                 val parsed = parseLyricsText(rawEmbedded, sourceLabel = "Embedded")
                 if (parsed != null) return@withContext parsed
             }
 
-            // 2. Sidecar .lrc file alongside the audio file
+            // 3. Sidecar .lrc file alongside the audio file
             readSidecarLrc(context, track)?.let { rawLrc ->
                 val parsed = parseLyricsText(rawLrc, sourceLabel = "LRC")
                 if (parsed != null) return@withContext parsed
             }
 
-            // 3. Offline Room ImportedLyricsEntity fallback
+            // 4. Offline Room ImportedLyricsEntity fallback
             val imported = runCatching {
-                AppDatabase.getInstance(context).importedLyricsDao().getImportedLyrics(track.id)
+                db.importedLyricsDao().getImportedLyrics(track.id)
             }.getOrNull()
             if (imported != null && imported.lyricsContent.isNotBlank()) {
                 val parsed = parseLyricsText(imported.lyricsContent, sourceLabel = "Imported")
@@ -75,13 +86,20 @@ object LyricsLoader {
             sourceLabel = if (sidecarSaved) "LRC" else "Imported",
         ) ?: return@withContext null
 
-        AppDatabase.getInstance(context).importedLyricsDao().upsertImportedLyrics(
+        val db = AppDatabase.getInstance(context)
+        db.importedLyricsDao().upsertImportedLyrics(
             ImportedLyricsEntity(
                 trackId = track.id,
                 lyricsContent = rawLyrics,
                 isSynced = parsed.isSynced,
             )
         )
+        runCatching {
+            val existingOverride = db.trackOverrideDao().getOverride(track.id)
+            if (existingOverride != null && !existingOverride.lyrics.isNullOrBlank()) {
+                db.trackOverrideDao().upsertOverride(existingOverride.copy(lyrics = rawLyrics))
+            }
+        }
         parsed
     }
 

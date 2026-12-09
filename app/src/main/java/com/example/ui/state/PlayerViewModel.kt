@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.content.ComponentName
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
@@ -28,6 +29,7 @@ import com.example.data.LyricsLoader
 import com.example.data.MediaStoreScanner
 import com.example.data.PlaylistEntity
 import com.example.data.PlaylistTrackCrossRef
+import com.example.data.TrackOverrideEntity
 import com.example.data.TrackPlaybackStatsEntity
 import com.example.playback.AudioEffectsManager
 import com.example.playback.AudioSpecReader
@@ -78,6 +80,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var statsMap: Map<Long, TrackPlaybackStatsEntity> = emptyMap()
     private var rawPlaylists: List<PlaylistEntity> = emptyList()
     private var rawPlaylistRefs: List<PlaylistTrackCrossRef> = emptyList()
+    private var trackOverridesMap: Map<Long, TrackOverrideEntity> = emptyMap()
 
     private var activeTrackMetadataJob: Job? = null
     private var positionTickerJob: Job? = null
@@ -191,6 +194,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 repository.trackLyricOffsets,
                 PlaybackService.runtimeInfo,
                 repository.hiddenTrackIds,
+                repository.trackOverrides,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 PreferencesBundle(
@@ -204,6 +208,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     lyricOffsets = values[7] as Map<Long, Long>,
                     runtimeInfo = values[8] as PlaybackRuntimeInfo,
                     hiddenTracks = values[9] as Set<Long>,
+                    trackOverrides = values[10] as Map<Long, TrackOverrideEntity>,
                 )
             }.collect { bundle ->
                 val newExcludedSet = bundle.excluded.map {
@@ -219,18 +224,38 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 statsMap = bundle.stats.associateBy { it.trackId }
                 rawPlaylists = bundle.playlists
                 rawPlaylistRefs = bundle.playlistRefs
+                trackOverridesMap = bundle.trackOverrides
+
+                if (allScannedTracks.isNotEmpty() && bundle.trackOverrides.isNotEmpty()) {
+                    allScannedTracks = allScannedTracks.map { track ->
+                        MediaStoreScanner.applyTrackOverride(track, bundle.trackOverrides[track.id])
+                    }
+                }
 
                 _uiState.update { state ->
-                    val visibleTracks = if (allScannedTracks.isEmpty()) {
-                        state.tracks.filterNot {
-                            it.id in bundle.hiddenTracks ||
-                                MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                    val sourceTracks = if (allScannedTracks.isEmpty()) {
+                        state.tracks.map { track ->
+                            MediaStoreScanner.applyTrackOverride(track, bundle.trackOverrides[track.id])
                         }
                     } else {
-                        allScannedTracks.filterNot {
-                            it.id in bundle.hiddenTracks ||
-                                MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
-                        }
+                        allScannedTracks
+                    }
+                    val visibleTracks = sourceTracks.filterNot {
+                        it.id in bundle.hiddenTracks ||
+                            MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                    }
+                    val updatedQueue = state.queue.map { track ->
+                        MediaStoreScanner.applyTrackOverride(track, bundle.trackOverrides[track.id])
+                    }
+                    val updatedCurrentTrack = state.currentTrack?.let { current ->
+                        MediaStoreScanner.applyTrackOverride(current, bundle.trackOverrides[current.id])
+                    }
+                    val updatedTransition = state.trackTransitionState?.let { ts ->
+                        val overridden = MediaStoreScanner.applyTrackOverride(
+                            ts.track,
+                            bundle.trackOverrides[ts.track.id],
+                        )
+                        if (overridden != ts.track) ts.copy(track = overridden) else ts
                     }
                     val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
                     val deviceFolders = if (allDeviceFoldersCache.isNotEmpty()) {
@@ -244,7 +269,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         statsById = statsMap,
                         favoriteTrackIds = bundle.favorites,
                     )
-                    val activeTrackId = state.currentTrack?.id
+                    val activeTrackId = updatedCurrentTrack?.id
                     val activeOffset = if (activeTrackId != null) {
                         bundle.lyricOffsets[activeTrackId] ?: 0L
                     } else {
@@ -261,6 +286,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             playlists = resolvedPlaylists,
                             eqState = bundle.eq,
                             tracks = visibleTracks,
+                            queue = updatedQueue,
+                            currentTrack = updatedCurrentTrack,
+                            trackTransitionState = updatedTransition,
                             folders = visibleFolders,
                             homeStats = homeStats,
                             replayGainEnabled = bundle.settings.replayGainEnabled,
@@ -683,11 +711,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onTrackMetadataUpdated(trackId: Long, edited: EditableTrackMetadata) {
+        val customArtworkUri = edited.customCoverUri
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { Uri.parse(it) }
+
         fun AudioTrack.withEditedMetadata(): AudioTrack = if (id == trackId) {
             copy(
                 title = edited.title,
                 artist = edited.artist,
                 album = edited.album,
+                artworkUri = customArtworkUri ?: artworkUri,
             )
         } else {
             this
@@ -703,6 +737,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             if (updatedCurrent?.id == trackId) {
                 updatedActiveTrack = updatedCurrent
             }
+            val updatedTransition = state.trackTransitionState?.let { ts ->
+                if (ts.track.id == trackId && updatedCurrent != null) {
+                    ts.copy(track = updatedCurrent)
+                } else {
+                    ts
+                }
+            }
             val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, updatedTracks)
             val homeStats = buildHomeStats(
                 tracks = updatedTracks,
@@ -714,6 +755,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     tracks = updatedTracks,
                     queue = updatedQueue,
                     currentTrack = updatedCurrent,
+                    trackTransitionState = updatedTransition,
                     playlists = resolvedPlaylists,
                     homeStats = homeStats,
                 )
@@ -722,12 +764,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         val controller = mediaController
         if (controller != null) {
-            val currentIdx = controller.currentMediaItemIndex
             val activeFromQueue = _uiState.value.queue.firstOrNull { it.id == trackId }
                 ?: allScannedTracks.firstOrNull { it.id == trackId }
             if (activeFromQueue != null) {
                 for (i in 0 until controller.mediaItemCount) {
-                    if (i != currentIdx && controller.getMediaItemAt(i).mediaId.toLongOrNull() == trackId) {
+                    if (controller.getMediaItemAt(i).mediaId.toLongOrNull() == trackId) {
                         controller.replaceMediaItem(i, activeFromQueue.toMediaItem())
                     }
                 }
@@ -1470,5 +1511,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val lyricOffsets: Map<Long, Long>,
         val runtimeInfo: PlaybackRuntimeInfo,
         val hiddenTracks: Set<Long>,
+        val trackOverrides: Map<Long, TrackOverrideEntity>,
     )
 }

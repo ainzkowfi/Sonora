@@ -248,6 +248,9 @@ class PlaybackService : MediaSessionService() {
                 mediaItem != null &&
                 mediaItem.mediaId.toLongOrNull() == activeStatsTrackId
             ) {
+                if (mediaItem.mediaMetadata.artworkData == null) {
+                    updateActiveTrackVinylArtwork(mediaItem)
+                }
                 updateNotificationMediaButtons()
                 return
             }

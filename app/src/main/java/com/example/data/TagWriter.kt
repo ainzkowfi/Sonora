@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
@@ -18,7 +19,7 @@ import org.jaudiotagger.audio.exceptions.CannotWriteException
 import org.jaudiotagger.tag.FieldKey
 import org.jaudiotagger.tag.Tag
 import org.jaudiotagger.tag.TagOptionSingleton
-import org.jaudiotagger.tag.images.StandardArtwork
+import org.jaudiotagger.tag.images.AndroidArtwork
 import java.io.File
 import java.io.InputStream
 import java.util.Locale
@@ -51,6 +52,7 @@ data class EditableTrackMetadata(
     val embeddedLyrics: String,
     val year: String = "",
     val newArtworkBytes: ByteArray? = null,
+    val customCoverUri: String? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -63,6 +65,7 @@ data class EditableTrackMetadata(
         if (genre != other.genre) return false
         if (embeddedLyrics != other.embeddedLyrics) return false
         if (year != other.year) return false
+        if (customCoverUri != other.customCoverUri) return false
         if (newArtworkBytes != null) {
             if (other.newArtworkBytes == null) return false
             if (!newArtworkBytes.contentEquals(other.newArtworkBytes)) return false
@@ -81,6 +84,7 @@ data class EditableTrackMetadata(
         result = 31 * result + genre.hashCode()
         result = 31 * result + embeddedLyrics.hashCode()
         result = 31 * result + year.hashCode()
+        result = 31 * result + (customCoverUri?.hashCode() ?: 0)
         result = 31 * result + (newArtworkBytes?.contentHashCode() ?: 0)
         return result
     }
@@ -95,6 +99,7 @@ sealed interface TagWriteResult {
 object TagWriter {
 
     private const val PICTURE_TYPE_FRONT_COVER = 3
+    private const val CUSTOM_COVERS_DIR = "custom_covers"
 
     init {
         runCatching {
@@ -197,7 +202,7 @@ object TagWriter {
 
         if (embeddedLyrics.isBlank()) {
             val loadedLyrics = LyricsLoader.loadLyrics(context, track)
-            if (loadedLyrics != null && loadedLyrics.sourceLabel == "Embedded") {
+            if (loadedLyrics != null && (loadedLyrics.sourceLabel == "Embedded" || loadedLyrics.sourceLabel == "Override")) {
                 embeddedLyrics = loadedLyrics.lines.joinToString("\n") { line ->
                     val ts = line.timestampMs
                     if (ts != null && loadedLyrics.isSynced) {
@@ -211,6 +216,21 @@ object TagWriter {
                     }
                 }
             }
+        }
+
+        // Merge local Room overrides on top so edited metadata & repairs persist seamlessly
+        val override = runCatching {
+            AppDatabase.getInstance(context).trackOverrideDao().getOverride(track.id)
+        }.getOrNull()
+        if (override != null) {
+            override.title?.takeIf { it.isNotBlank() }?.let { title = it }
+            override.artist?.takeIf { it.isNotBlank() }?.let { artist = it }
+            override.album?.takeIf { it.isNotBlank() }?.let { album = it }
+            override.albumArtist?.takeIf { it.isNotBlank() }?.let { albumArtist = it }
+            override.genre?.takeIf { it.isNotBlank() }?.let { genre = it }
+            override.year?.takeIf { it.isNotBlank() }?.let { year = it }
+            override.trackNumber?.takeIf { it.isNotBlank() }?.let { trackNumber = it }
+            override.lyrics?.takeIf { it.isNotBlank() }?.let { embeddedLyrics = it }
         }
 
         val gainDb = MediaStoreScanner.readReplayGainTrackDb(context, track.contentUri)
@@ -251,14 +271,15 @@ object TagWriter {
 
         try {
             if (!copySourceToFile(context, track, directFile, tempFile) || !tempFile.exists()) {
-                return@withContext TagWriteResult.Error("Unable to read audio file for tag editing.")
+                val persisted = saveTrackOverrideToRoom(context, track, resolvedPayload, newArtworkBytes)
+                return@withContext TagWriteResult.Success(persisted)
             }
 
             val tagResult = applyTagsToFileResult(tempFile, detectedExt, resolvedPayload, newArtworkBytes)
-            tagResult.onFailure { err ->
-                return@withContext TagWriteResult.Error(
-                    err.message ?: "This audio container does not support embedded tag writing."
-                )
+            if (tagResult.isFailure) {
+                // Fragmented M4A/MP4, WAV, or unsupported container: fall back cleanly to Room override + internal cover
+                val persisted = saveTrackOverrideToRoom(context, track, resolvedPayload, newArtworkBytes)
+                return@withContext TagWriteResult.Success(persisted)
             }
 
             if (directFile.exists() && directFile.canWrite()) {
@@ -267,7 +288,8 @@ object TagWriter {
                     scanEditedFile(context, directFile.absolutePath)
                 }
                 if (directWrite.isSuccess) {
-                    return@withContext TagWriteResult.Success(resolvedPayload)
+                    val persisted = saveTrackOverrideToRoom(context, track, resolvedPayload, newArtworkBytes)
+                    return@withContext TagWriteResult.Success(persisted)
                 }
             }
 
@@ -278,10 +300,10 @@ object TagWriter {
                 }
             }
             if (streamWrite.isSuccess) {
-                return@withContext TagWriteResult.Success(resolvedPayload)
+                val persisted = saveTrackOverrideToRoom(context, track, resolvedPayload, newArtworkBytes)
+                return@withContext TagWriteResult.Success(persisted)
             }
 
-            val writeError = streamWrite.exceptionOrNull()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val pendingIntent = runCatching {
                     MediaStore.createWriteRequest(
@@ -294,9 +316,9 @@ object TagWriter {
                 }
             }
 
-            TagWriteResult.Error(
-                writeError?.message ?: "Write permission denied for this audio file."
-            )
+            // Fallback to Room override + internal cover if external storage stream cannot be opened
+            val persisted = saveTrackOverrideToRoom(context, track, resolvedPayload, newArtworkBytes)
+            TagWriteResult.Success(persisted)
         } finally {
             runCatching { tempFile.delete() }
         }
@@ -320,42 +342,86 @@ object TagWriter {
         val tempFile = File(context.cacheDir, "tag_temp_${track.id}_${System.currentTimeMillis()}.$detectedExt")
 
         try {
-            if (!copySourceToFile(context, track, directFile, tempFile) || !tempFile.exists()) {
-                return@withContext TagWriteResult.Error("Unable to open audio file stream for editing.")
-            }
+            if (copySourceToFile(context, track, directFile, tempFile) && tempFile.exists()) {
+                val tagResult = applyTagsToFileResult(tempFile, detectedExt, resolvedPayload, newArtworkBytes)
+                if (tagResult.isSuccess) {
+                    val directWritten = directFile.exists() && directFile.canWrite() && runCatching {
+                        writeTempBackToDirectFile(tempFile, directFile)
+                        scanEditedFile(context, directFile.absolutePath)
+                    }.isSuccess
 
-            val tagResult = applyTagsToFileResult(tempFile, detectedExt, resolvedPayload, newArtworkBytes)
-            tagResult.onFailure { err ->
-                return@withContext TagWriteResult.Error(
-                    err.message ?: "This audio container does not support embedded tag writing."
-                )
-            }
-
-            if (directFile.exists() && directFile.canWrite()) {
-                val directSuccess = runCatching {
-                    writeTempBackToDirectFile(tempFile, directFile)
-                    scanEditedFile(context, directFile.absolutePath)
-                }
-                if (directSuccess.isSuccess) {
-                    return@withContext TagWriteResult.Success(resolvedPayload)
+                    if (!directWritten) {
+                        runCatching {
+                            writeTempBackToContentUri(context, tempFile, track)
+                            if (fullPath.isNotBlank()) {
+                                scanEditedFile(context, fullPath)
+                            }
+                        }
+                    }
                 }
             }
 
-            val streamResult = runCatching {
-                writeTempBackToContentUri(context, tempFile, track)
-                if (fullPath.isNotBlank()) {
-                    scanEditedFile(context, fullPath)
-                }
-            }
-            streamResult.fold(
-                onSuccess = { TagWriteResult.Success(resolvedPayload) },
-                onFailure = { t ->
-                    TagWriteResult.Error(t.message ?: "Failed to commit updated audio tags.")
-                }
-            )
+            val persisted = saveTrackOverrideToRoom(context, track, resolvedPayload, newArtworkBytes)
+            TagWriteResult.Success(persisted)
         } finally {
             runCatching { tempFile.delete() }
         }
+    }
+
+    private suspend fun saveTrackOverrideToRoom(
+        context: Context,
+        track: AudioTrack,
+        edited: EditableTrackMetadata,
+        newArtworkBytes: ByteArray?,
+    ): EditableTrackMetadata {
+        val dao = AppDatabase.getInstance(context).trackOverrideDao()
+        val existing = runCatching { dao.getOverride(track.id) }.getOrNull()
+
+        val resolvedCoverUri = if (newArtworkBytes != null && newArtworkBytes.isNotEmpty()) {
+            persistCustomCoverToInternalStorage(context, track.id, newArtworkBytes)
+                ?: edited.customCoverUri
+                ?: existing?.customCoverUri
+        } else {
+            edited.customCoverUri ?: existing?.customCoverUri
+        }
+
+        val entity = TrackOverrideEntity(
+            trackId = track.id,
+            title = edited.title.trim().takeIf { it.isNotEmpty() },
+            artist = edited.artist.trim().takeIf { it.isNotEmpty() },
+            album = edited.album.trim().takeIf { it.isNotEmpty() },
+            albumArtist = edited.albumArtist.trim().takeIf { it.isNotEmpty() },
+            genre = edited.genre.trim().takeIf { it.isNotEmpty() },
+            year = edited.year.trim().takeIf { it.isNotEmpty() },
+            trackNumber = edited.trackNumber.trim().takeIf { it.isNotEmpty() },
+            lyrics = edited.embeddedLyrics.trim().takeIf { it.isNotEmpty() },
+            customCoverUri = resolvedCoverUri,
+        )
+        dao.upsertOverride(entity)
+        return edited.copy(customCoverUri = resolvedCoverUri)
+    }
+
+    private fun persistCustomCoverToInternalStorage(
+        context: Context,
+        trackId: Long,
+        artworkBytes: ByteArray,
+    ): String? {
+        return runCatching {
+            val coversDir = File(context.filesDir, CUSTOM_COVERS_DIR)
+            if (!coversDir.exists()) {
+                coversDir.mkdirs()
+            }
+            val coverFile = File(coversDir, "$trackId.jpg")
+            coverFile.outputStream().use { out ->
+                out.write(artworkBytes)
+                out.flush()
+            }
+            Uri.fromFile(coverFile)
+                .buildUpon()
+                .appendQueryParameter("v", System.currentTimeMillis().toString())
+                .build()
+                .toString()
+        }.getOrNull()
     }
 
     private fun detectTrueContainerExtension(
@@ -563,20 +629,23 @@ object TagWriter {
         } catch (e: CannotReadException) {
             Result.failure(
                 IllegalStateException(
-                    "This ${detectedExt.uppercase(Locale.US)} container could not be parsed for tag editing."
+                    "This ${detectedExt.uppercase(Locale.US)} container could not be parsed for tag editing.",
+                    e,
                 )
             )
         } catch (e: CannotWriteException) {
             Result.failure(
                 IllegalStateException(
-                    "This ${detectedExt.uppercase(Locale.US)} container does not support writing embedded tags."
+                    "This ${detectedExt.uppercase(Locale.US)} container does not support writing embedded tags.",
+                    e,
                 )
             )
         } catch (t: Throwable) {
             Result.failure(
                 IllegalStateException(
                     t.message?.takeIf { it.isNotBlank() }
-                        ?: "This ${detectedExt.uppercase(Locale.US)} file does not support embedded tag editing."
+                        ?: "This ${detectedExt.uppercase(Locale.US)} file does not support embedded tag editing.",
+                    t,
                 )
             )
         }
@@ -586,11 +655,11 @@ object TagWriter {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(artworkBytes, 0, artworkBytes.size, bounds)
 
-        val artwork = StandardArtwork().apply {
+        val artwork = AndroidArtwork().apply {
             binaryData = artworkBytes
             mimeType = detectArtworkMimeType(artworkBytes)
+            description = "Front Cover"
             pictureType = PICTURE_TYPE_FRONT_COVER
-            description = ""
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
                 width = bounds.outWidth
                 height = bounds.outHeight

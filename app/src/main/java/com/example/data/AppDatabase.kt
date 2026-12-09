@@ -133,6 +133,21 @@ data class ImportedLyricsEntity(
     val importedAtMs: Long = System.currentTimeMillis(),
 )
 
+@Immutable
+@Entity(tableName = "track_overrides")
+data class TrackOverrideEntity(
+    @PrimaryKey val trackId: Long,
+    val title: String?,
+    val artist: String?,
+    val album: String?,
+    val albumArtist: String?,
+    val genre: String?,
+    val year: String?,
+    val trackNumber: String?,
+    val lyrics: String?,
+    val customCoverUri: String?,
+)
+
 @Dao
 interface FavoriteDao {
     @Query("SELECT trackId FROM favorite_tracks ORDER BY addedAtMs DESC")
@@ -394,6 +409,21 @@ interface ImportedLyricsDao {
     suspend fun deleteImportedLyrics(trackId: Long)
 }
 
+@Dao
+interface TrackOverrideDao {
+    @Query("SELECT * FROM track_overrides")
+    fun getAllOverridesFlow(): Flow<List<TrackOverrideEntity>>
+
+    @Query("SELECT * FROM track_overrides")
+    suspend fun getAllOverrides(): List<TrackOverrideEntity>
+
+    @Query("SELECT * FROM track_overrides WHERE trackId = :trackId LIMIT 1")
+    suspend fun getOverride(trackId: Long): TrackOverrideEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOverride(entity: TrackOverrideEntity)
+}
+
 @Database(
     entities = [
         FavoriteTrackEntity::class,
@@ -407,8 +437,9 @@ interface ImportedLyricsDao {
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
         ImportedLyricsEntity::class,
+        TrackOverrideEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -422,6 +453,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun appSettingsDao(): AppSettingsDao
     abstract fun trackLyricOffsetDao(): TrackLyricOffsetDao
     abstract fun importedLyricsDao(): ImportedLyricsDao
+    abstract fun trackOverrideDao(): TrackOverrideDao
 
     companion object {
         @Volatile
@@ -597,6 +629,28 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_overrides` (
+                        `trackId` INTEGER NOT NULL,
+                        `title` TEXT,
+                        `artist` TEXT,
+                        `album` TEXT,
+                        `albumArtist` TEXT,
+                        `genre` TEXT,
+                        `year` TEXT,
+                        `trackNumber` TEXT,
+                        `lyrics` TEXT,
+                        `customCoverUri` TEXT,
+                        PRIMARY KEY(`trackId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -614,6 +668,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
+                        MIGRATION_10_11,
                     )
                     .build()
                     .also { instance = it }
@@ -633,6 +688,12 @@ class LibraryPreferencesRepository(database: AppDatabase) {
     private val appSettingsDao = database.appSettingsDao()
     private val trackLyricOffsetDao = database.trackLyricOffsetDao()
     private val importedLyricsDao = database.importedLyricsDao()
+    private val trackOverrideDao = database.trackOverrideDao()
+
+    val trackOverrides: Flow<Map<Long, TrackOverrideEntity>> =
+        trackOverrideDao.getAllOverridesFlow().map { list ->
+            list.associateBy { it.trackId }
+        }
 
     val favoriteTrackIds: Flow<Set<Long>> =
         favoriteDao.observeFavoriteTrackIds().map { it.toSet() }
@@ -829,5 +890,17 @@ class LibraryPreferencesRepository(database: AppDatabase) {
 
     suspend fun deleteImportedLyrics(trackId: Long) {
         importedLyricsDao.deleteImportedLyrics(trackId)
+    }
+
+    suspend fun getAllTrackOverrides(): List<TrackOverrideEntity> {
+        return trackOverrideDao.getAllOverrides()
+    }
+
+    suspend fun getTrackOverride(trackId: Long): TrackOverrideEntity? {
+        return trackOverrideDao.getOverride(trackId)
+    }
+
+    suspend fun upsertTrackOverride(entity: TrackOverrideEntity) {
+        trackOverrideDao.upsertOverride(entity)
     }
 }
