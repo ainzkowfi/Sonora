@@ -128,6 +128,7 @@ import androidx.compose.ui.util.lerp as lerpFloat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
+import com.example.data.LyricsContent
 import com.example.playback.AudioSpec
 import com.example.playback.SleepTimerOption
 import com.example.ui.state.AppTab
@@ -287,13 +288,13 @@ fun MorphingPlayerSheet(
         val topHandleBottomY = statusTopPadding + 8.dp + 4.dp
         val heroTopY = topHandleBottomY + 32.dp
         val bottomNavSafePad = navBottomPadding + 16.dp
-        val lowerStackHeight = 240.dp // 16dp + 40dp scrubber + 32dp + 72dp transport + 32dp + 48dp utilities
+        val lowerStackHeight = 276.dp // 16dp + 20dp lyric + 16dp + 40dp scrubber + 32dp + 72dp transport + 32dp + 48dp utilities
         val expandedTitleRowHeight = 52.dp
         val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - expandedTitleRowHeight)
             .coerceAtLeast(heroTopY + 160.dp + 32.dp)
 
         val availableHeroVertical = (expandedTitleY - heroTopY - 32.dp).coerceAtLeast(160.dp)
-        val heroTargetSize = minOf(216.dp, totalWidth - 48.dp, availableHeroVertical)
+        val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
         val heroTargetX = (totalWidth - heroTargetSize) / 2f
         val heroTargetY = heroTopY + ((availableHeroVertical - heroTargetSize) / 2f).coerceAtLeast(0.dp)
 
@@ -304,7 +305,7 @@ fun MorphingPlayerSheet(
         val expandedCoverSize = lerp(heroTargetSize, lyricsCoverSize, lyricsFraction)
         val expandedCoverX = lerp(heroTargetX, lyricsCoverX, lyricsFraction)
         val expandedCoverY = lerp(heroTargetY, lyricsCoverY, lyricsFraction)
-        val expandedCoverRadius = lerp(16.dp, 8.dp, lyricsFraction)
+        val expandedCoverRadius = lerp(14.dp, 8.dp, lyricsFraction)
 
         // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics)
         val miniCoverSize = 48.dp
@@ -315,18 +316,18 @@ fun MorphingPlayerSheet(
         val coverY = lerp(miniCoverY, expandedCoverY, progress)
         val coverCornerRadius = lerp(8.dp, expandedCoverRadius, progress)
 
-        // Animated Sliding & Spinning Vinyl Record (33 1/3 RPM = 200°/s)
+        // Animated Sliding & Spinning Vinyl Record (33 1/3 RPM = 200°/s, ~20% right crescent peek)
         val isVinylDeployed = state.isPlaying && progress > 0.6f && !state.isLyricsExpanded
         val vinylSlideSpring = remember {
             spring<Dp>(dampingRatio = 0.85f, stiffness = 140f)
         }
         val rawCoverSlideDp by animateDpAsState(
-            targetValue = if (isVinylDeployed) (-46).dp else 0.dp,
+            targetValue = if (isVinylDeployed) (-20).dp else 0.dp,
             animationSpec = vinylSlideSpring,
             label = "cover_vinyl_slide_x",
         )
         val rawVinylSlideDp by animateDpAsState(
-            targetValue = if (isVinylDeployed) 54.dp else 0.dp,
+            targetValue = if (isVinylDeployed) 26.dp else 0.dp,
             animationSpec = vinylSlideSpring,
             label = "vinyl_disc_slide_x",
         )
@@ -636,6 +637,22 @@ fun MorphingPlayerSheet(
                                 )
                             }
                             Spacer(modifier = Modifier.height(16.dp))
+                            InlineActiveLyricPreview(
+                                trackId = activeTrack.id,
+                                lyrics = state.lyrics,
+                                isLoading = state.isLoadingLyrics,
+                                isPlaying = state.isPlaying,
+                                positionProvider = positionProvider,
+                                lyricOffsetMs = state.activeLyricOffsetMs,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    callbacks.onToggleLyrics()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(20.dp),
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
                         }
 
                         // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with 8.dp timestamp gap
@@ -876,12 +893,18 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 3.5: Spinning Vinyl Record Disc emerging behind Cover Art when playing
-            if (vinylActiveScale > 0.01f) {
-                val vinylSize = coverSize * (204f / 216f)
-                val centerLabelSize = vinylSize * (76f / 204f)
-                val vinylX = coverX + swipeDeltaDp + vinylDiscOffsetX + (coverSize - vinylSize) / 2f
-                val vinylY = coverY + (coverSize - vinylSize) / 2f
+            // Layer 3.5: Spinning Vinyl Record Disc (94% size, ~20% right crescent peek when playing)
+            val isVinylVisible = vinylActiveScale > 0.01f && (
+                isVinylDeployed ||
+                    abs(rawVinylSlideDp.value) > 0.4f ||
+                    abs(rawCoverSlideDp.value) > 0.4f ||
+                    vinylAngularVelDegPerSec > 0.5f
+                )
+            if (isVinylVisible) {
+                val vinylSize = coverSize * 0.94f
+                val centerLabelSize = vinylSize * 0.37f
+                val vinylBaseX = coverX + swipeDeltaDp + (coverSize - vinylSize) / 2f
+                val vinylBaseY = coverY + (coverSize - vinylSize) / 2f
                 VinylRecordDisc(
                     track = activeTrack,
                     discSize = vinylSize,
@@ -889,7 +912,10 @@ fun MorphingPlayerSheet(
                     rotationDeg = vinylRotationDeg,
                     alpha = vinylActiveScale,
                     modifier = Modifier
-                        .offset(x = vinylX, y = vinylY)
+                        .offset(x = vinylBaseX, y = vinylBaseY)
+                        .graphicsLayer {
+                            translationX = with(density) { vinylDiscOffsetX.toPx() }
+                        }
                         .testTag("hero_vinyl_disc"),
                 )
             }
@@ -904,7 +930,10 @@ fun MorphingPlayerSheet(
 
             Box(
                 modifier = Modifier
-                    .offset(x = coverX + coverVinylOffsetX + swipeDeltaDp, y = coverY)
+                    .offset(x = coverX + swipeDeltaDp, y = coverY)
+                    .graphicsLayer {
+                        translationX = with(density) { coverVinylOffsetX.toPx() }
+                    }
                     .size(coverSize)
                     .then(
                         if (progress > 0.25f && !state.isLyricsExpanded) {
@@ -1237,6 +1266,77 @@ private fun MorphingPlayPauseIcon(
 
         drawPath(path = leftPath, color = color)
         drawPath(path = rightPath, color = color)
+    }
+}
+
+@Composable
+private fun InlineActiveLyricPreview(
+    trackId: Long,
+    lyrics: LyricsContent?,
+    isLoading: Boolean,
+    isPlaying: Boolean,
+    positionProvider: () -> Long,
+    lyricOffsetMs: Long,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var framePositionMs by remember(trackId) { mutableLongStateOf(positionProvider()) }
+
+    LaunchedEffect(trackId, lyrics, isPlaying) {
+        framePositionMs = positionProvider()
+        if (lyrics == null || !lyrics.isSynced || !isPlaying) return@LaunchedEffect
+        while (true) {
+            withFrameNanos {
+                framePositionMs = positionProvider()
+            }
+        }
+    }
+
+    val previewText = when {
+        isLoading -> "Loading lyrics..."
+        lyrics == null || lyrics.lines.isEmpty() -> "No lyrics available"
+        !lyrics.isSynced -> lyrics.lines.firstOrNull { it.text.isNotBlank() }?.text ?: "No lyrics available"
+        else -> {
+            val effectivePosMs = (framePositionMs + lyricOffsetMs).coerceAtLeast(0L)
+            var activeText: String? = null
+            for (line in lyrics.lines) {
+                val ts = line.timestampMs ?: continue
+                if (ts <= effectivePosMs) {
+                    if (line.text.isNotBlank()) activeText = line.text
+                } else {
+                    break
+                }
+            }
+            activeText
+                ?: lyrics.lines.firstOrNull { it.text.isNotBlank() }?.text
+                ?: "No lyrics available"
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .tactilePress(onClick = onClick)
+            .testTag("inline_active_lyric_preview"),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        AnimatedContent(
+            targetState = previewText,
+            transitionSpec = {
+                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+            },
+            label = "inline_lyric_preview_crossfade",
+        ) { line ->
+            Text(
+                text = line,
+                color = Color.White.copy(alpha = 0.70f),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
