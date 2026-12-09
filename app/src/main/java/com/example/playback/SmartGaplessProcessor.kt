@@ -2,7 +2,6 @@ package com.example.playback
 
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
-import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
@@ -82,6 +81,9 @@ class SmartGaplessProcessor(
     private var skippedLeadingMs: Float = 0f
     private var trailingSilenceMs: Float = 0f
     private var hasTriggeredTrailingSkip: Boolean = false
+    private var hasProcessedNonSilenceInTrack: Boolean = false
+    @Volatile
+    private var awaitingEpochFromEndOfStream: Boolean = false
 
     // Pre-allocated zero-GC 512-sample FFT workspace for 24-band spectrum analysis
     private val pcmRing = FloatArray(FFT_SIZE)
@@ -117,12 +119,12 @@ class SmartGaplessProcessor(
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         if (inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount !in 1..2) {
-            throw UnhandledAudioFormatException(inputAudioFormat)
+            return AudioFormat.NOT_SET
         }
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
             inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT
         ) {
-            throw UnhandledAudioFormatException(inputAudioFormat)
+            return AudioFormat.NOT_SET
         }
 
         sampleRateHz = inputAudioFormat.sampleRate
@@ -182,8 +184,10 @@ class SmartGaplessProcessor(
             return
         }
 
-        // 2. Inspect trailing silence near end of track
-        val shouldMonitorTrailing = isNearTrackEndProvider() && !hasTriggeredTrailingSkip
+        // 2. Inspect trailing silence near end of track only after active audio was emitted
+        val shouldMonitorTrailing = hasProcessedNonSilenceInTrack &&
+            isNearTrackEndProvider() &&
+            !hasTriggeredTrailingSkip
         if (shouldMonitorTrailing) {
             val emitFrames = bytesToEmit / frameBytes
             if (emitFrames > 0) {
@@ -201,6 +205,12 @@ class SmartGaplessProcessor(
             }
         } else {
             trailingSilenceMs = 0f
+            if (!inLeadingSilence && !hasProcessedNonSilenceInTrack) {
+                val emitFrames = bytesToEmit / frameBytes
+                if (emitFrames > 0 && computeWindowRms(inputBuffer, inputBuffer.position(), emitFrames) >= SILENCE_RMS_THRESHOLD) {
+                    hasProcessedNonSilenceInTrack = true
+                }
+            }
         }
 
         // 3. Extract 24-band PCM spectrum before handing bytes to output buffer
@@ -212,10 +222,12 @@ class SmartGaplessProcessor(
     }
 
     override fun onQueueEndOfStream() {
+        awaitingEpochFromEndOfStream = true
         trailingSilenceMs = 0f
         hasTriggeredTrailingSkip = false
         inLeadingSilence = true
         skippedLeadingMs = 0f
+        hasProcessedNonSilenceInTrack = false
         super.onQueueEndOfStream()
     }
 
@@ -224,6 +236,7 @@ class SmartGaplessProcessor(
     }
 
     override fun onFlush() {
+        awaitingEpochFromEndOfStream = false
         trailingSilenceMs = 0f
         hasTriggeredTrailingSkip = false
         pcmRing.fill(0f)
@@ -234,10 +247,12 @@ class SmartGaplessProcessor(
     override fun onReset() {
         lastSeenTrackEpoch = -1L
         lastSeenSeekEpoch = -1L
+        awaitingEpochFromEndOfStream = false
         inLeadingSilence = true
         skippedLeadingMs = 0f
         trailingSilenceMs = 0f
         hasTriggeredTrailingSkip = false
+        hasProcessedNonSilenceInTrack = false
         pcmRing.fill(0f)
         pcmRingIndex = 0
         smoothedBands.fill(0f)
@@ -249,10 +264,15 @@ class SmartGaplessProcessor(
         if (currentTrackEpoch != lastSeenTrackEpoch) {
             lastSeenTrackEpoch = currentTrackEpoch
             lastSeenSeekEpoch = seekEpochProvider()
-            inLeadingSilence = true
-            skippedLeadingMs = 0f
-            trailingSilenceMs = 0f
-            hasTriggeredTrailingSkip = false
+            if (awaitingEpochFromEndOfStream) {
+                awaitingEpochFromEndOfStream = false
+            } else {
+                inLeadingSilence = true
+                skippedLeadingMs = 0f
+                trailingSilenceMs = 0f
+                hasTriggeredTrailingSkip = false
+                hasProcessedNonSilenceInTrack = false
+            }
             return
         }
 
@@ -263,6 +283,7 @@ class SmartGaplessProcessor(
             skippedLeadingMs = 0f
             trailingSilenceMs = 0f
             hasTriggeredTrailingSkip = false
+            hasProcessedNonSilenceInTrack = true
         }
     }
 
@@ -359,7 +380,8 @@ class SmartGaplessProcessor(
             halfSize = step
         }
 
-        // Aggregate into 24 log-spaced perceptual bands with fast attack / graceful decay
+        // Aggregate into 24 log-spaced perceptual bands with wide dynamic headroom & soft-knee ceiling
+        val coherentFullScaleMag = FFT_SIZE * 0.25f
         for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
             val bStart = bandBinStart[b]
             val bEnd = bandBinEnd[b]
@@ -375,17 +397,23 @@ class SmartGaplessProcessor(
                 count++
             }
             val avgMag = if (count > 0) sumMag / count.toFloat() else 0f
-            val combinedMag = peakMag * 0.65f + avgMag * 0.35f
-            val highFreqTilt = 1.0f + (b.toFloat() / VisualizerAudioTap.BAND_COUNT) * 1.15f
-            val normalizedMag = ((combinedMag * highFreqTilt) / (FFT_SIZE * 0.14f)).coerceAtLeast(1e-6f)
+            val combinedMag = peakMag * 0.50f + avgMag * 0.50f
+            val highFreqTilt = 1.0f + (b.toFloat() / VisualizerAudioTap.BAND_COUNT) * 0.45f
+            val normalizedMag = ((combinedMag * highFreqTilt) / coherentFullScaleMag).coerceAtLeast(1e-6f)
             val db = 20f * log10(normalizedMag)
-            val target = ((db + 46f) / 40f).coerceIn(0f, 1f).pow(1.18f)
+            val linear = ((db + 60f) / 58f).coerceIn(0f, 1f)
+            val curved = linear.pow(1.85f)
+            val target = if (curved > 0.75f) {
+                (0.75f + (curved - 0.75f) * 0.65f).coerceAtMost(0.96f)
+            } else {
+                curved
+            }
 
             val prev = smoothedBands[b]
             smoothedBands[b] = if (target > prev) {
-                prev + (target - prev) * 0.58f
+                prev + (target - prev) * 0.54f
             } else {
-                prev + (target - prev) * 0.24f
+                prev + (target - prev) * 0.22f
             }
         }
 

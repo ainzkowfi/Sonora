@@ -224,6 +224,10 @@ object MediaStoreScanner {
                             magic[2] == 'g'.code.toByte() && magic[3] == 'S'.code.toByte() ->
                             extractOggReplayGain(input)
 
+                        read >= 8 && magic[4] == 'f'.code.toByte() && magic[5] == 't'.code.toByte() &&
+                            magic[6] == 'y'.code.toByte() && magic[7] == 'p'.code.toByte() ->
+                            extractMp4ReplayGain(input)
+
                         else -> null
                     }
                     rawValue?.let { parseDbValue(it) }
@@ -318,6 +322,7 @@ object MediaStoreScanner {
         val tagHeader = ByteArray(10)
         if (input.readFullyBytes(tagHeader) < 10) return null
         val versionMajor = tagHeader[3].toInt() and 0xFF
+        val flags = tagHeader[5].toInt() and 0xFF
         val tagSize = ((tagHeader[6].toInt() and 0x7F) shl 21) or
             ((tagHeader[7].toInt() and 0x7F) shl 14) or
             ((tagHeader[8].toInt() and 0x7F) shl 7) or
@@ -327,6 +332,22 @@ object MediaStoreScanner {
         val tagData = ByteArray(minOf(tagSize, 524_288))
         val bytesRead = input.readFullyBytes(tagData)
         var pos = 0
+        if ((flags and 0x40) != 0 && bytesRead >= 4) {
+            val extSize = if (versionMajor == 4) {
+                ((tagData[0].toInt() and 0x7F) shl 21) or
+                    ((tagData[1].toInt() and 0x7F) shl 14) or
+                    ((tagData[2].toInt() and 0x7F) shl 7) or
+                    (tagData[3].toInt() and 0x7F)
+            } else {
+                4 + (((tagData[0].toInt() and 0xFF) shl 24) or
+                    ((tagData[1].toInt() and 0xFF) shl 16) or
+                    ((tagData[2].toInt() and 0xFF) shl 8) or
+                    (tagData[3].toInt() and 0xFF))
+            }
+            if (extSize in 4 until bytesRead) {
+                pos = extSize
+            }
+        }
         var albumGainFallback: String? = null
 
         while (pos + 10 <= bytesRead) {
@@ -398,8 +419,77 @@ object MediaStoreScanner {
         return if (desc.isNotEmpty() && value.isNotEmpty()) desc to value else null
     }
 
-    private fun findSubarrayBytes(haystack: ByteArray, limit: Int, needle: ByteArray, prefixByte: Byte? = null): Int {
-        outer@ for (i in 0..(limit - needle.size)) {
+    private fun extractMp4ReplayGain(input: InputStream): String? {
+        val header = ByteArray(8)
+        while (input.readFullyBytes(header) == 8) {
+            val size = ((header[0].toLong() and 0xFFL) shl 24) or
+                ((header[1].toLong() and 0xFFL) shl 16) or
+                ((header[2].toLong() and 0xFFL) shl 8) or
+                (header[3].toLong() and 0xFFL)
+            val atomName = String(header, 4, 4, StandardCharsets.ISO_8859_1)
+            if (size < 8L) break
+            val payloadSize = size - 8L
+            if (atomName == "moov" && payloadSize in 8L..4_194_304L) {
+                val moovData = ByteArray(payloadSize.toInt())
+                if (input.readFullyBytes(moovData) == moovData.size) {
+                    return scanMp4IlstReplayGain(moovData)
+                }
+                break
+            } else {
+                input.skipFullyBytes(payloadSize)
+            }
+        }
+        return null
+    }
+
+    private fun scanMp4IlstReplayGain(moovData: ByteArray): String? {
+        val marker = "replaygain_".toByteArray(StandardCharsets.US_ASCII)
+        var searchFrom = 0
+        var albumFallback: String? = null
+        while (searchFrom <= moovData.size - marker.size) {
+            val found = findSubarrayBytes(moovData, moovData.size, marker, startFrom = searchFrom)
+            if (found < 0) break
+            searchFrom = found + marker.size
+
+            val keyEnd = (found until minOf(moovData.size, found + 40)).firstOrNull {
+                val c = moovData[it].toInt().toChar()
+                !(c.isLetterOrDigit() || c == '_')
+            } ?: continue
+            val key = String(moovData, found, keyEnd - found, StandardCharsets.US_ASCII).uppercase()
+            if (key != "REPLAYGAIN_TRACK_GAIN" && key != "REPLAYGAIN_ALBUM_GAIN") continue
+
+            val dataAtom = "data".toByteArray(StandardCharsets.US_ASCII)
+            val dataIdx = findSubarrayBytes(
+                haystack = moovData,
+                limit = minOf(moovData.size, keyEnd + 16),
+                needle = dataAtom,
+                startFrom = keyEnd,
+            )
+            if (dataIdx >= 12) {
+                val atomLen = ((moovData[dataIdx - 4].toInt() and 0xFF) shl 24) or
+                    ((moovData[dataIdx - 3].toInt() and 0xFF) shl 16) or
+                    ((moovData[dataIdx - 2].toInt() and 0xFF) shl 8) or
+                    (moovData[dataIdx - 1].toInt() and 0xFF)
+                val valStart = dataIdx + 12
+                val valEnd = minOf(moovData.size, dataIdx - 4 + atomLen)
+                if (valEnd > valStart) {
+                    val value = String(moovData, valStart, valEnd - valStart, StandardCharsets.UTF_8).trim('\u0000', ' ')
+                    if (key == "REPLAYGAIN_TRACK_GAIN" && value.isNotEmpty()) return value
+                    if (key == "REPLAYGAIN_ALBUM_GAIN" && value.isNotEmpty()) albumFallback = value
+                }
+            }
+        }
+        return albumFallback
+    }
+
+    private fun findSubarrayBytes(
+        haystack: ByteArray,
+        limit: Int,
+        needle: ByteArray,
+        prefixByte: Byte? = null,
+        startFrom: Int = 0,
+    ): Int {
+        outer@ for (i in startFrom..(limit - needle.size)) {
             if (prefixByte != null && (i == 0 || haystack[i - 1] != prefixByte)) continue
             for (j in needle.indices) {
                 if (haystack[i + j] != needle[j]) continue@outer

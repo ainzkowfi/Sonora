@@ -2,6 +2,7 @@ package com.example.playback
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.net.Uri
@@ -57,23 +58,32 @@ data class EqState(
     val playbackSpeed: Float = 1.0f,
 )
 
-class AudioEffectsManager private constructor() {
+class AudioEffectsManager private constructor(appContext: Context) {
 
+    private val prefs: SharedPreferences =
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var equalizer: Equalizer? = null
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var postEqSupported: Boolean = false
+    private var savedBandLevelsMb: List<Short> = loadSavedBandLevels()
 
     private var toggleTransitionJob: Job? = null
     private var volumeDuckCallback: ((Float) -> Unit)? = null
     private var currentVolumeMultiplier: Float = 1.0f
 
-    private val _state = MutableStateFlow(EqState())
+    private val _state = MutableStateFlow(loadInitialEqState())
     val state: StateFlow<EqState> = _state.asStateFlow()
 
     @Volatile
-    private var liveFreeverbParams: FreeverbParams = FreeverbParams()
+    private var liveFreeverbParams: FreeverbParams = FreeverbParams(
+        directBypass = _state.value.directBypassEnabled,
+        wetMix = _state.value.reverbMix,
+        roomSize = _state.value.reverbRoomSize,
+        damping = _state.value.reverbDamping,
+        stereoWidth = _state.value.reverbStereoWidth,
+    )
 
     fun currentFreeverbParams(): FreeverbParams = liveFreeverbParams
 
@@ -179,6 +189,7 @@ class AudioEffectsManager private constructor() {
         val bands = (0 until bandCount).map { idx ->
             val shortIdx = idx.toShort()
             val savedLevel = prev.bands.getOrNull(idx)?.levelMb
+                ?: savedBandLevelsMb.getOrNull(idx)
             val desiredUiLevel = savedLevel?.coerceIn(minLevel, maxLevel)
                 ?: runCatching { eq?.getBandLevel(shortIdx) }.getOrNull()
                 ?: 0.toShort()
@@ -230,6 +241,7 @@ class AudioEffectsManager private constructor() {
             )
             _state.value = withHeadroom
             syncFreeverbParams(withHeadroom)
+            persistEqState(withHeadroom)
             withHeadroom
         }
 
@@ -308,7 +320,7 @@ class AudioEffectsManager private constructor() {
                 it.copy(
                     isEnabled = enabled,
                     autoHeadroomCompensationDb = 0f,
-                )
+                ).also(::persistEqState)
             }
             return
         }
@@ -327,6 +339,7 @@ class AudioEffectsManager private constructor() {
                 autoHeadroomCompensationDb = nextHeadroom,
             )
             _state.value = nextState
+            persistEqState(nextState)
 
             synchronized(this@AudioEffectsManager) {
                 applyAllDspEffectsLocked(nextState)
@@ -353,6 +366,7 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyDynamicsToneAndBalance(updated)
         dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -372,6 +386,7 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyAllDspEffectsLocked(updated)
         dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -391,6 +406,7 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyAllDspEffectsLocked(updated)
         dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -399,6 +415,7 @@ class AudioEffectsManager private constructor() {
         val updated = _state.value.copy(channelBalance = snapped)
         _state.value = updated
         applyDynamicsToneAndBalance(updated)
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -407,6 +424,7 @@ class AudioEffectsManager private constructor() {
         val updated = _state.value.copy(reverbMix = clamped)
         _state.value = updated
         syncFreeverbParams(updated)
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -415,6 +433,7 @@ class AudioEffectsManager private constructor() {
         val updated = _state.value.copy(reverbRoomSize = clamped)
         _state.value = updated
         syncFreeverbParams(updated)
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -423,6 +442,7 @@ class AudioEffectsManager private constructor() {
         val updated = _state.value.copy(reverbDamping = clamped)
         _state.value = updated
         syncFreeverbParams(updated)
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -431,12 +451,13 @@ class AudioEffectsManager private constructor() {
         val updated = _state.value.copy(reverbStereoWidth = clamped)
         _state.value = updated
         syncFreeverbParams(updated)
+        persistEqState(updated)
     }
 
     @Synchronized
     fun setPlaybackSpeed(speed: Float) {
         val clamped = ((speed * 100f).roundToInt() / 100f).coerceIn(0.50f, 1.50f)
-        _state.update { it.copy(playbackSpeed = clamped) }
+        _state.update { it.copy(playbackSpeed = clamped).also(::persistEqState) }
     }
 
     @Synchronized
@@ -460,6 +481,7 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyAllDspEffectsLocked(updated)
         dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -487,6 +509,7 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyAllDspEffectsLocked(updated)
         dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -509,6 +532,7 @@ class AudioEffectsManager private constructor() {
         _state.value = updated
         applyAllDspEffectsLocked(updated)
         dispatchVolumeMultiplier(computeTargetVolumeMultiplier(updated))
+        persistEqState(updated)
     }
 
     @Synchronized
@@ -774,20 +798,80 @@ class AudioEffectsManager private constructor() {
         postEqSupported = false
     }
 
+    private fun loadSavedBandLevels(): List<Short> {
+        val raw = prefs.getString(KEY_BAND_LEVELS, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split(',').mapNotNull { it.trim().toShortOrNull() }
+    }
+
+    private fun loadInitialEqState(): EqState {
+        return EqState(
+            isEnabled = prefs.getBoolean(KEY_EQ_ENABLED, false),
+            directBypassEnabled = prefs.getBoolean(KEY_DIRECT_BYPASS, false),
+            selectedPresetIndex = prefs.getInt(KEY_PRESET_INDEX, -1).takeIf { it >= 0 },
+            preampGainDb = prefs.getFloat(KEY_PREAMP_DB, 0f).coerceIn(-12f, 6f),
+            bassToneDb = prefs.getFloat(KEY_BASS_TONE_DB, 0f).coerceIn(-12f, 12f),
+            trebleToneDb = prefs.getFloat(KEY_TREBLE_TONE_DB, 0f).coerceIn(-12f, 12f),
+            channelBalance = prefs.getFloat(KEY_CHANNEL_BALANCE, 0f).coerceIn(-1f, 1f),
+            reverbMix = prefs.getFloat(KEY_REVERB_MIX, 0f).coerceIn(0f, 1f),
+            reverbRoomSize = prefs.getFloat(KEY_REVERB_ROOM, 0.55f).coerceIn(0f, 1f),
+            reverbDamping = prefs.getFloat(KEY_REVERB_DAMPING, 0.45f).coerceIn(0f, 1f),
+            reverbStereoWidth = prefs.getFloat(KEY_REVERB_WIDTH, 0.85f).coerceIn(0f, 1f),
+            playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.50f, 1.50f),
+        )
+    }
+
+    private fun persistEqState(s: EqState) {
+        if (s.bands.isNotEmpty()) {
+            savedBandLevelsMb = s.bands.map { it.levelMb }
+        }
+        prefs.edit()
+            .putBoolean(KEY_EQ_ENABLED, s.isEnabled)
+            .putBoolean(KEY_DIRECT_BYPASS, s.directBypassEnabled)
+            .putInt(KEY_PRESET_INDEX, s.selectedPresetIndex ?: -1)
+            .putString(KEY_BAND_LEVELS, savedBandLevelsMb.joinToString(","))
+            .putFloat(KEY_PREAMP_DB, s.preampGainDb)
+            .putFloat(KEY_BASS_TONE_DB, s.bassToneDb)
+            .putFloat(KEY_TREBLE_TONE_DB, s.trebleToneDb)
+            .putFloat(KEY_CHANNEL_BALANCE, s.channelBalance)
+            .putFloat(KEY_REVERB_MIX, s.reverbMix)
+            .putFloat(KEY_REVERB_ROOM, s.reverbRoomSize)
+            .putFloat(KEY_REVERB_DAMPING, s.reverbDamping)
+            .putFloat(KEY_REVERB_WIDTH, s.reverbStereoWidth)
+            .putFloat(KEY_PLAYBACK_SPEED, s.playbackSpeed)
+            .apply()
+    }
+
     companion object {
+        private const val PREFS_NAME = "sonora_audio_effects"
+        private const val KEY_EQ_ENABLED = "eq_enabled"
+        private const val KEY_DIRECT_BYPASS = "direct_bypass"
+        private const val KEY_PRESET_INDEX = "preset_index"
+        private const val KEY_BAND_LEVELS = "band_levels_mb"
+        private const val KEY_PREAMP_DB = "preamp_db"
+        private const val KEY_BASS_TONE_DB = "bass_tone_db"
+        private const val KEY_TREBLE_TONE_DB = "treble_tone_db"
+        private const val KEY_CHANNEL_BALANCE = "channel_balance"
+        private const val KEY_REVERB_MIX = "reverb_mix"
+        private const val KEY_REVERB_ROOM = "reverb_room"
+        private const val KEY_REVERB_DAMPING = "reverb_damping"
+        private const val KEY_REVERB_WIDTH = "reverb_width"
+        private const val KEY_PLAYBACK_SPEED = "playback_speed"
+
         private const val LIMITER_THRESHOLD_DB = -0.5f
         private const val BYPASS_HEADROOM_MULTIPLIER = 0.78f // -2.2 dB HAL DSP insertion match
         private const val BYPASS_RAMP_STEPS = 12
         private const val BYPASS_RAMP_STEP_MS = 15L // 12 * 15ms = 180ms smooth ramp
         private const val POST_EQ_BAND_COUNT = 4
-        private val POST_EQ_CUTOFFS_HZ = floatArrayOf(200f, 6_000f, 16_000f, 22_000f)
+        // Keep highest shelf safely below 44.1kHz Nyquist (22,050Hz) so strict HALs enable PostEq reliably.
+        private val POST_EQ_CUTOFFS_HZ = floatArrayOf(200f, 6_000f, 16_000f, 20_000f)
 
         @Volatile
         private var instance: AudioEffectsManager? = null
 
-        fun getInstance(@Suppress("UNUSED_PARAMETER") context: Context): AudioEffectsManager {
+        fun getInstance(context: Context): AudioEffectsManager {
             return instance ?: synchronized(this) {
-                instance ?: AudioEffectsManager().also { instance = it }
+                instance ?: AudioEffectsManager(context.applicationContext).also { instance = it }
             }
         }
 

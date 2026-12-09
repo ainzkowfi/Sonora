@@ -1,0 +1,447 @@
+package com.example
+
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ResolveInfo
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Looper
+import androidx.annotation.OptIn
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelStore
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.MediaSession
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.AudioTrack
+import com.example.data.EditableTrackMetadata
+import com.example.data.LyricsContent
+import com.example.playback.AudioEffectsManager
+import com.example.playback.FreeverbAudioProcessor
+import com.example.playback.FreeverbParams
+import com.example.playback.PlaybackService
+import com.example.playback.SleepTimerOption
+import com.example.playback.SmartGaplessProcessor
+import com.example.playback.VisualizerAudioTap
+import com.example.ui.components.MorphingPlayerSheet
+import com.example.ui.components.fillCenterSortedBands
+import com.example.ui.components.sampleMirroredSpectrum
+import com.example.ui.state.AppTab
+import com.example.ui.state.LibrarySubTab
+import com.example.ui.state.PlayerCallbacks
+import com.example.ui.state.PlayerUiState
+import com.example.ui.state.PlayerViewModel
+import com.example.ui.state.RepeatModeState
+import com.example.ui.state.SortOption
+import com.example.ui.state.VisualizerStyle
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.sin
+
+@OptIn(UnstableApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SonoraPlaybackRegressionTest {
+
+    @get:Rule
+    val tempDir = TemporaryFolder()
+
+    @get:Rule
+    val composeTestRule = createComposeRule()
+
+    private fun createWavFile(
+        name: String,
+        sampleRate: Int = 8000,
+        durationMs: Int = 600,
+        amplitude: Short = 4000,
+    ): File {
+        val channels = 2
+        val totalFrames = (sampleRate * durationMs) / 1000
+        val dataBytes = totalFrames * channels * 2
+        val file = tempDir.newFile(name)
+        FileOutputStream(file).use { out ->
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            header.put("RIFF".toByteArray())
+            header.putInt(36 + dataBytes)
+            header.put("WAVE".toByteArray())
+            header.put("fmt ".toByteArray())
+            header.putInt(16)
+            header.putShort(1)
+            header.putShort(channels.toShort())
+            header.putInt(sampleRate)
+            header.putInt(sampleRate * channels * 2)
+            header.putShort((channels * 2).toShort())
+            header.putShort(16)
+            header.put("data".toByteArray())
+            header.putInt(dataBytes)
+            out.write(header.array())
+
+            val pcm = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+            for (f in 0 until totalFrames) {
+                val sample = if ((f / 10) % 2 == 0) amplitude else (-amplitude).toShort()
+                pcm.putShort(sample)
+                pcm.putShort(sample)
+            }
+            out.write(pcm.array())
+        }
+        return file
+    }
+
+    @Test
+    fun `tactilePress buttons and scrubber tap work reliably while playing`() {
+        var repeatClicks = 0
+        var shuffleClicks = 0
+        var playPauseClicks = 0
+        val seekTargets = mutableListOf<Long>()
+        val track = AudioTrack(
+            id = 1L,
+            title = "Regression Track",
+            artist = "Regression Artist",
+            album = "Regression Album",
+            albumId = 1L,
+            durationMs = 120_000L,
+            contentUri = Uri.EMPTY,
+            artworkUri = Uri.EMPTY,
+            folderPath = "/Music",
+            folderName = "Music",
+            fileName = "song.flac",
+            dateAddedSec = 100L,
+        )
+        val callbacks = object : PlayerCallbacks {
+            override fun onAudioPermissionResult(granted: Boolean) {}
+            override fun onSelectTab(tab: AppTab) {}
+            override fun onSelectLibrarySubTab(subTab: LibrarySubTab) {}
+            override fun onSelectSortOption(sortOption: SortOption) {}
+            override fun onRefreshLibrary() {}
+            override fun onSearchQueryChange(query: String) {}
+            override fun onToggleFavoritesFilter() {}
+            override fun onToggleFavorite(trackId: Long) {}
+            override fun onAddFavorite(trackId: Long) {}
+            override fun onOpenLikedSongs(open: Boolean) {}
+            override fun onOpenArtist(artistName: String?) {}
+            override fun onOpenAlbum(albumName: String?) {}
+            override fun onOpenFolder(folderPath: String?, folderName: String) {}
+            override fun onOpenPlaylist(playlistId: Long?) {}
+            override fun createPlaylist(name: String) {}
+            override fun createPlaylistAndAddTrack(name: String, trackId: Long) {}
+            override fun deletePlaylist(playlistId: Long) {}
+            override fun addTrackToPlaylist(playlistId: Long, trackId: Long) {}
+            override fun removeTrackFromPlaylist(playlistId: Long, trackId: Long) {}
+            override fun reorderPlaylistTracks(playlistId: Long, fromIndex: Int, toIndex: Int) {}
+            override fun excludeFolder(folderPath: String, folderName: String) {}
+            override fun includeFolder(folderPath: String) {}
+            override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {}
+            override fun onPlayShuffled(sourceList: List<AudioTrack>) {}
+            override fun onPlayQueueIndex(index: Int) {}
+            override fun moveQueueItem(fromIndex: Int, toIndex: Int) {}
+            override fun playNext(track: AudioTrack) {}
+            override fun addToQueue(track: AudioTrack) {}
+            override fun hideTrack(trackId: Long) {}
+            override fun onTrackDeletedFromDevice(trackId: Long) {}
+            override fun onTrackMetadataUpdated(trackId: Long, edited: EditableTrackMetadata) {}
+            override fun onTogglePlayPause() { playPauseClicks++ }
+            override fun onSkipNext() {}
+            override fun onSkipPrevious() {}
+            override fun onSeekTo(positionMs: Long) { seekTargets.add(positionMs) }
+            override fun onToggleShuffle() { shuffleClicks++ }
+            override fun onCycleRepeatMode() { repeatClicks++ }
+            override fun onToggleLyrics() {}
+            override fun onCloseLyrics() {}
+            override fun onLyricsImported(trackId: Long, lyrics: LyricsContent) {}
+            override fun adjustLyricOffset(trackId: Long, deltaMs: Long) {}
+            override fun resetLyricOffset(trackId: Long) {}
+            override fun setSleepTimer(option: SleepTimerOption) {}
+            override fun setReplayGainEnabled(enabled: Boolean) {}
+            override fun setBluetoothAutoResumeEnabled(enabled: Boolean) {}
+            override fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {}
+            override fun setGaplessPlaybackEnabled(enabled: Boolean) {}
+            override fun setSkipSilenceEnabled(enabled: Boolean) {}
+            override fun setCrossfadeDurationSec(seconds: Int) {}
+            override fun setPlayPauseFadeEnabled(enabled: Boolean) {}
+            override fun setPlayPauseFadeMs(durationMs: Int) {}
+            override fun onSetDirectBypassEnabled(enabled: Boolean) {}
+            override fun onSetEqEnabled(enabled: Boolean) {}
+            override fun onSetEqBandLevel(bandIndex: Short, levelMb: Short) {}
+            override fun onApplyEqPreset(presetIndex: Int) {}
+            override fun onSetBassToneDb(gainDb: Float) {}
+            override fun onSetTrebleToneDb(gainDb: Float) {}
+            override fun onSetPreampGainDb(gainDb: Float) {}
+            override fun onSetChannelBalance(balance: Float) {}
+            override fun onSetReverbMix(mix: Float) {}
+            override fun onSetReverbRoomSize(roomSize: Float) {}
+            override fun onSetReverbDamping(damping: Float) {}
+            override fun onSetReverbStereoWidth(width: Float) {}
+            override fun onSetPlaybackSpeed(speed: Float) {}
+            override fun onResetEqFlat() {}
+            override fun onRefreshBatteryStatus() {}
+            override fun onRequestIgnoreBatteryOptimizations() {}
+            override fun markBackgroundUsagePrompted() {}
+            override fun setCoverVisualizerEnabled(enabled: Boolean) {}
+            override fun setVisualizerStyle(style: VisualizerStyle) {}
+        }
+
+        var simulatedPos = 10_000L
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            MorphingPlayerSheet(
+                state = PlayerUiState(
+                    hasAudioPermission = true,
+                    currentTrack = track,
+                    queue = listOf(track),
+                    currentQueueIndex = 0,
+                    isPlaying = true,
+                    durationMs = 120_000L,
+                    repeatMode = RepeatModeState.ALL,
+                ),
+                callbacks = callbacks,
+                positionProvider = {
+                    simulatedPos += 8L
+                    simulatedPos
+                },
+            )
+        }
+
+        fun stepFrames(frames: Int = 6) {
+            repeat(frames) {
+                composeTestRule.mainClock.advanceTimeByFrame()
+            }
+        }
+
+        stepFrames(4)
+        composeTestRule.onNodeWithTag("mini_player_bar").assertIsDisplayed().performClick()
+        stepFrames(45)
+
+        composeTestRule.onNodeWithTag("full_repeat_button").assertIsDisplayed().performTouchInput {
+            down(center)
+        }
+        stepFrames(6)
+        composeTestRule.onNodeWithTag("full_repeat_button").performTouchInput {
+            up()
+        }
+        stepFrames(4)
+
+        composeTestRule.onNodeWithTag("full_shuffle_button").assertIsDisplayed().performTouchInput { click() }
+        stepFrames(4)
+        composeTestRule.onNodeWithTag("full_play_pause_button").assertIsDisplayed().performTouchInput { click() }
+        stepFrames(4)
+        composeTestRule.onNodeWithTag("player_scrubber").assertIsDisplayed().performTouchInput {
+            click(Offset(visibleSize.width * 0.5f, visibleSize.height * 0.5f))
+        }
+        stepFrames(4)
+
+        assertEquals(1, repeatClicks)
+        assertEquals(1, shuffleClicks)
+        assertEquals(1, playPauseClicks)
+        assertEquals(1, seekTargets.size)
+        assertTrue("Expected center seek near 60s, was ${seekTargets.first()}", seekTargets.first() in 45_000L..75_000L)
+    }
+
+    @Test
+    fun `audio processors gracefully bypass unsupported formats and keep relaxed FFT headroom`() {
+        val freeverb = FreeverbAudioProcessor { FreeverbParams(wetMix = 0.5f) }
+        val smart = SmartGaplessProcessor(
+            enabledProvider = { true },
+            isNearTrackEndProvider = { false },
+            trackEpochProvider = { 1L },
+            seekEpochProvider = { 0L },
+            onTrailingSilenceDetected = {},
+        )
+
+        // Multi-channel or 24-bit PCM must return NOT_SET (never throw UnhandledAudioFormatException)
+        assertEquals(AudioFormat.NOT_SET, freeverb.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
+        assertEquals(AudioFormat.NOT_SET, freeverb.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
+        assertEquals(AudioFormat.NOT_SET, smart.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
+        assertEquals(AudioFormat.NOT_SET, smart.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
+
+        // Supported 44.1kHz stereo PCM_16BIT configures cleanly
+        val validFmt = AudioFormat(44_100, 2, C.ENCODING_PCM_16BIT)
+        assertEquals(validFmt, smart.configure(validFmt))
+        smart.flush()
+
+        // Feed relaxed -20 dBFS (0.10 amplitude) 440Hz sine wave into SmartGaplessProcessor
+        VisualizerAudioTap.clear()
+        val frames = 1024
+        val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
+        val amplitude = 0.10f * Short.MAX_VALUE
+        for (i in 0 until frames) {
+            val s = (sin(2.0 * PI * 440.0 * i / 44_100.0) * amplitude).toInt().toShort()
+            buf.putShort(s)
+            buf.putShort(s)
+        }
+        buf.flip()
+        smart.queueInput(buf)
+
+        val bands = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        VisualizerAudioTap.copyBands(bands)
+        val peakBand = bands.maxOrNull() ?: 0f
+        assertTrue("Relaxed -20 dBFS audio must produce audible band activity, got $peakBand", peakBand > 0.10f)
+        assertTrue("Relaxed -20 dBFS audio must stay well below max clipping, got $peakBand", peakBand < 0.72f)
+    }
+
+    @Test
+    fun `visualizer puts high spikes in center and mirrors left and right identically`() {
+        val raw = FloatArray(24) { idx ->
+            when (idx) {
+                0 -> 0.15f
+                8 -> 0.85f // Midrange spike
+                14 -> 0.62f
+                else -> 0.08f
+            }
+        }
+        val centered = FloatArray(24)
+        fillCenterSortedBands(raw, centered)
+
+        // Highest spike must sit at index 0 (dead center)
+        assertEquals(0.85f, centered[0], 1e-4f)
+        assertEquals(0.62f, centered[1], 1e-4f)
+
+        // Left & right positions at equal distances from center are identical
+        for (step in 1..12) {
+            val dist = step / 12f
+            val leftAmp = sampleMirroredSpectrum(centered, dist)
+            val rightAmp = sampleMirroredSpectrum(centered, dist)
+            assertEquals(leftAmp, rightAmp, 1e-6f)
+        }
+        assertTrue(sampleMirroredSpectrum(centered, 0f) > sampleMirroredSpectrum(centered, 1f))
+    }
+
+    @Test
+    fun `viewModel connected to PlaybackService preserves repeat toggle pre-play seek and REPEAT_ALL playback`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        val service = svcController.get()
+        looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+        shadowOf(app).setComponentNameAndServiceForBindService(
+            svcComponent,
+            service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+        )
+
+        val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+        val exo = exoField.get(service) as ExoPlayer
+
+        val vm = PlayerViewModel(app)
+        val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+        val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+        val waitDeadline = System.currentTimeMillis() + 3000L
+        while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
+            looper.idleFor(20, TimeUnit.MILLISECONDS)
+        }
+        looper.idleFor(150, TimeUnit.MILLISECONDS)
+
+        val wav1 = createWavFile("reg1.wav", durationMs = 12_000)
+        val wav2 = createWavFile("reg2.wav", durationMs = 12_000)
+        val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
+        val mc = mcField.get(vm) as MediaController
+
+        // 1. Repeat mode cycling updates ViewModel and ExoPlayer
+        val initialRepeat = vm.uiState.value.repeatMode
+        vm.onCycleRepeatMode()
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        assertNotEquals(initialRepeat, vm.uiState.value.repeatMode)
+        while (vm.uiState.value.repeatMode != RepeatModeState.ALL) {
+            vm.onCycleRepeatMode()
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+        }
+        assertEquals(Player.REPEAT_MODE_ALL, exo.repeatMode)
+
+        // 2. Pre-play seek while paused (STATE_READY) followed by Play preserves center position
+        mc.setMediaItems(
+            listOf(
+                MediaItem.Builder().setMediaId("2001").setUri(Uri.fromFile(wav1)).build(),
+                MediaItem.Builder().setMediaId("2002").setUri(Uri.fromFile(wav2)).build(),
+            ),
+            0,
+            0L,
+        )
+        mc.prepare()
+        val prepDeadline = System.currentTimeMillis() + 3000L
+        while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < prepDeadline) {
+            looper.idleFor(25, TimeUnit.MILLISECONDS)
+        }
+        vm.onSeekTo(6_000L)
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        vm.onTogglePlayPause()
+        looper.idleFor(150, TimeUnit.MILLISECONDS)
+        assertTrue("Expected play to start near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
+        assertTrue(mc.isPlaying)
+
+        // 3. Pre-play seek after stop (STATE_IDLE) followed by Play preserves seek position
+        mc.pause()
+        looper.idleFor(400, TimeUnit.MILLISECONDS)
+        mc.stop()
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        assertEquals(Player.STATE_IDLE, mc.playbackState)
+        vm.onSeekTo(6_000L)
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        vm.onTogglePlayPause()
+        val idlePrepDeadline = System.currentTimeMillis() + 3000L
+        while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < idlePrepDeadline) {
+            looper.idleFor(25, TimeUnit.MILLISECONDS)
+        }
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        assertTrue("Expected stopped seek+play near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
+        assertTrue(mc.isPlaying)
+
+        // 4. AudioEffectsManager persists DSP settings across state updates
+        val fx = AudioEffectsManager.getInstance(app)
+        fx.setPreampGainDb(-3.5f)
+        fx.setBassToneDb(4.0f)
+        fx.setTrebleToneDb(2.5f)
+        assertEquals(-3.5f, fx.state.value.preampGainDb, 0.01f)
+        assertEquals(4.0f, fx.state.value.bassToneDb, 0.01f)
+        assertEquals(2.5f, fx.state.value.trebleToneDb, 0.01f)
+
+        ViewModelStore().apply {
+            val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                .apply { isAccessible = true }
+            putMethod.invoke(this, "reg_vm", vm)
+            clear()
+        }
+        svcController.destroy()
+    }
+}

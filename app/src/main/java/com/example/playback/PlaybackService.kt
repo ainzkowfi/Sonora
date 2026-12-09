@@ -34,6 +34,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
@@ -122,7 +123,10 @@ class PlaybackService : MediaSessionService() {
     private var playPauseFadeMs: Int = 350
 
     private var hasRestoredRepeatMode: Boolean = false
+    private var userModifiedRepeatMode: Boolean = false
+    private var isApplyingRestoredRepeatMode: Boolean = false
     private var desiredRepeatMode: Int = Player.REPEAT_MODE_ALL
+    private var consecutivePlaybackErrors: Int = 0
     private var activeReplayGainDb: Float? = null
     private var replayGainTargetLinear: Float = 1.0f
     private var currentNormalizedVolume: Float = 1.0f
@@ -215,16 +219,20 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onRepeatModeChanged(repeatMode: Int) {
-            if (!hasRestoredRepeatMode) return
             desiredRepeatMode = repeatMode
-            ioStatsScope.launch {
-                repository.setRepeatMode(repeatMode)
+            if (!isApplyingRestoredRepeatMode) {
+                userModifiedRepeatMode = true
+                hasRestoredRepeatMode = true
+                ioStatsScope.launch {
+                    repository.setRepeatMode(repeatMode)
+                }
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val p = player
             if (isPlaying) {
+                consecutivePlaybackErrors = 0
                 if (playPauseFadeJob?.isActive != true && !isPausingWithFade && playPauseFadeMultiplier < 0.99f) {
                     playPauseFadeMultiplier = 1.0f
                     applyCombinedVolume()
@@ -260,6 +268,8 @@ class PlaybackService : MediaSessionService() {
                 if (!silenceSkipTriggeredTransition) {
                     isNearTrackEndForSilenceSkip = false
                     silenceSeekEpoch++
+                } else if (oldPosition.mediaItemIndex == newPosition.mediaItemIndex) {
+                    silenceSkipTriggeredTransition = false
                 }
                 persistCurrentPlaybackSnapshot()
             }
@@ -343,6 +353,9 @@ class PlaybackService : MediaSessionService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             val p = player ?: return
+            if (playbackState == Player.STATE_READY) {
+                consecutivePlaybackErrors = 0
+            }
             val resolvedDuration = resolveTrackDurationMs(p, p.currentMediaItem)
             if (resolvedDuration > 0L) {
                 activeStatsTrackDurationMs = resolvedDuration
@@ -380,10 +393,11 @@ class PlaybackService : MediaSessionService() {
                     when (p.repeatMode) {
                         Player.REPEAT_MODE_ALL -> {
                             val currentIdx = p.currentMediaItemIndex
-                            val nextIdx = if (currentIdx in 0 until p.mediaItemCount - 1) {
-                                currentIdx + 1
-                            } else {
-                                0
+                            val timelineNext = p.nextMediaItemIndex
+                            val nextIdx = when {
+                                timelineNext != C.INDEX_UNSET && timelineNext in 0 until p.mediaItemCount -> timelineNext
+                                currentIdx in 0 until p.mediaItemCount - 1 -> currentIdx + 1
+                                else -> 0
                             }
                             p.seekTo(nextIdx, 0L)
                             p.prepare()
@@ -402,13 +416,45 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
+        override fun onPlayerError(error: PlaybackException) {
+            val p = player ?: return
+            cancelActiveCrossfade()
+            VisualizerAudioTap.clear()
+            if (p.mediaItemCount == 0 || !p.playWhenReady) return
+
+            val errorIdx = consecutivePlaybackErrors
+            consecutivePlaybackErrors++
+            val currentIdx = p.currentMediaItemIndex
+            val nextIdx = p.nextMediaItemIndex
+            when {
+                nextIdx != C.INDEX_UNSET && nextIdx != currentIdx && errorIdx < 2 -> {
+                    silenceTrackEpoch++
+                    p.seekTo(nextIdx, 0L)
+                    p.prepare()
+                    p.play()
+                }
+                errorIdx == 0 && p.mediaItemCount > 0 -> {
+                    p.prepare()
+                    p.play()
+                }
+                else -> {
+                    p.pause()
+                }
+            }
+        }
+
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
                 val p = player
                 if (p != null) {
                     p.pauseAtEndOfMediaItems = false
-                    if (hasRestoredRepeatMode && p.repeatMode != desiredRepeatMode) {
-                        p.repeatMode = desiredRepeatMode
+                    if ((hasRestoredRepeatMode || userModifiedRepeatMode) && p.repeatMode != desiredRepeatMode) {
+                        isApplyingRestoredRepeatMode = true
+                        try {
+                            p.repeatMode = desiredRepeatMode
+                        } finally {
+                            isApplyingRestoredRepeatMode = false
+                        }
                     }
                 }
                 val current = p?.currentMediaItem
@@ -425,6 +471,12 @@ class PlaybackService : MediaSessionService() {
     ) : ForwardingPlayer(wrapped) {
 
         override fun play() {
+            if (super.getPlaybackState() == Player.STATE_ENDED && super.getMediaItemCount() > 0) {
+                super.seekTo(0L)
+            }
+            if (super.getPlaybackState() == Player.STATE_IDLE && super.getMediaItemCount() > 0) {
+                super.prepare()
+            }
             val targetMs = if (playPauseFadeEnabled) playPauseFadeMs.coerceIn(0, 800) else 0
             playPauseFadeJob?.cancel()
             isPausingWithFade = false
@@ -455,6 +507,26 @@ class PlaybackService : MediaSessionService() {
                 playPauseFadeMultiplier = 1.0f
                 applyCombinedVolume()
             }
+        }
+
+        override fun seekTo(positionMs: Long) {
+            if (isPausingWithFade) {
+                playPauseFadeJob?.cancel()
+                isPausingWithFade = false
+                playPauseFadeMultiplier = 1.0f
+                applyCombinedVolume()
+            }
+            super.seekTo(positionMs)
+        }
+
+        override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+            if (isPausingWithFade) {
+                playPauseFadeJob?.cancel()
+                isPausingWithFade = false
+                playPauseFadeMultiplier = 1.0f
+                applyCombinedVolume()
+            }
+            super.seekTo(mediaItemIndex, positionMs)
         }
 
         override fun pause() {
@@ -521,7 +593,7 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink {
                 val smartGaplessProcessor = SmartGaplessProcessor(
                     enabledProvider = { skipSilenceEnabled && !directBypassEnabled && crossfadeDurationSec == 0 },
-                    isNearTrackEndProvider = { isNearTrackEndForSilenceSkip },
+                    isNearTrackEndProvider = { gaplessPlaybackEnabled && isNearTrackEndForSilenceSkip },
                     trackEpochProvider = { silenceTrackEpoch },
                     seekEpochProvider = { silenceSeekEpoch },
                     onTrailingSilenceDetected = { handleTrailingSilenceDetected() },
@@ -540,6 +612,10 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.CONTENT_TYPE_MUSIC)
             .build()
 
+        val initialEq = effectsManager.state.value
+        directBypassEnabled = initialEq.directBypassEnabled
+        playbackSpeed = initialEq.playbackSpeed.coerceIn(0.50f, 1.50f)
+
         val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
@@ -549,6 +625,7 @@ class PlaybackService : MediaSessionService() {
 
         exoPlayer.pauseAtEndOfMediaItems = false
         exoPlayer.repeatMode = Player.REPEAT_MODE_ALL
+        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed, 1.0f)
         exoPlayer.addListener(playerListener)
         player = exoPlayer
         effectsManager.attachToAudioSession(exoPlayer.audioSessionId)
@@ -699,15 +776,10 @@ class PlaybackService : MediaSessionService() {
 
     private fun applyAudioPipelineParameters() {
         val exoPlayer = player ?: return
-        val useOffload = gaplessPlaybackEnabled && crossfadeDurationSec == 0 && directBypassEnabled
-        val offloadMode = if (useOffload) {
-            TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
-        } else {
-            TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
-        }
+        // Keep software PCM path active so vendor audio offload HALs cannot stall gapless or repeat-all transitions.
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
-            .setAudioOffloadMode(offloadMode)
-            .setIsGaplessSupportRequired(gaplessPlaybackEnabled)
+            .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+            .setIsGaplessSupportRequired(false)
             .build()
 
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -763,6 +835,10 @@ class PlaybackService : MediaSessionService() {
             val persistedMode = withContext(Dispatchers.IO) {
                 repository.getAppSettings().repeatMode
             }
+            if (userModifiedRepeatMode) {
+                hasRestoredRepeatMode = true
+                return@launch
+            }
             val validMode = when (persistedMode) {
                 Player.REPEAT_MODE_OFF,
                 Player.REPEAT_MODE_ONE,
@@ -772,7 +848,14 @@ class PlaybackService : MediaSessionService() {
             desiredRepeatMode = validMode
             player?.let { p ->
                 p.pauseAtEndOfMediaItems = false
-                p.repeatMode = validMode
+                if (p.repeatMode != validMode) {
+                    isApplyingRestoredRepeatMode = true
+                    try {
+                        p.repeatMode = validMode
+                    } finally {
+                        isApplyingRestoredRepeatMode = false
+                    }
+                }
             }
             hasRestoredRepeatMode = true
         }
@@ -877,6 +960,9 @@ class PlaybackService : MediaSessionService() {
         mainHandler.post {
             val sessionP = mediaSession?.player ?: return@post
             if (!sessionP.isPlaying && sessionP.mediaItemCount > 0) {
+                if (sessionP.playbackState == Player.STATE_ENDED) {
+                    sessionP.seekToDefaultPosition()
+                }
                 if (sessionP.playbackState == Player.STATE_IDLE) {
                     sessionP.prepare()
                 }
@@ -942,14 +1028,27 @@ class PlaybackService : MediaSessionService() {
                 isNearTrackEndForSilenceSkip = false
                 silenceTrackEpoch++
                 p.seekTo(0L)
-            } else if (p.hasNextMediaItem()) {
-                silenceSkipTriggeredTransition = true
-                isNearTrackEndForSilenceSkip = false
-                p.seekToNextMediaItem()
-            } else if (p.repeatMode == Player.REPEAT_MODE_ALL && p.mediaItemCount > 0) {
-                silenceSkipTriggeredTransition = true
-                isNearTrackEndForSilenceSkip = false
-                p.seekToDefaultPosition(0)
+            } else {
+                val nextIdx = p.nextMediaItemIndex
+                if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until p.mediaItemCount) {
+                    isNearTrackEndForSilenceSkip = false
+                    if (nextIdx == p.currentMediaItemIndex) {
+                        silenceTrackEpoch++
+                        p.seekTo(0L)
+                    } else {
+                        silenceSkipTriggeredTransition = true
+                        p.seekTo(nextIdx, 0L)
+                    }
+                } else if (p.repeatMode == Player.REPEAT_MODE_ALL && p.mediaItemCount > 0) {
+                    isNearTrackEndForSilenceSkip = false
+                    if (p.currentMediaItemIndex == 0) {
+                        silenceTrackEpoch++
+                        p.seekTo(0L)
+                    } else {
+                        silenceSkipTriggeredTransition = true
+                        p.seekToDefaultPosition(0)
+                    }
+                }
             }
         }
     }

@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -27,6 +28,8 @@ fun Modifier.tactilePress(
 ): Modifier = composed {
     var isPressed by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentEnableHaptics by rememberUpdatedState(enableHaptics)
 
     val scale by animateFloatAsState(
         targetValue = if (isPressed && enabled) pressedScale else 1.0f,
@@ -45,23 +48,26 @@ fun Modifier.tactilePress(
                 disabled()
             } else {
                 onClick {
-                    onClick()
+                    currentOnClick()
                     true
                 }
             }
         }
-        .pointerInput(enabled, onClick) {
-            if (!enabled) return@pointerInput
+        .pointerInput(enabled) {
+            if (!enabled) {
+                isPressed = false
+                return@pointerInput
+            }
             detectTapGestures(
                 onPress = {
                     isPressed = true
                     val released = tryAwaitRelease()
                     isPressed = false
                     if (released) {
-                        if (enableHaptics) {
+                        if (currentEnableHaptics) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
-                        onClick()
+                        currentOnClick()
                     }
                 },
             )

@@ -24,12 +24,54 @@ import com.example.playback.VisualizerAudioTap
 import com.example.ui.state.VisualizerStyle
 import com.example.ui.theme.ThemeTokens
 import kotlinx.coroutines.isActive
+import kotlin.math.abs
 import kotlin.math.pow
 
 /**
- * Centered, vertically symmetric (mirrored top/bottom) 24-band audio visualizer overlay rendered
- * strictly in the Compose Canvas draw phase so 120Hz/144Hz animation incurs zero composable
- * recompositions and stops all frame callbacks immediately when idle/paused.
+ * Maps a normalized horizontal distance from center (`0f` = dead center, `1f` = outer left/right edge)
+ * onto the 24-band spectrum so dominant low/low-mid energy forms a central peak that mirrors
+ * identically onto both the left and right halves.
+ */
+internal fun sampleMirroredSpectrum(
+    bands: FloatArray,
+    normalizedDistanceFromCenter: Float,
+): Float {
+    if (bands.isEmpty()) return 0f
+    val dist = normalizedDistanceFromCenter.coerceIn(0f, 1f)
+    val maxIndex = bands.size - 1
+    if (maxIndex == 0) return bands[0].coerceIn(0f, 1f)
+    val exactPos = dist * maxIndex.toFloat()
+    val lowIdx = exactPos.toInt().coerceIn(0, maxIndex)
+    val highIdx = (lowIdx + 1).coerceIn(0, maxIndex)
+    val frac = exactPos - lowIdx.toFloat()
+    val v0 = bands[lowIdx].coerceIn(0f, 1f)
+    val v1 = bands[highIdx].coerceIn(0f, 1f)
+    return v0 + (v1 - v0) * frac
+}
+
+/**
+ * Copies [source] into [dest] sorted in descending order with zero heap allocations so all
+ * dominant amplitude spikes concentrate at index 0 (horizontal center) and taper outward
+ * symmetrically to both left and right edges.
+ */
+internal fun fillCenterSortedBands(source: FloatArray, dest: FloatArray) {
+    val count = minOf(source.size, dest.size)
+    if (count <= 0) return
+    for (i in 0 until count) {
+        val value = source[i].coerceIn(0f, 1f)
+        var insertAt = i
+        while (insertAt > 0 && dest[insertAt - 1] < value) {
+            dest[insertAt] = dest[insertAt - 1]
+            insertAt--
+        }
+        dest[insertAt] = value
+    }
+}
+
+/**
+ * Center-peaked, 4-way mirrored (left/right & top/bottom) audio visualizer overlay rendered strictly
+ * in the Compose Canvas draw phase so 120Hz/144Hz animation incurs zero composable recompositions
+ * and stops all frame callbacks immediately when idle/paused.
  */
 @Composable
 fun CoverArtVisualizer(
@@ -39,6 +81,7 @@ fun CoverArtVisualizer(
 ) {
     val rawBands = remember { FloatArray(VisualizerAudioTap.BAND_COUNT) }
     val renderBands = remember { FloatArray(VisualizerAudioTap.BAND_COUNT) }
+    val centeredBands = remember { FloatArray(VisualizerAudioTap.BAND_COUNT) }
     val upperPath = remember { Path() }
     val lowerPath = remember { Path() }
     val fillPath = remember { Path() }
@@ -49,6 +92,7 @@ fun CoverArtVisualizer(
     LaunchedEffect(isActive) {
         if (!isActive) {
             renderBands.fill(0f)
+            centeredBands.fill(0f)
             frameClockNanos = 0L
             return@LaunchedEffect
         }
@@ -59,11 +103,12 @@ fun CoverArtVisualizer(
                     val target = rawBands[i]
                     val current = renderBands[i]
                     renderBands[i] = if (target > current) {
-                        current + (target - current) * 0.44f
+                        current + (target - current) * 0.42f
                     } else {
                         current + (target - current) * 0.18f
                     }
                 }
+                fillCenterSortedBands(renderBands, centeredBands)
                 frameClockNanos = nanos
             }
         }
@@ -76,17 +121,19 @@ fun CoverArtVisualizer(
         if (size.width <= 1f || size.height <= 1f) return@Canvas
 
         when (style) {
-            VisualizerStyle.BARS -> drawMirroredBars(renderBands)
-            VisualizerStyle.WAVE -> drawMirroredWave(renderBands, upperPath, lowerPath, fillPath)
-            VisualizerStyle.DOTS -> drawMirroredDots(renderBands)
+            VisualizerStyle.BARS -> drawMirroredBars(centeredBands)
+            VisualizerStyle.WAVE -> drawMirroredWave(centeredBands, upperPath, lowerPath, fillPath)
+            VisualizerStyle.DOTS -> drawMirroredDots(centeredBands)
         }
     }
 }
 
 private fun DrawScope.drawMirroredBars(bands: FloatArray) {
-    val count = bands.size
-    val horizontalPad = size.width * 0.11f
+    val sideCount = 12
+    val totalSlots = sideCount * 2 + 1
+    val horizontalPad = size.width * 0.09f
     val usableWidth = (size.width - horizontalPad * 2f).coerceAtLeast(1f)
+    val centerX = size.width * 0.50f
     val centerY = size.height * 0.50f
     val maxHalfHeight = size.height * 0.34f
     val minHalfHeight = 2.dp.toPx()
@@ -100,36 +147,53 @@ private fun DrawScope.drawMirroredBars(bands: FloatArray) {
         cap = StrokeCap.Round,
     )
 
-    val slotWidth = usableWidth / count.toFloat()
-    val strokeWidth = (slotWidth * 0.54f).coerceIn(2.5.dp.toPx(), 7.dp.toPx())
+    val slotWidth = usableWidth / totalSlots.toFloat()
+    val strokeWidth = (slotWidth * 0.54f).coerceIn(2.5.dp.toPx(), 6.5.dp.toPx())
 
-    for (i in 0 until count) {
-        val amp = bands[i].coerceIn(0f, 1f)
+    for (offset in 0..sideCount) {
+        val normDist = offset.toFloat() / sideCount.toFloat()
+        val amp = sampleMirroredSpectrum(bands, normDist)
         val halfH = minHalfHeight + maxHalfHeight * amp
-        val x = horizontalPad + (i + 0.5f) * slotWidth
         val tint = lerp(
             start = Color.White.copy(alpha = 0.92f),
             stop = ThemeTokens.CrimsonAccent,
             fraction = (amp * 0.85f).coerceIn(0f, 1f),
         )
 
+        if (offset == 0) {
+            drawBarPair(centerX, centerY, halfH, strokeWidth, tint, amp)
+        } else {
+            val deltaX = offset * slotWidth
+            drawBarPair(centerX - deltaX, centerY, halfH, strokeWidth, tint, amp)
+            drawBarPair(centerX + deltaX, centerY, halfH, strokeWidth, tint, amp)
+        }
+    }
+}
+
+private fun DrawScope.drawBarPair(
+    x: Float,
+    centerY: Float,
+    halfH: Float,
+    strokeWidth: Float,
+    tint: Color,
+    amp: Float,
+) {
+    drawLine(
+        color = tint,
+        start = Offset(x, centerY - halfH),
+        end = Offset(x, centerY + halfH),
+        strokeWidth = strokeWidth,
+        cap = StrokeCap.Round,
+    )
+
+    if (amp > 0.32f) {
         drawLine(
-            color = tint,
-            start = Offset(x, centerY - halfH),
-            end = Offset(x, centerY + halfH),
-            strokeWidth = strokeWidth,
+            color = Color.White.copy(alpha = 0.45f),
+            start = Offset(x, centerY - halfH * 0.48f),
+            end = Offset(x, centerY + halfH * 0.48f),
+            strokeWidth = (strokeWidth * 0.45f).coerceAtLeast(1f),
             cap = StrokeCap.Round,
         )
-
-        if (amp > 0.32f) {
-            drawLine(
-                color = Color.White.copy(alpha = 0.45f),
-                start = Offset(x, centerY - halfH * 0.48f),
-                end = Offset(x, centerY + halfH * 0.48f),
-                strokeWidth = (strokeWidth * 0.45f).coerceAtLeast(1f),
-                cap = StrokeCap.Round,
-            )
-        }
     }
 }
 
@@ -139,7 +203,8 @@ private fun DrawScope.drawMirroredWave(
     lowerPath: Path,
     fillPath: Path,
 ) {
-    val count = bands.size
+    val sidePoints = 13
+    val totalPoints = sidePoints * 2 + 1 // Left edge (0) .. center (sidePoints) .. right edge (totalPoints - 1)
     val horizontalPad = size.width * 0.08f
     val usableWidth = (size.width - horizontalPad * 2f).coerceAtLeast(1f)
     val leftEdge = horizontalPad
@@ -161,12 +226,11 @@ private fun DrawScope.drawMirroredWave(
     lowerPath.reset()
     fillPath.reset()
 
-    // Total anchor points = count bands + left/right zero-tapered edges
-    val totalPoints = count + 2
     fun pointX(idx: Int): Float = leftEdge + usableWidth * (idx.toFloat() / (totalPoints - 1).toFloat())
-    fun pointHalfY(idx: Int): Float = when {
-        idx == 0 || idx == totalPoints - 1 -> minBaseline
-        else -> minBaseline + maxHalfHeight * bands[idx - 1].coerceIn(0f, 1f)
+    fun pointHalfY(idx: Int): Float {
+        if (idx == 0 || idx == totalPoints - 1) return minBaseline
+        val normDist = abs(idx - sidePoints).toFloat() / (sidePoints - 1).coerceAtLeast(1).toFloat()
+        return minBaseline + maxHalfHeight * sampleMirroredSpectrum(bands, normDist)
     }
 
     var prevX = pointX(0)
@@ -226,15 +290,17 @@ private fun DrawScope.drawMirroredWave(
 }
 
 private fun DrawScope.drawMirroredDots(bands: FloatArray) {
-    val count = bands.size
-    val horizontalPad = size.width * 0.10f
+    val sideCount = 12
+    val totalSlots = sideCount * 2 + 1
+    val horizontalPad = size.width * 0.09f
     val usableWidth = (size.width - horizontalPad * 2f).coerceAtLeast(1f)
+    val centerX = size.width * 0.50f
     val centerY = size.height * 0.50f
     val maxHalfHeight = size.height * 0.35f
 
     val dotsPerHalf = 7
     val pitchY = maxHalfHeight / dotsPerHalf.toFloat()
-    val slotWidth = usableWidth / count.toFloat()
+    val slotWidth = usableWidth / totalSlots.toFloat()
     val maxDotRadius = minOf(slotWidth * 0.28f, pitchY * 0.34f).coerceIn(1.5.dp.toPx(), 4.dp.toPx())
 
     // Subtle crisp center axis line
@@ -246,9 +312,9 @@ private fun DrawScope.drawMirroredDots(bands: FloatArray) {
         cap = StrokeCap.Round,
     )
 
-    for (i in 0 until count) {
-        val amp = bands[i].coerceIn(0f, 1f)
-        val x = horizontalPad + (i + 0.5f) * slotWidth
+    for (offset in 0..sideCount) {
+        val normDist = offset.toFloat() / sideCount.toFloat()
+        val amp = sampleMirroredSpectrum(bands, normDist)
         val litSteps = amp * dotsPerHalf.toFloat()
 
         for (step in 0 until dotsPerHalf) {
@@ -266,16 +332,32 @@ private fun DrawScope.drawMirroredDots(bands: FloatArray) {
             )
             val dotColor = baseColor.copy(alpha = (0.35f + 0.60f * rowFactor).coerceIn(0f, 0.95f))
 
-            drawCircle(
-                color = dotColor,
-                radius = radius,
-                center = Offset(x, centerY - offsetY),
-            )
-            drawCircle(
-                color = dotColor,
-                radius = radius,
-                center = Offset(x, centerY + offsetY),
-            )
+            if (offset == 0) {
+                drawDotPair(centerX, centerY, offsetY, radius, dotColor)
+            } else {
+                val deltaX = offset * slotWidth
+                drawDotPair(centerX - deltaX, centerY, offsetY, radius, dotColor)
+                drawDotPair(centerX + deltaX, centerY, offsetY, radius, dotColor)
+            }
         }
     }
+}
+
+private fun DrawScope.drawDotPair(
+    x: Float,
+    centerY: Float,
+    offsetY: Float,
+    radius: Float,
+    color: Color,
+) {
+    drawCircle(
+        color = color,
+        radius = radius,
+        center = Offset(x, centerY - offsetY),
+    )
+    drawCircle(
+        color = color,
+        radius = radius,
+        center = Offset(x, centerY + offsetY),
+    )
 }

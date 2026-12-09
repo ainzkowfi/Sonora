@@ -3,7 +3,6 @@ package com.example.playback
 import androidx.compose.runtime.Immutable
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
-import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
@@ -49,12 +48,12 @@ class FreeverbAudioProcessor(
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         if (inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount !in 1..2) {
-            throw UnhandledAudioFormatException(inputAudioFormat)
+            return AudioFormat.NOT_SET
         }
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
             inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT
         ) {
-            throw UnhandledAudioFormatException(inputAudioFormat)
+            return AudioFormat.NOT_SET
         }
 
         sampleRateHz = inputAudioFormat.sampleRate

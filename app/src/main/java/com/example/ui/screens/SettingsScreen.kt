@@ -1182,7 +1182,8 @@ private fun SystemPowerSettingsPage(
                     value = when {
                         state.crossfadeDurationSec > 0 -> "Crossfade ${state.crossfadeDurationSec}s • Dual Player"
                         state.eqState.directBypassEnabled && state.gaplessPlaybackEnabled ->
-                            "Gapless • Direct Bit-Perfect • Offload"
+                            "Gapless • Direct Bit-Perfect • PCM"
+                        state.eqState.directBypassEnabled -> "Standard • Direct Bit-Perfect • PCM"
                         state.gaplessPlaybackEnabled -> "Gapless • DSP Active • Extension On"
                         else -> "Standard • Extension On"
                     },

@@ -85,14 +85,35 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var activeTrackMetadataJob: Job? = null
     private var positionTickerJob: Job? = null
     private var attemptedColdRestore: Boolean = false
+    private var userInteractedBeforeColdRestore: Boolean = false
     private val pendingSkipDirections = ArrayDeque<Int>()
     private var transitionSequenceCounter: Int = 0
+    private val pendingControllerActions = mutableListOf<(MediaController) -> Unit>()
+    private var isConnectingController: Boolean = false
+
+    private var pendingSeekPositionMs: Long? = null
+    private var lastExplicitSeekTargetMs: Long = 0L
+    private var lastExplicitSeekElapsedMs: Long = 0L
 
     @Volatile
     private var anchorPositionMs: Long = 0L
 
     @Volatile
     private var anchorElapsedRealtimeMs: Long = 0L
+
+    private val controllerListener = object : MediaController.Listener {
+        override fun onDisconnected(controller: MediaController) {
+            if (mediaController === controller) {
+                controller.removeListener(playerListener)
+                mediaController = null
+                controllerFuture?.let { MediaController.releaseFuture(it) }
+                controllerFuture = null
+                isConnectingController = false
+                anchorPositionMs = _uiState.value.positionMs
+                _uiState.update { it.copy(isPlaying = false) }
+            }
+        }
+    }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -103,10 +124,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             } else {
                 isPlaying
             }
+            if (effectivePlaying) {
+                pendingSeekPositionMs = null
+            }
             _uiState.update { it.copy(isPlaying = effectivePlaying) }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val currentId = _uiState.value.currentTrack?.id
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+                mediaItem != null &&
+                mediaItem.mediaId.toLongOrNull() == currentId
+            ) {
+                return
+            }
+            pendingSeekPositionMs = null
+            lastExplicitSeekElapsedMs = 0L
+            lastExplicitSeekTargetMs = 0L
             syncActiveTrackFromPlayer()
         }
 
@@ -114,11 +148,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             syncAnchorFromPlayer()
             val player = mediaController ?: return
             val duration = player.duration.takeIf { it > 0L } ?: _uiState.value.currentTrack?.durationMs ?: 0L
+            val resolvedPos = resolvePositionWithSeekGrace(player)
             _uiState.update {
                 it.copy(
                     isPlaying = resolveEffectivePlaying(player),
                     durationMs = duration,
-                    positionMs = player.currentPosition.coerceAtLeast(0L),
+                    positionMs = resolvedPos,
                 )
             }
         }
@@ -150,20 +185,49 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     private fun connectMediaController() {
+        if (mediaController?.isConnected == true || isConnectingController) return
+        isConnectingController = true
         val sessionToken = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
-        val future = MediaController.Builder(appContext, sessionToken).buildAsync()
+        val future = MediaController.Builder(appContext, sessionToken)
+            .setListener(controllerListener)
+            .buildAsync()
         controllerFuture = future
         future.addListener(
             {
+                isConnectingController = false
                 runCatching { future.get() }.onSuccess { controller ->
                     mediaController = controller
                     controller.addListener(playerListener)
                     syncFullControllerState(controller)
                     maybeRestoreLastPlaybackSnapshot()
+                    if (pendingControllerActions.isNotEmpty()) {
+                        val queued = pendingControllerActions.toList()
+                        pendingControllerActions.clear()
+                        queued.forEach { action -> action(controller) }
+                    }
+                }.onFailure {
+                    controllerFuture = null
+                    pendingControllerActions.clear()
                 }
             },
             ContextCompat.getMainExecutor(appContext),
         )
+    }
+
+    private inline fun withConnectedController(crossinline block: (MediaController) -> Unit) {
+        val current = mediaController
+        if (current != null && current.isConnected) {
+            block(current)
+            return
+        }
+        if (current != null && !current.isConnected) {
+            current.removeListener(playerListener)
+            mediaController = null
+            controllerFuture?.let { MediaController.releaseFuture(it) }
+            controllerFuture = null
+        }
+        pendingControllerActions.add { connected -> block(connected) }
+        connectMediaController()
     }
 
     private fun observeDebouncedSearch() {
@@ -278,6 +342,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
                     val playCountsByTrackId = bundle.stats.associate { it.trackId to it.playCount }
 
+                    val isControllerConnected = mediaController?.isConnected == true
+                    val syncedRepeatMode = if (isControllerConnected) {
+                        state.repeatMode
+                    } else {
+                        mapRepeatMode(bundle.settings.repeatMode)
+                    }
+
                     recomputeFilteredCollections(
                         state.copy(
                             favoriteTrackIds = bundle.favorites,
@@ -291,6 +362,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             trackTransitionState = updatedTransition,
                             folders = visibleFolders,
                             homeStats = homeStats,
+                            repeatMode = syncedRepeatMode,
                             replayGainEnabled = bundle.settings.replayGainEnabled,
                             bluetoothAutoResumeEnabled = bundle.settings.bluetoothAutoResumeEnabled,
                             autoIgnoreSystemAudioEnabled = bundle.settings.autoIgnoreSystemAudioEnabled,
@@ -328,9 +400,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         positionTickerJob = viewModelScope.launch {
             while (isActive) {
                 val player = mediaController
-                if (player != null && player.isPlaying) {
+                if (player != null && player.isConnected && player.isPlaying) {
                     val nowElapsed = SystemClock.elapsedRealtime()
-                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    val pos = resolvePositionWithSeekGrace(player)
                     anchorPositionMs = pos
                     anchorElapsedRealtimeMs = nowElapsed
                     val dur = player.duration.takeIf { it > 0L } ?: _uiState.value.durationMs
@@ -344,7 +416,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     fun currentPlaybackPositionMs(): Long {
         val state = _uiState.value
         val player = mediaController
-        val basePos = if (player != null) anchorPositionMs else state.positionMs
+        val basePos = when {
+            pendingSeekPositionMs != null -> pendingSeekPositionMs ?: state.positionMs
+            player != null && player.isConnected -> anchorPositionMs
+            else -> state.positionMs
+        }
         if (!state.isPlaying) return basePos
         val delta = (SystemClock.elapsedRealtime() - anchorElapsedRealtimeMs).coerceAtLeast(0L)
         val maxDur = state.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
@@ -576,20 +652,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {
         val queue = sourceList.ifEmpty { listOf(track) }
         val startIndex = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
-        val controller = mediaController ?: return
+        userInteractedBeforeColdRestore = true
+        pendingSeekPositionMs = null
+        lastExplicitSeekElapsedMs = 0L
+        lastExplicitSeekTargetMs = 0L
         pendingSkipDirections.clear()
         val transition = nextTransitionState(queue[startIndex], 1)
-
-        val mediaItems = queue.map { it.toMediaItem() }
-        controller.setMediaItems(mediaItems, startIndex, 0L)
-        if (hasReceivedInitialSettings) {
-            val expectedRepeat = mapToPlayerRepeatMode(_uiState.value.repeatMode)
-            if (controller.repeatMode != expectedRepeat) {
-                controller.repeatMode = expectedRepeat
-            }
-        }
-        controller.prepare()
-        controller.play()
 
         anchorPositionMs = 0L
         anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
@@ -609,6 +677,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             )
         }
         loadActiveTrackDetails(queue[startIndex])
+
+        val mediaItems = queue.map { it.toMediaItem() }
+        withConnectedController { controller ->
+            controller.setMediaItems(mediaItems, startIndex, 0L)
+            controller.prepare()
+            controller.play()
+        }
     }
 
     override fun onPlayShuffled(sourceList: List<AudioTrack>) {
@@ -816,80 +891,200 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onTogglePlayPause() {
-        val controller = mediaController ?: return
-        if (controller.isPlaying) {
-            controller.pause()
-        } else {
-            if (controller.playbackState == Player.STATE_IDLE && _uiState.value.queue.isNotEmpty()) {
-                controller.prepare()
+        userInteractedBeforeColdRestore = true
+        val currentState = _uiState.value
+        val activeController = mediaController?.takeIf { it.isConnected }
+        if (activeController != null && activeController.isPlaying) {
+            pendingSeekPositionMs = null
+            activeController.pause()
+            return
+        }
+
+        val targetStartPos = pendingSeekPositionMs
+            ?: if (activeController == null || activeController.mediaItemCount == 0 || activeController.playbackState == Player.STATE_IDLE) {
+                anchorPositionMs.coerceAtLeast(currentState.positionMs).coerceAtLeast(0L)
+            } else {
+                null
             }
-            controller.play()
+
+        withConnectedController { controller ->
+            if (controller.isPlaying) {
+                pendingSeekPositionMs = null
+                controller.pause()
+                return@withConnectedController
+            }
+
+            if (controller.mediaItemCount == 0) {
+                val queueToRestore = currentState.queue.ifEmpty {
+                    currentState.currentTrack?.let { listOf(it) }.orEmpty()
+                }
+                if (queueToRestore.isEmpty()) return@withConnectedController
+                val startIdx = currentState.currentQueueIndex.coerceIn(0, queueToRestore.lastIndex)
+                val seekPos = (pendingSeekPositionMs ?: targetStartPos ?: 0L).coerceAtLeast(0L)
+                if (seekPos > 0L) {
+                    lastExplicitSeekTargetMs = seekPos
+                    lastExplicitSeekElapsedMs = SystemClock.elapsedRealtime()
+                    anchorPositionMs = seekPos
+                    anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                }
+                controller.setMediaItems(queueToRestore.map { it.toMediaItem() }, startIdx, seekPos)
+                controller.prepare()
+                controller.play()
+                pendingSeekPositionMs = null
+            } else {
+                val requestedSeek = pendingSeekPositionMs ?: targetStartPos
+                when {
+                    requestedSeek != null -> {
+                        if (controller.playbackState == Player.STATE_IDLE) {
+                            controller.prepare()
+                        }
+                        lastExplicitSeekTargetMs = requestedSeek
+                        lastExplicitSeekElapsedMs = SystemClock.elapsedRealtime()
+                        anchorPositionMs = requestedSeek
+                        anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                        controller.seekTo(requestedSeek)
+                    }
+                    controller.playbackState == Player.STATE_ENDED -> {
+                        controller.seekTo(0L)
+                    }
+                    controller.playbackState == Player.STATE_IDLE -> {
+                        controller.prepare()
+                    }
+                }
+                controller.play()
+                pendingSeekPositionMs = null
+            }
         }
     }
 
     override fun onSkipNext() {
-        val controller = mediaController ?: return
-        enqueueSkipDirection(1)
-        if (controller.playbackState == Player.STATE_IDLE && controller.mediaItemCount > 0) {
-            controller.prepare()
-        }
-        if (controller.hasNextMediaItem()) {
-            controller.seekToNextMediaItem()
-            controller.play()
-        } else if (controller.mediaItemCount > 0) {
-            controller.seekToDefaultPosition(0)
-            controller.play()
+        userInteractedBeforeColdRestore = true
+        pendingSeekPositionMs = null
+        lastExplicitSeekElapsedMs = 0L
+        lastExplicitSeekTargetMs = 0L
+        withConnectedController { controller ->
+            enqueueSkipDirection(1)
+            if (controller.mediaItemCount == 0 && _uiState.value.queue.isNotEmpty()) {
+                val queue = _uiState.value.queue
+                val idx = (_uiState.value.currentQueueIndex + 1).let { if (it in queue.indices) it else 0 }
+                controller.setMediaItems(queue.map { it.toMediaItem() }, idx, 0L)
+                controller.prepare()
+                controller.play()
+                return@withConnectedController
+            }
+            if (controller.playbackState == Player.STATE_IDLE && controller.mediaItemCount > 0) {
+                controller.prepare()
+            }
+            if (controller.hasNextMediaItem()) {
+                controller.seekToNextMediaItem()
+                controller.play()
+            } else if (controller.mediaItemCount > 0) {
+                controller.seekToDefaultPosition(0)
+                controller.play()
+            }
         }
     }
 
     override fun onSkipPrevious() {
-        val controller = mediaController ?: return
-        if (controller.currentPosition > 3_500L) {
-            controller.seekTo(0L)
-            anchorPositionMs = 0L
-            anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
-            _uiState.update { it.copy(positionMs = 0L) }
-        } else if (controller.hasPreviousMediaItem()) {
-            enqueueSkipDirection(-1)
-            if (controller.playbackState == Player.STATE_IDLE) {
-                controller.prepare()
-            }
-            controller.seekToPreviousMediaItem()
-            controller.play()
-        } else {
-            if (controller.mediaItemCount > 1 && controller.repeatMode == Player.REPEAT_MODE_ALL) {
-                enqueueSkipDirection(-1)
-                controller.seekToDefaultPosition(controller.mediaItemCount - 1)
-                controller.play()
-            } else {
+        userInteractedBeforeColdRestore = true
+        pendingSeekPositionMs = null
+        lastExplicitSeekElapsedMs = 0L
+        lastExplicitSeekTargetMs = 0L
+        withConnectedController { controller ->
+            if (controller.currentPosition > 3_500L) {
                 controller.seekTo(0L)
                 anchorPositionMs = 0L
                 anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
                 _uiState.update { it.copy(positionMs = 0L) }
+            } else if (controller.hasPreviousMediaItem()) {
+                enqueueSkipDirection(-1)
+                if (controller.playbackState == Player.STATE_IDLE) {
+                    controller.prepare()
+                }
+                controller.seekToPreviousMediaItem()
+                controller.play()
+            } else {
+                if (controller.mediaItemCount > 1 && controller.repeatMode == Player.REPEAT_MODE_ALL) {
+                    enqueueSkipDirection(-1)
+                    controller.seekToDefaultPosition(controller.mediaItemCount - 1)
+                    controller.play()
+                } else {
+                    controller.seekTo(0L)
+                    anchorPositionMs = 0L
+                    anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+                    _uiState.update { it.copy(positionMs = 0L) }
+                }
             }
         }
     }
 
     override fun onSeekTo(positionMs: Long) {
-        val controller = mediaController ?: return
-        val target = positionMs.coerceAtLeast(0L)
-        controller.seekTo(target)
+        userInteractedBeforeColdRestore = true
+        val state = _uiState.value
+        val activeController = mediaController?.takeIf { it.isConnected }
+        val maxDurationMs = activeController?.duration?.takeIf { it > 0L }
+            ?: state.durationMs.takeIf { it > 0L }
+            ?: state.currentTrack?.durationMs?.takeIf { it > 0L }
+            ?: 0L
+        val target = if (maxDurationMs > 0L) {
+            positionMs.coerceIn(0L, maxDurationMs)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        lastExplicitSeekTargetMs = target
+        lastExplicitSeekElapsedMs = now
         anchorPositionMs = target
-        anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
+        anchorElapsedRealtimeMs = now
+
+        val isPlayingNow = activeController?.isPlaying ?: state.isPlaying
+        pendingSeekPositionMs = if (!isPlayingNow || activeController == null || activeController.mediaItemCount == 0) {
+            target
+        } else {
+            null
+        }
         _uiState.update { it.copy(positionMs = target) }
+
+        withConnectedController { controller ->
+            if (controller.mediaItemCount == 0) {
+                val queueToRestore = _uiState.value.queue.ifEmpty {
+                    _uiState.value.currentTrack?.let { listOf(it) }.orEmpty()
+                }
+                if (queueToRestore.isNotEmpty()) {
+                    val idx = _uiState.value.currentQueueIndex.coerceIn(0, queueToRestore.lastIndex)
+                    controller.setMediaItems(queueToRestore.map { it.toMediaItem() }, idx, target)
+                    controller.prepare()
+                }
+                return@withConnectedController
+            }
+            if (controller.playbackState == Player.STATE_IDLE) {
+                controller.prepare()
+            }
+            controller.seekTo(target)
+        }
     }
 
     override fun onToggleShuffle() {
-        val controller = mediaController ?: return
-        controller.shuffleModeEnabled = !controller.shuffleModeEnabled
+        withConnectedController { controller ->
+            controller.shuffleModeEnabled = !controller.shuffleModeEnabled
+        }
     }
 
     override fun onCycleRepeatMode() {
-        val controller = mediaController ?: return
-        controller.repeatMode = when (controller.repeatMode) {
+        val currentPlayerMode = mediaController?.takeIf { it.isConnected }?.repeatMode
+            ?: mapToPlayerRepeatMode(_uiState.value.repeatMode)
+        val nextPlayerMode = when (currentPlayerMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_OFF
+        }
+        _uiState.update { it.copy(repeatMode = mapRepeatMode(nextPlayerMode)) }
+        viewModelScope.launch {
+            repository.setRepeatMode(nextPlayerMode)
+        }
+        withConnectedController { controller ->
+            controller.repeatMode = nextPlayerMode
         }
     }
 
@@ -1084,21 +1279,44 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     private fun syncFullControllerState(controller: MediaController) {
         syncAnchorFromPlayer()
+        val resolvedPos = resolvePositionWithSeekGrace(controller)
         _uiState.update {
             it.copy(
                 isPlaying = resolveEffectivePlaying(controller),
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = mapRepeatMode(controller.repeatMode),
                 durationMs = controller.duration.takeIf { d -> d > 0L } ?: it.durationMs,
-                positionMs = controller.currentPosition.coerceAtLeast(0L),
+                positionMs = resolvedPos,
             )
         }
         syncActiveTrackFromPlayer()
     }
 
+    private fun resolvePositionWithSeekGrace(player: Player): Long {
+        val reported = player.currentPosition.coerceAtLeast(0L)
+        val pendingSeek = pendingSeekPositionMs
+        if (pendingSeek != null) {
+            return if (kotlin.math.abs(reported - pendingSeek) <= 350L && player.isPlaying) {
+                pendingSeekPositionMs = null
+                reported
+            } else {
+                pendingSeek
+            }
+        }
+        val elapsedSinceSeek = SystemClock.elapsedRealtime() - lastExplicitSeekElapsedMs
+        if (lastExplicitSeekElapsedMs > 0L &&
+            elapsedSinceSeek < 900L &&
+            reported < 300L &&
+            lastExplicitSeekTargetMs > 500L
+        ) {
+            return lastExplicitSeekTargetMs
+        }
+        return reported
+    }
+
     private fun syncAnchorFromPlayer() {
         val player = mediaController ?: return
-        anchorPositionMs = player.currentPosition.coerceAtLeast(0L)
+        anchorPositionMs = resolvePositionWithSeekGrace(player)
         anchorElapsedRealtimeMs = SystemClock.elapsedRealtime()
     }
 
@@ -1164,6 +1382,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             state.trackTransitionState
         }
 
+        val resolvedPos = resolvePositionWithSeekGrace(player)
         val duration = player.duration.takeIf { it > 0L } ?: matchedTrack?.durationMs ?: 0L
         val resolvedOffset = matchedTrack?.let { state.trackLyricOffsets[it.id] ?: 0L } ?: 0L
         _uiState.update {
@@ -1174,7 +1393,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 trackTransitionSequence = nextTransition?.sequenceId ?: it.trackTransitionSequence,
                 currentQueueIndex = if (index in resolvedQueue.indices) index else it.currentQueueIndex,
                 trackTransitionDirection = resolvedDirection,
-                positionMs = player.currentPosition.coerceAtLeast(0L),
+                positionMs = resolvedPos,
                 durationMs = duration,
                 activeLyricOffsetMs = resolvedOffset,
             )
@@ -1185,7 +1404,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     private fun maybeRestoreLastPlaybackSnapshot() {
-        if (attemptedColdRestore) return
+        if (attemptedColdRestore || userInteractedBeforeColdRestore) return
         val controller = mediaController ?: return
         val availableTracks = allScannedTracks.ifEmpty { _uiState.value.tracks }
         if (availableTracks.isEmpty()) return
@@ -1198,6 +1417,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         viewModelScope.launch {
             val snapshot = repository.getPlaybackSnapshot() ?: return@launch
+            if (userInteractedBeforeColdRestore) return@launch
             val trackById = availableTracks.associateBy { it.id }
             val restoredQueue = snapshot.queueIds().mapNotNull { trackById[it] }
                 .ifEmpty {
@@ -1206,7 +1426,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             if (restoredQueue.isEmpty()) return@launch
 
             val activeController = mediaController ?: return@launch
-            if (activeController.mediaItemCount > 0) {
+            if (activeController.mediaItemCount > 0 || userInteractedBeforeColdRestore) {
                 syncActiveTrackFromPlayer()
                 return@launch
             }
