@@ -227,6 +227,7 @@ interface PlayerCallbacks {
     fun onCycleRepeatMode()
     fun onToggleLyrics()
     fun onCloseLyrics()
+    fun onLyricsImported(trackId: Long, lyrics: LyricsContent)
     fun adjustLyricOffset(trackId: Long, deltaMs: Long)
     fun resetLyricOffset(trackId: Long)
     fun setSleepTimer(option: SleepTimerOption)

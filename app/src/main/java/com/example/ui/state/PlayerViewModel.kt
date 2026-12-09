@@ -23,6 +23,7 @@ import com.example.data.AudioTrack
 import com.example.data.EditableTrackMetadata
 import com.example.data.ExcludedFolderEntity
 import com.example.data.LibraryPreferencesRepository
+import com.example.data.LyricsContent
 import com.example.data.LyricsLoader
 import com.example.data.MediaStoreScanner
 import com.example.data.PlaylistEntity
@@ -848,6 +849,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onCloseLyrics() {
         _uiState.update { it.copy(isLyricsExpanded = false) }
+    }
+
+    override fun onLyricsImported(trackId: Long, lyrics: LyricsContent) {
+        _uiState.update { state ->
+            if (state.currentTrack?.id == trackId) {
+                state.copy(
+                    lyrics = lyrics,
+                    isLoadingLyrics = false,
+                )
+            } else {
+                state
+            }
+        }
     }
 
     override fun adjustLyricOffset(trackId: Long, deltaMs: Long) {

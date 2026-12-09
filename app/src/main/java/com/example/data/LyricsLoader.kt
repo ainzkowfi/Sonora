@@ -1,7 +1,10 @@
 package com.example.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
+import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.Dispatchers
@@ -36,20 +39,136 @@ object LyricsLoader {
 
     suspend fun loadLyrics(context: Context, track: AudioTrack): LyricsContent? =
         withContext(Dispatchers.IO) {
-            // 1. Inspect embedded song metadata FIRST (Vorbis LYRICS/UNSYNCEDLYRICS, ID3 USLT/SYLT/TXXX, MP4 ©lyr)
+            // 1. Embedded Audio Tags (Vorbis LYRICS/UNSYNCEDLYRICS, ID3 USLT/SYLT/TXXX, MP4 ©lyr)
             readEmbeddedLyrics(context, track)?.let { rawEmbedded ->
                 val parsed = parseLyricsText(rawEmbedded, sourceLabel = "Embedded")
                 if (parsed != null) return@withContext parsed
             }
 
-            // 2. Fallback to matching sidecar .lrc file in the same directory ONLY if embedded lyrics are absent/blank
+            // 2. Sidecar .lrc file alongside the audio file
             readSidecarLrc(context, track)?.let { rawLrc ->
                 val parsed = parseLyricsText(rawLrc, sourceLabel = "LRC")
                 if (parsed != null) return@withContext parsed
             }
 
+            // 3. Offline Room ImportedLyricsEntity fallback
+            val imported = runCatching {
+                AppDatabase.getInstance(context).importedLyricsDao().getImportedLyrics(track.id)
+            }.getOrNull()
+            if (imported != null && imported.lyricsContent.isNotBlank()) {
+                val parsed = parseLyricsText(imported.lyricsContent, sourceLabel = "Imported")
+                if (parsed != null) return@withContext parsed
+            }
+
             null
         }
+
+    suspend fun importLyrics(
+        context: Context,
+        track: AudioTrack,
+        candidate: LyricCandidate,
+    ): LyricsContent? = withContext(Dispatchers.IO) {
+        val rawLyrics = candidate.preferredRawLyrics ?: return@withContext null
+        val sidecarSaved = tryWriteSidecarLrc(context, track, rawLyrics)
+        val parsed = parseLyricsText(
+            rawText = rawLyrics,
+            sourceLabel = if (sidecarSaved) "LRC" else "Imported",
+        ) ?: return@withContext null
+
+        AppDatabase.getInstance(context).importedLyricsDao().upsertImportedLyrics(
+            ImportedLyricsEntity(
+                trackId = track.id,
+                lyricsContent = rawLyrics,
+                isSynced = parsed.isSynced,
+            )
+        )
+        parsed
+    }
+
+    fun extractPreviewSnippet(rawLyrics: String, maxLines: Int = 3): String {
+        return rawLyrics
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .lines()
+            .asSequence()
+            .map { line -> sanitizeLyricText(LRC_TAG_REGEX.replace(line, "")) }
+            .filter { it.isNotEmpty() && !METADATA_TAG_REGEX.matches(it) }
+            .take(maxLines)
+            .joinToString("\n")
+    }
+
+    private fun tryWriteSidecarLrc(
+        context: Context,
+        track: AudioTrack,
+        rawLyrics: String,
+    ): Boolean {
+        if (track.folderPath.isBlank() || track.fileName.isBlank()) return false
+        val baseName = track.fileName.substringBeforeLast('.')
+        val lrcFileName = "$baseName.lrc"
+        val candidatePath = "${track.folderPath}/$lrcFileName"
+
+        // Attempt 1: Direct POSIX file write alongside the audio file
+        val directWritten = runCatching {
+            val directFile = File(candidatePath)
+            directFile.parentFile?.let { parent ->
+                if (!parent.exists()) parent.mkdirs()
+            }
+            directFile.writeText(rawLyrics, Charsets.UTF_8)
+            MediaScannerConnection.scanFile(context, arrayOf(candidatePath), arrayOf("text/plain"), null)
+            true
+        }.getOrDefault(false)
+        if (directWritten) return true
+
+        // Attempt 2: Overwrite existing MediaStore.Files .lrc entry if already indexed
+        val updatedExistingUri = runCatching {
+            val projection = arrayOf(MediaStore.Files.FileColumns._ID)
+            val selection = "${MediaStore.Files.FileColumns.DATA} = ?"
+            val args = arrayOf(candidatePath)
+            context.contentResolver.query(
+                MediaStore.Files.getContentUri("external"),
+                projection,
+                selection,
+                args,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val fileId = cursor.getLong(0)
+                    val uri = MediaStore.Files.getContentUri("external", fileId)
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        out.write(rawLyrics.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    true
+                } else {
+                    false
+                }
+            } ?: false
+        }.getOrDefault(false)
+        if (updatedExistingUri) return true
+
+        // Attempt 3: Scoped-storage MediaStore insertion via RELATIVE_PATH when inside primary external storage
+        return runCatching {
+            val extRoot = Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+            val normalizedFolder = track.folderPath.trimEnd('/')
+            if (!normalizedFolder.startsWith(extRoot)) return@runCatching false
+            val relativePath = normalizedFolder.removePrefix(extRoot).trimStart('/')
+                .let { if (it.isEmpty()) "" else "$it/" }
+            val values = ContentValues().apply {
+                put(MediaStore.Files.FileColumns.DISPLAY_NAME, lrcFileName)
+                put(MediaStore.Files.FileColumns.MIME_TYPE, "application/lrc")
+                put(MediaStore.Files.FileColumns.RELATIVE_PATH, relativePath)
+            }
+            val insertedUri = context.contentResolver.insert(
+                MediaStore.Files.getContentUri("external"),
+                values,
+            ) ?: return@runCatching false
+            context.contentResolver.openOutputStream(insertedUri, "wt")?.use { out ->
+                out.write(rawLyrics.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            true
+        }.getOrDefault(false)
+    }
 
     private fun readSidecarLrc(context: Context, track: AudioTrack): String? {
         if (track.folderPath.isBlank() || track.fileName.isBlank()) return null

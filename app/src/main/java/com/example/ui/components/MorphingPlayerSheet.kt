@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -106,7 +107,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -128,7 +128,6 @@ import androidx.compose.ui.util.lerp as lerpFloat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
-import com.example.data.LyricsContent
 import com.example.playback.AudioSpec
 import com.example.playback.SleepTimerOption
 import com.example.ui.state.AppTab
@@ -176,6 +175,7 @@ fun MorphingPlayerSheet(
     var showAudioSpecPopover by remember { mutableStateOf(false) }
     var showEditMetadataSheet by remember { mutableStateOf(false) }
     var showLyricOffsetBar by remember { mutableStateOf(false) }
+    var showLyricFinderSheet by remember { mutableStateOf(false) }
 
     var coverHeartBurstTrigger by remember { mutableIntStateOf(0) }
     var titleHeartBurstTrigger by remember { mutableIntStateOf(0) }
@@ -205,6 +205,7 @@ fun MorphingPlayerSheet(
     LaunchedEffect(state.isLyricsExpanded, activeTrack.id) {
         if (!state.isLyricsExpanded) {
             showLyricOffsetBar = false
+            showLyricFinderSheet = false
         }
     }
 
@@ -288,7 +289,7 @@ fun MorphingPlayerSheet(
         val topHandleBottomY = statusTopPadding + 8.dp + 4.dp
         val heroTopY = topHandleBottomY + 32.dp
         val bottomNavSafePad = navBottomPadding + 16.dp
-        val lowerStackHeight = 276.dp // 16dp + 20dp lyric + 16dp + 40dp scrubber + 32dp + 72dp transport + 32dp + 48dp utilities
+        val lowerStackHeight = 248.dp // 24dp + 40dp scrubber + 32dp + 72dp transport + 32dp + 48dp utilities
         val expandedTitleRowHeight = 52.dp
         val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - expandedTitleRowHeight)
             .coerceAtLeast(heroTopY + 160.dp + 32.dp)
@@ -305,7 +306,7 @@ fun MorphingPlayerSheet(
         val expandedCoverSize = lerp(heroTargetSize, lyricsCoverSize, lyricsFraction)
         val expandedCoverX = lerp(heroTargetX, lyricsCoverX, lyricsFraction)
         val expandedCoverY = lerp(heroTargetY, lyricsCoverY, lyricsFraction)
-        val expandedCoverRadius = lerp(14.dp, 8.dp, lyricsFraction)
+        val expandedCoverRadius = lerp(18.dp, 8.dp, lyricsFraction)
 
         // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics)
         val miniCoverSize = 48.dp
@@ -316,49 +317,6 @@ fun MorphingPlayerSheet(
         val coverY = lerp(miniCoverY, expandedCoverY, progress)
         val coverCornerRadius = lerp(8.dp, expandedCoverRadius, progress)
 
-        // Animated Sliding & Spinning Vinyl Record (33 1/3 RPM = 200°/s, ~20% right crescent peek)
-        val isVinylDeployed = state.isPlaying && progress > 0.6f && !state.isLyricsExpanded
-        val vinylSlideSpring = remember {
-            spring<Dp>(dampingRatio = 0.85f, stiffness = 140f)
-        }
-        val rawCoverSlideDp by animateDpAsState(
-            targetValue = if (isVinylDeployed) (-20).dp else 0.dp,
-            animationSpec = vinylSlideSpring,
-            label = "cover_vinyl_slide_x",
-        )
-        val rawVinylSlideDp by animateDpAsState(
-            targetValue = if (isVinylDeployed) 26.dp else 0.dp,
-            animationSpec = vinylSlideSpring,
-            label = "vinyl_disc_slide_x",
-        )
-        val vinylActiveScale = (((progress - 0.45f) / 0.55f).coerceIn(0f, 1f)) * (1f - lyricsFraction)
-        val coverVinylOffsetX = rawCoverSlideDp * vinylActiveScale
-        val vinylDiscOffsetX = rawVinylSlideDp * vinylActiveScale
-
-        var vinylRotationDeg by remember { mutableFloatStateOf(0f) }
-        var vinylAngularVelDegPerSec by remember { mutableFloatStateOf(0f) }
-        val targetAngularVel = if (isVinylDeployed) 200f else 0f
-
-        LaunchedEffect(targetAngularVel) {
-            var lastNanos = 0L
-            while (targetAngularVel > 0f || vinylAngularVelDegPerSec > 0.25f) {
-                withFrameNanos { frameNanos ->
-                    if (lastNanos != 0L) {
-                        val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                        val responseRate = if (targetAngularVel > vinylAngularVelDegPerSec) 6.5f else 3.2f
-                        vinylAngularVelDegPerSec += (targetAngularVel - vinylAngularVelDegPerSec) *
-                            (responseRate * dt).coerceIn(0f, 1f)
-                        if (targetAngularVel == 0f && vinylAngularVelDegPerSec < 0.25f) {
-                            vinylAngularVelDegPerSec = 0f
-                        }
-                        vinylRotationDeg = (vinylRotationDeg + vinylAngularVelDegPerSec * dt) % 360f
-                    }
-                    lastNanos = frameNanos
-                }
-            }
-            vinylAngularVelDegPerSec = 0f
-        }
-
         // Title & Artist/Album Interpolated Coordinates
         val miniTitleX = miniCoverX + miniCoverSize + 12.dp // 76.dp
         val miniTitleY = (ThemeTokens.MiniPlayerHeight - 42.dp) / 2f
@@ -368,7 +326,8 @@ fun MorphingPlayerSheet(
         val heroTitleWidth = (totalWidth - 48.dp - 40.dp - 16.dp).coerceAtLeast(140.dp)
         val lyricsTitleX = lyricsCoverX + lyricsCoverSize + 12.dp
         val lyricsTitleY = topHandleBottomY + 8.dp
-        val lyricsTitleWidth = (totalWidth - lyricsTitleX - 24.dp - 64.dp).coerceAtLeast(120.dp)
+        val lyricsRightReserve = if (state.lyrics?.isSynced == true) 112.dp else 56.dp
+        val lyricsTitleWidth = (totalWidth - lyricsTitleX - 24.dp - lyricsRightReserve).coerceAtLeast(100.dp)
 
         val titleX = lerp(miniTitleX, lerp(heroTitleX, lyricsTitleX, lyricsFraction), progress)
         val titleY = lerp(miniTitleY, lerp(expandedTitleY, lyricsTitleY, lyricsFraction), progress)
@@ -531,44 +490,67 @@ fun MorphingPlayerSheet(
                             .testTag("player_drag_handle"),
                     )
 
-                    // Lyrics Mode -> Offset Chip in Top-Right
-                    if (state.isLyricsExpanded && state.lyrics?.isSynced == true) {
-                        val offsetSec = state.activeLyricOffsetMs / 1000f
-                        val offsetButtonText = when {
-                            state.activeLyricOffsetMs > 0L -> String.format(Locale.US, "+%.1fs", offsetSec)
-                            state.activeLyricOffsetMs < 0L -> String.format(Locale.US, "%.1fs", offsetSec)
-                            else -> "0.0s"
-                        }
-                        Box(
+                    // Lyrics Mode -> Offset Chip (when synced) + Search Lyrics Icon in Top-Right Docked Header
+                    if (state.isLyricsExpanded) {
+                        Row(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .padding(top = topHandleBottomY + 16.dp, end = 24.dp),
+                                .padding(top = topHandleBottomY + 6.dp, end = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                text = offsetButtonText,
-                                color = if (showLyricOffsetBar || state.activeLyricOffsetMs != 0L) {
-                                    ThemeTokens.CrimsonAccent
-                                } else {
-                                    ThemeTokens.TextSecondary
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = TextStyle(fontFeatureSettings = "tnum"),
+                            if (state.lyrics?.isSynced == true) {
+                                val offsetSec = state.activeLyricOffsetMs / 1000f
+                                val offsetButtonText = when {
+                                    state.activeLyricOffsetMs > 0L -> String.format(Locale.US, "+%.1fs", offsetSec)
+                                    state.activeLyricOffsetMs < 0L -> String.format(Locale.US, "%.1fs", offsetSec)
+                                    else -> "0.0s"
+                                }
+                                Text(
+                                    text = offsetButtonText,
+                                    color = if (showLyricOffsetBar || state.activeLyricOffsetMs != 0L) {
+                                        ThemeTokens.CrimsonAccent
+                                    } else {
+                                        ThemeTokens.TextSecondary
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (showLyricOffsetBar) Color.White.copy(alpha = 0.16f)
+                                            else Color.White.copy(alpha = 0.08f)
+                                        )
+                                        .border(
+                                            width = 0.5.dp,
+                                            color = Color.White.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(14.dp),
+                                        )
+                                        .tactilePress { showLyricOffsetBar = !showLyricOffsetBar }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        .testTag("lyric_offset_toggle_button"),
+                                )
+                            }
+
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(
-                                        if (showLyricOffsetBar) Color.White.copy(alpha = 0.16f)
-                                        else Color.White.copy(alpha = 0.08f)
-                                    )
-                                    .border(
-                                        width = 0.5.dp,
-                                        color = Color.White.copy(alpha = 0.14f),
-                                        shape = RoundedCornerShape(14.dp),
-                                    )
-                                    .tactilePress { showLyricOffsetBar = !showLyricOffsetBar }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("lyric_offset_toggle_button"),
-                            )
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .tactilePress {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showLyricFinderSheet = true
+                                    }
+                                    .testTag("lyrics_finder_header_button"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "Find lyrics",
+                                    tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
                     }
 
@@ -594,15 +576,22 @@ fun MorphingPlayerSheet(
                             isPlaying = state.isPlaying,
                             positionProvider = positionProvider,
                             onSeekToLine = { ts -> callbacks.onSeekTo(ts) },
+                            track = activeTrack,
                             lyricOffsetMs = state.activeLyricOffsetMs,
                             showOffsetControls = showLyricOffsetBar && state.lyrics?.isSynced == true,
                             onAdjustOffset = { deltaMs -> callbacks.adjustLyricOffset(activeTrack.id, deltaMs) },
                             onResetOffset = { callbacks.resetLyricOffset(activeTrack.id) },
+                            showLyricFinder = showLyricFinderSheet,
+                            onOpenLyricFinder = { showLyricFinderSheet = true },
+                            onDismissLyricFinder = { showLyricFinderSheet = false },
+                            onLyricsImported = { imported ->
+                                callbacks.onLyricsImported(activeTrack.id, imported)
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
 
-                    // Bottom Controls Column: Title/Heart Row + 16dp + Scrubber + 32dp + Transport + 32dp + Utilities + 16dp bottom
+                    // Bottom Controls Column: Title/Heart Row + 24dp + Scrubber + 32dp + Transport + 32dp + Utilities + 16dp bottom
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -636,23 +625,7 @@ fun MorphingPlayerSheet(
                                     modifier = Modifier.testTag("full_player_favorite_button"),
                                 )
                             }
-                            Spacer(modifier = Modifier.height(16.dp))
-                            InlineActiveLyricPreview(
-                                trackId = activeTrack.id,
-                                lyrics = state.lyrics,
-                                isLoading = state.isLoadingLyrics,
-                                isPlaying = state.isPlaying,
-                                positionProvider = positionProvider,
-                                lyricOffsetMs = state.activeLyricOffsetMs,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    callbacks.onToggleLyrics()
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(20.dp),
-                            )
-                            Spacer(modifier = Modifier.height(16.dp))
+                            Spacer(modifier = Modifier.height(24.dp))
                         }
 
                         // 120Hz / 144Hz Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with 8.dp timestamp gap
@@ -893,34 +866,7 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 3.5: Spinning Vinyl Record Disc (94% size, ~20% right crescent peek when playing)
-            val isVinylVisible = vinylActiveScale > 0.01f && (
-                isVinylDeployed ||
-                    abs(rawVinylSlideDp.value) > 0.4f ||
-                    abs(rawCoverSlideDp.value) > 0.4f ||
-                    vinylAngularVelDegPerSec > 0.5f
-                )
-            if (isVinylVisible) {
-                val vinylSize = coverSize * 0.94f
-                val centerLabelSize = vinylSize * 0.37f
-                val vinylBaseX = coverX + swipeDeltaDp + (coverSize - vinylSize) / 2f
-                val vinylBaseY = coverY + (coverSize - vinylSize) / 2f
-                VinylRecordDisc(
-                    track = activeTrack,
-                    discSize = vinylSize,
-                    centerLabelSize = centerLabelSize,
-                    rotationDeg = vinylRotationDeg,
-                    alpha = vinylActiveScale,
-                    modifier = Modifier
-                        .offset(x = vinylBaseX, y = vinylBaseY)
-                        .graphicsLayer {
-                            translationX = with(density) { vinylDiscOffsetX.toPx() }
-                        }
-                        .testTag("hero_vinyl_disc"),
-                )
-            }
-
-            // Layer 4: Unblurred Foreground Cover Art at Full 1.0f Scale with Directional Slide Transition & Double-Tap Heart Burst
+            // Layer 4: Centered Unblurred Foreground Cover Art with Ambient Drop Shadow & Double-Tap Heart Burst
             val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded
             val transitionState = state.trackTransitionState ?: TrackTransitionState(
                 track = activeTrack,
@@ -931,16 +877,13 @@ fun MorphingPlayerSheet(
             Box(
                 modifier = Modifier
                     .offset(x = coverX + swipeDeltaDp, y = coverY)
-                    .graphicsLayer {
-                        translationX = with(density) { coverVinylOffsetX.toPx() }
-                    }
                     .size(coverSize)
                     .then(
                         if (progress > 0.25f && !state.isLyricsExpanded) {
                             Modifier.shadow(
-                                elevation = (22f * progress).dp,
+                                elevation = (24f * progress).dp,
                                 shape = RoundedCornerShape(coverCornerRadius),
-                                ambientColor = Color.Black.copy(alpha = 0.65f),
+                                ambientColor = Color.Black.copy(alpha = 0.55f),
                                 spotColor = Color.Black.copy(alpha = 0.65f),
                             )
                         } else {
@@ -1266,220 +1209,6 @@ private fun MorphingPlayPauseIcon(
 
         drawPath(path = leftPath, color = color)
         drawPath(path = rightPath, color = color)
-    }
-}
-
-@Composable
-private fun InlineActiveLyricPreview(
-    trackId: Long,
-    lyrics: LyricsContent?,
-    isLoading: Boolean,
-    isPlaying: Boolean,
-    positionProvider: () -> Long,
-    lyricOffsetMs: Long,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var framePositionMs by remember(trackId) { mutableLongStateOf(positionProvider()) }
-
-    LaunchedEffect(trackId, lyrics, isPlaying) {
-        framePositionMs = positionProvider()
-        if (lyrics == null || !lyrics.isSynced || !isPlaying) return@LaunchedEffect
-        while (true) {
-            withFrameNanos {
-                framePositionMs = positionProvider()
-            }
-        }
-    }
-
-    val previewText = when {
-        isLoading -> "Loading lyrics..."
-        lyrics == null || lyrics.lines.isEmpty() -> "No lyrics available"
-        !lyrics.isSynced -> lyrics.lines.firstOrNull { it.text.isNotBlank() }?.text ?: "No lyrics available"
-        else -> {
-            val effectivePosMs = (framePositionMs + lyricOffsetMs).coerceAtLeast(0L)
-            var activeText: String? = null
-            for (line in lyrics.lines) {
-                val ts = line.timestampMs ?: continue
-                if (ts <= effectivePosMs) {
-                    if (line.text.isNotBlank()) activeText = line.text
-                } else {
-                    break
-                }
-            }
-            activeText
-                ?: lyrics.lines.firstOrNull { it.text.isNotBlank() }?.text
-                ?: "No lyrics available"
-        }
-    }
-
-    Box(
-        modifier = modifier
-            .tactilePress(onClick = onClick)
-            .testTag("inline_active_lyric_preview"),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        AnimatedContent(
-            targetState = previewText,
-            transitionSpec = {
-                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
-            },
-            label = "inline_lyric_preview_crossfade",
-        ) { line ->
-            Text(
-                text = line,
-                color = Color.White.copy(alpha = 0.70f),
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-}
-
-@Composable
-private fun VinylRecordDisc(
-    track: AudioTrack,
-    discSize: Dp,
-    centerLabelSize: Dp,
-    rotationDeg: Float,
-    alpha: Float,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    var labelLoadFailed by remember(track.artworkUri) { mutableStateOf(false) }
-
-    Box(
-        modifier = modifier
-            .size(discSize)
-            .graphicsLayer { this.alpha = alpha }
-            .shadow(
-                elevation = (14f * alpha).dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.7f),
-                spotColor = Color.Black.copy(alpha = 0.7f),
-            )
-            .clip(CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        // Rotating vinyl body + concentric micro-grooves + rotating center artwork label
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer { rotationZ = rotationDeg },
-            contentAlignment = Alignment.Center,
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val outerR = size.minDimension / 2f
-                val labelR = (centerLabelSize.toPx() / 2f).coerceAtLeast(outerR * 0.25f)
-
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xFF1E1E22),
-                            Color(0xFF0E0E10),
-                            Color(0xFF17171A),
-                        ),
-                        center = center,
-                        radius = outerR,
-                    ),
-                    radius = outerR,
-                    center = center,
-                )
-
-                val grooveCount = 26
-                val grooveStart = labelR + 3.dp.toPx()
-                val grooveEnd = outerR - 3.dp.toPx()
-                val step = ((grooveEnd - grooveStart) / grooveCount).coerceAtLeast(1.2f)
-                for (i in 0..grooveCount) {
-                    val r = grooveStart + i * step
-                    if (r >= grooveEnd) break
-                    drawCircle(
-                        color = if (i % 3 == 0) Color.White.copy(alpha = 0.055f) else Color.Black.copy(alpha = 0.36f),
-                        radius = r,
-                        center = center,
-                        style = Stroke(width = 0.75.dp.toPx()),
-                    )
-                }
-
-                // Subtle outer rim highlight
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.14f),
-                    radius = outerR - 0.8.dp.toPx(),
-                    center = center,
-                    style = Stroke(width = 1.2.dp.toPx()),
-                )
-            }
-
-            // 76.dp Circular Center Track Label
-            Box(
-                modifier = Modifier
-                    .size(centerLabelSize)
-                    .clip(CircleShape)
-                    .background(Color(0xFF22181A))
-                    .border(
-                        width = 1.dp,
-                        color = Color.White.copy(alpha = 0.18f),
-                        shape = CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (labelLoadFailed) {
-                    Icon(
-                        imageVector = Icons.Rounded.MusicNote,
-                        contentDescription = null,
-                        tint = ThemeTokens.CrimsonAccent,
-                        modifier = Modifier.size((centerLabelSize * 0.42f).coerceAtLeast(16.dp)),
-                    )
-                } else {
-                    AsyncImage(
-                        model = remember(track.artworkUri) {
-                            ImageRequest.Builder(context)
-                                .data(track.artworkUri)
-                                .size(384)
-                                .crossfade(false)
-                                .build()
-                        },
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        onSuccess = { labelLoadFailed = false },
-                        onError = { labelLoadFailed = true },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-
-                // Center spindle hole
-                Box(
-                    modifier = Modifier
-                        .size((discSize * 0.042f).coerceIn(4.dp, 9.dp))
-                        .clip(CircleShape)
-                        .background(Color(0xFF09090A))
-                        .border(
-                            width = 0.8.dp,
-                            color = Color.White.copy(alpha = 0.28f),
-                            shape = CircleShape,
-                        ),
-                )
-            }
-        }
-
-        // Fixed diagonal studio light sheen across the spinning grooves
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCircle(
-                brush = Brush.sweepGradient(
-                    0.00f to Color.Transparent,
-                    0.10f to Color.White.copy(alpha = 0.09f),
-                    0.22f to Color.Transparent,
-                    0.50f to Color.Transparent,
-                    0.60f to Color.White.copy(alpha = 0.08f),
-                    0.72f to Color.Transparent,
-                    1.00f to Color.Transparent,
-                ),
-            )
-        }
     }
 }
 

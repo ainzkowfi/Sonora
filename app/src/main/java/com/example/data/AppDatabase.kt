@@ -124,6 +124,15 @@ data class TrackLyricOffsetEntity(
     val offsetMs: Long = 0L,
 )
 
+@Immutable
+@Entity(tableName = "imported_lyrics")
+data class ImportedLyricsEntity(
+    @PrimaryKey val trackId: Long,
+    val lyricsContent: String,
+    val isSynced: Boolean,
+    val importedAtMs: Long = System.currentTimeMillis(),
+)
+
 @Dao
 interface FavoriteDao {
     @Query("SELECT trackId FROM favorite_tracks ORDER BY addedAtMs DESC")
@@ -370,6 +379,21 @@ interface TrackLyricOffsetDao {
     suspend fun deleteOffset(trackId: Long)
 }
 
+@Dao
+interface ImportedLyricsDao {
+    @Query("SELECT * FROM imported_lyrics WHERE trackId = :trackId LIMIT 1")
+    suspend fun getImportedLyrics(trackId: Long): ImportedLyricsEntity?
+
+    @Query("SELECT * FROM imported_lyrics WHERE trackId = :trackId LIMIT 1")
+    fun observeImportedLyrics(trackId: Long): Flow<ImportedLyricsEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertImportedLyrics(entity: ImportedLyricsEntity)
+
+    @Query("DELETE FROM imported_lyrics WHERE trackId = :trackId")
+    suspend fun deleteImportedLyrics(trackId: Long)
+}
+
 @Database(
     entities = [
         FavoriteTrackEntity::class,
@@ -382,8 +406,9 @@ interface TrackLyricOffsetDao {
         PlaybackSnapshotEntity::class,
         AppSettingsEntity::class,
         TrackLyricOffsetEntity::class,
+        ImportedLyricsEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -396,6 +421,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun playbackSnapshotDao(): PlaybackSnapshotDao
     abstract fun appSettingsDao(): AppSettingsDao
     abstract fun trackLyricOffsetDao(): TrackLyricOffsetDao
+    abstract fun importedLyricsDao(): ImportedLyricsDao
 
     companion object {
         @Volatile
@@ -555,6 +581,22 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `imported_lyrics` (
+                        `trackId` INTEGER NOT NULL,
+                        `lyricsContent` TEXT NOT NULL,
+                        `isSynced` INTEGER NOT NULL,
+                        `importedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -571,6 +613,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
+                        MIGRATION_9_10,
                     )
                     .build()
                     .also { instance = it }
@@ -589,6 +632,7 @@ class LibraryPreferencesRepository(database: AppDatabase) {
     private val playbackSnapshotDao = database.playbackSnapshotDao()
     private val appSettingsDao = database.appSettingsDao()
     private val trackLyricOffsetDao = database.trackLyricOffsetDao()
+    private val importedLyricsDao = database.importedLyricsDao()
 
     val favoriteTrackIds: Flow<Set<Long>> =
         favoriteDao.observeFavoriteTrackIds().map { it.toSet() }
@@ -767,5 +811,23 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         } else {
             trackLyricOffsetDao.upsertOffset(TrackLyricOffsetEntity(trackId = trackId, offsetMs = clamped))
         }
+    }
+
+    suspend fun getImportedLyrics(trackId: Long): ImportedLyricsEntity? {
+        return importedLyricsDao.getImportedLyrics(trackId)
+    }
+
+    suspend fun saveImportedLyrics(trackId: Long, lyricsContent: String, isSynced: Boolean) {
+        importedLyricsDao.upsertImportedLyrics(
+            ImportedLyricsEntity(
+                trackId = trackId,
+                lyricsContent = lyricsContent,
+                isSynced = isSynced,
+            )
+        )
+    }
+
+    suspend fun deleteImportedLyrics(trackId: Long) {
+        importedLyricsDao.deleteImportedLyrics(trackId)
     }
 }

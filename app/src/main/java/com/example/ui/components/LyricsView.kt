@@ -17,25 +17,45 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -49,17 +69,28 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.AudioTrack
+import com.example.data.LyricCandidate
 import com.example.data.LyricLine
 import com.example.data.LyricsContent
+import com.example.data.LyricsFinder
+import com.example.data.LyricsLoader
+import com.example.data.LyricsSearchResult
 import com.example.ui.theme.ThemeTokens
+import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -70,10 +101,15 @@ fun LyricsView(
     isPlaying: Boolean,
     positionProvider: () -> Long,
     onSeekToLine: (Long) -> Unit,
+    track: AudioTrack? = null,
     lyricOffsetMs: Long = 0L,
     showOffsetControls: Boolean = false,
     onAdjustOffset: (Long) -> Unit = {},
     onResetOffset: () -> Unit = {},
+    showLyricFinder: Boolean = false,
+    onOpenLyricFinder: () -> Unit = {},
+    onDismissLyricFinder: () -> Unit = {},
+    onLyricsImported: (LyricsContent) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val listState = rememberLazyListState()
@@ -122,7 +158,7 @@ fun LyricsView(
 
             lyrics == null || lyrics.lines.isEmpty() -> {
                 Column(
-                    modifier = Modifier.padding(horizontal = 36.dp),
+                    modifier = Modifier.padding(horizontal = 32.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -140,11 +176,46 @@ fun LyricsView(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = "Embed LYRICS tags in track metadata or place a matching .lrc file alongside the song.",
+                        text = "Search LRCLIB online, embed LYRICS tags, or place a matching .lrc file alongside the song.",
                         color = ThemeTokens.TextSecondary,
                         fontSize = 14.sp,
                         textAlign = TextAlign.Center,
                     )
+                    if (track != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .border(
+                                    width = 0.6.dp,
+                                    color = Color.White.copy(alpha = 0.22f),
+                                    shape = RoundedCornerShape(24.dp),
+                                )
+                                .tactilePress {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onOpenLyricFinder()
+                                }
+                                .padding(horizontal = 20.dp, vertical = 12.dp)
+                                .testTag("find_lyrics_empty_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = ThemeTokens.TextPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Find Lyrics",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -276,6 +347,513 @@ fun LyricsView(
                         )
                     }
                     item { Spacer(modifier = Modifier.height(24.dp)) }
+                }
+            }
+        }
+    }
+
+    if (showLyricFinder && track != null) {
+        LyricFinderModalSheet(
+            track = track,
+            onDismiss = onDismissLyricFinder,
+            onLyricsImported = onLyricsImported,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LyricFinderModalSheet(
+    track: AudioTrack,
+    onDismiss: () -> Unit,
+    onLyricsImported: (LyricsContent) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var titleQuery by remember(track.id) { mutableStateOf(track.title) }
+    var artistQuery by remember(track.id) {
+        mutableStateOf(
+            track.artist
+                .takeUnless { it.equals("Unknown Artist", ignoreCase = true) }
+                .orEmpty()
+        )
+    }
+    var isSearching by remember(track.id) { mutableStateOf(true) }
+    var errorMessage by remember(track.id) { mutableStateOf<String?>(null) }
+    var candidates by remember(track.id) { mutableStateOf<List<LyricCandidate>>(emptyList()) }
+    var importingCandidateId by remember { mutableStateOf<Long?>(null) }
+    var importError by remember { mutableStateOf<String?>(null) }
+
+    fun executeSearch(useExactMatch: Boolean) {
+        scope.launch {
+            isSearching = true
+            errorMessage = null
+            importError = null
+            when (
+                val res = LyricsFinder.searchLyrics(
+                    trackName = titleQuery,
+                    artistName = artistQuery,
+                    albumName = if (useExactMatch) track.album else "",
+                    durationMs = if (useExactMatch) track.durationMs else 0L,
+                    useExactGet = useExactMatch,
+                )
+            ) {
+                is LyricsSearchResult.Success -> {
+                    candidates = res.candidates
+                    errorMessage = null
+                }
+                is LyricsSearchResult.Error -> {
+                    candidates = emptyList()
+                    errorMessage = res.message
+                }
+            }
+            isSearching = false
+        }
+    }
+
+    LaunchedEffect(track.id) {
+        isSearching = true
+        errorMessage = null
+        importError = null
+        when (
+            val res = LyricsFinder.searchLyrics(
+                trackName = track.title,
+                artistName = artistQuery,
+                albumName = track.album,
+                durationMs = track.durationMs,
+                useExactGet = true,
+            )
+        ) {
+            is LyricsSearchResult.Success -> {
+                candidates = res.candidates
+                errorMessage = null
+            }
+            is LyricsSearchResult.Error -> {
+                candidates = emptyList()
+                errorMessage = res.message
+            }
+        }
+        isSearching = false
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ThemeTokens.ElevatedSurface,
+        contentColor = ThemeTokens.TextPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.86f)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .testTag("lyric_finder_modal_sheet"),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Find Lyrics",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Search LRCLIB & save offline",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val fieldColors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = ThemeTokens.ElevatedSurfaceSecondary,
+                unfocusedContainerColor = ThemeTokens.ElevatedSurfaceSecondary,
+                focusedBorderColor = ThemeTokens.CrimsonAccent,
+                unfocusedBorderColor = ThemeTokens.HairlineDivider,
+                focusedTextColor = ThemeTokens.TextPrimary,
+                unfocusedTextColor = ThemeTokens.TextPrimary,
+                focusedLabelColor = ThemeTokens.CrimsonAccent,
+                unfocusedLabelColor = ThemeTokens.TextSecondary,
+                cursorColor = ThemeTokens.CrimsonAccent,
+            )
+
+            OutlinedTextField(
+                value = titleQuery,
+                onValueChange = { titleQuery = it },
+                label = { Text("Song Title") },
+                singleLine = true,
+                colors = fieldColors,
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        focusManager.clearFocus()
+                        executeSearch(useExactMatch = false)
+                    }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("lyric_finder_title_input"),
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = artistQuery,
+                    onValueChange = { artistQuery = it },
+                    label = { Text("Artist") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            focusManager.clearFocus()
+                            executeSearch(useExactMatch = false)
+                        }
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("lyric_finder_artist_input"),
+                )
+
+                Button(
+                    onClick = {
+                        focusManager.clearFocus()
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        executeSearch(useExactMatch = false)
+                    },
+                    enabled = !isSearching && (titleQuery.isNotBlank() || artistQuery.isNotBlank()),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ThemeTokens.CrimsonAccent,
+                        contentColor = ThemeTokens.TextPrimary,
+                        disabledContainerColor = ThemeTokens.ElevatedSurfaceSecondary,
+                        disabledContentColor = ThemeTokens.TextSecondary,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .height(54.dp)
+                        .testTag("lyric_finder_search_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "Search LRCLIB",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            if (importError != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = importError.orEmpty(),
+                    color = ThemeTokens.CrimsonAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                when {
+                    isSearching -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = ThemeTokens.CrimsonAccent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(32.dp),
+                            )
+                            Text(
+                                text = "Searching LRCLIB...",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 14.sp,
+                            )
+                        }
+                    }
+
+                    errorMessage != null -> {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = errorMessage ?: "Search failed",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(ThemeTokens.ElevatedSurfaceSecondary)
+                                    .tactilePress { executeSearch(useExactMatch = false) }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = ThemeTokens.TextPrimary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "Retry",
+                                    color = ThemeTokens.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    candidates.isEmpty() -> {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "No matching lyrics found",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "Try trimming featured artists or parentheses from the song title.",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            items(
+                                items = candidates,
+                                key = { it.id },
+                            ) { candidate ->
+                                LyricCandidateCard(
+                                    candidate = candidate,
+                                    isImporting = importingCandidateId == candidate.id,
+                                    isAnyImporting = importingCandidateId != null,
+                                    onImport = {
+                                        scope.launch {
+                                            importingCandidateId = candidate.id
+                                            importError = null
+                                            val imported = LyricsLoader.importLyrics(
+                                                context = context,
+                                                track = track,
+                                                candidate = candidate,
+                                            )
+                                            importingCandidateId = null
+                                            if (imported != null) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onLyricsImported(imported)
+                                                onDismiss()
+                                            } else {
+                                                importError = "Could not parse selected lyrics."
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricCandidateCard(
+    candidate: LyricCandidate,
+    isImporting: Boolean,
+    isAnyImporting: Boolean,
+    onImport: () -> Unit,
+) {
+    val snippet = remember(candidate.id, candidate.syncedLyrics, candidate.plainLyrics) {
+        LyricsLoader.extractPreviewSnippet(
+            rawLyrics = candidate.preferredRawLyrics.orEmpty(),
+            maxLines = 3,
+        )
+    }
+    val durationLabel = remember(candidate.durationSec) {
+        if (candidate.durationSec <= 0) {
+            null
+        } else {
+            val m = candidate.durationSec / 60
+            val s = candidate.durationSec % 60
+            String.format(Locale.US, "%d:%02d", m, s)
+        }
+    }
+    val subtitleText = buildString {
+        append(candidate.artistName)
+        if (candidate.albumName.isNotBlank()) {
+            append(" • ")
+            append(candidate.albumName)
+        }
+        if (durationLabel != null) {
+            append(" • ")
+            append(durationLabel)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(ThemeTokens.ElevatedSurfaceSecondary)
+            .border(
+                width = 0.6.dp,
+                color = ThemeTokens.HairlineDivider,
+                shape = RoundedCornerShape(16.dp),
+            )
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = candidate.trackName,
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitleText,
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        if (candidate.isSynced) {
+                            ThemeTokens.CrimsonAccent.copy(alpha = 0.16f)
+                        } else {
+                            Color.White.copy(alpha = 0.08f)
+                        }
+                    )
+                    .border(
+                        width = 0.6.dp,
+                        color = if (candidate.isSynced) {
+                            ThemeTokens.CrimsonAccent.copy(alpha = 0.50f)
+                        } else {
+                            Color.White.copy(alpha = 0.14f)
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                    )
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = if (candidate.isSynced) "SYNCED" else "PLAIN",
+                    color = if (candidate.isSynced) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                )
+            }
+        }
+
+        if (snippet.isNotBlank()) {
+            Text(
+                text = snippet,
+                color = Color.White.copy(alpha = 0.74f),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (isAnyImporting && !isImporting) {
+                            ThemeTokens.CrimsonAccent.copy(alpha = 0.4f)
+                        } else {
+                            ThemeTokens.CrimsonAccent
+                        }
+                    )
+                    .clickable(enabled = !isAnyImporting, onClick = onImport)
+                    .padding(horizontal = 18.dp, vertical = 9.dp)
+                    .testTag("lyric_candidate_import_${candidate.id}"),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isImporting) {
+                    CircularProgressIndicator(
+                        color = ThemeTokens.TextPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                } else {
+                    Text(
+                        text = "Import",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }
