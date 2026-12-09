@@ -278,6 +278,17 @@ fun LyricsView(
                                 },
                             )
                         }
+
+                        if (track != null) {
+                            item(key = "replace_synced_lyrics_footer") {
+                                SearchAgainLyricsFooterButton(
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onOpenLyricFinder()
+                                    },
+                                )
+                            }
+                        }
                     }
 
                     // Compact offset stepper tucked right below the docked top header inside the faded zone
@@ -345,6 +356,16 @@ fun LyricsView(
                             textAlign = TextAlign.Start,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                    }
+                    if (track != null) {
+                        item(key = "replace_plain_lyrics_footer") {
+                            SearchAgainLyricsFooterButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onOpenLyricFinder()
+                                },
+                            )
+                        }
                     }
                     item { Spacer(modifier = Modifier.height(24.dp)) }
                 }
@@ -856,6 +877,48 @@ private fun LyricCandidateCard(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SearchAgainLyricsFooterButton(
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color.White.copy(alpha = 0.08f))
+                .border(
+                    width = 0.6.dp,
+                    color = Color.White.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(24.dp),
+                )
+                .tactilePress(onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .testTag("search_again_replace_lyrics_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = ThemeTokens.TextSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Search Again / Replace Lyrics",
+                color = ThemeTokens.TextSecondary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
         }
     }
 }
