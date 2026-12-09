@@ -914,7 +914,7 @@ private fun SearchAgainLyricsFooterButton(
                 modifier = Modifier.size(16.dp),
             )
             Text(
-                text = "Search Again / Replace Lyrics",
+                text = "Wrong lyrics? Search again",
                 color = ThemeTokens.TextSecondary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,

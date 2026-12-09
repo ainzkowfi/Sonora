@@ -13,12 +13,14 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jaudiotagger.audio.AudioFileIO
+import org.jaudiotagger.audio.exceptions.CannotReadException
 import org.jaudiotagger.audio.exceptions.CannotWriteException
 import org.jaudiotagger.tag.FieldKey
 import org.jaudiotagger.tag.Tag
 import org.jaudiotagger.tag.TagOptionSingleton
 import org.jaudiotagger.tag.images.StandardArtwork
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -127,23 +129,24 @@ object TagWriter {
         var replayGainTrack: String? = null
 
         val readViaJaudio = runCatching {
+            val fallbackExt = track.fileName.substringAfterLast('.', "mp3").lowercase(Locale.US)
+            val detectedExt = detectTrueContainerExtension(context, track, directFile, fallbackExt)
+            val fileExtMatches = directFile.exists() &&
+                directFile.canRead() &&
+                directFile.extension.lowercase(Locale.US) == detectedExt
+
             val readableFile: File?
             var tempToDelete: File? = null
-            if (directFile.exists() && directFile.canRead()) {
+            if (fileExtMatches) {
                 readableFile = directFile
             } else {
-                val ext = track.fileName.substringAfterLast('.', "tmp").ifBlank { "tmp" }
-                val tempFile = File(context.cacheDir, "meta_read_${track.id}.$ext")
-                val copied = context.contentResolver.openInputStream(track.contentUri)?.use { input ->
-                    tempFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                    true
-                } ?: false
+                val tempFile = File(context.cacheDir, "tag_read_${track.id}_${System.currentTimeMillis()}.$detectedExt")
+                val copied = copySourceToFile(context, track, directFile, tempFile)
                 if (copied && tempFile.exists()) {
                     tempToDelete = tempFile
                     readableFile = tempFile
                 } else {
+                    runCatching { tempFile.delete() }
                     readableFile = null
                 }
             }
@@ -164,7 +167,7 @@ object TagWriter {
                     }
                 }
             } finally {
-                tempToDelete?.delete()
+                runCatching { tempToDelete?.delete() }
             }
         }.isSuccess
 
@@ -241,32 +244,61 @@ object TagWriter {
             edited
         }
         val fullPath = resolveFullPath(track)
-        val file = File(fullPath)
+        val directFile = File(fullPath)
+        val fallbackExt = track.fileName.substringAfterLast('.', "mp3").lowercase(Locale.US)
+        val detectedExt = detectTrueContainerExtension(context, track, directFile, fallbackExt)
+        val tempFile = File(context.cacheDir, "tag_temp_${track.id}_${System.currentTimeMillis()}.$detectedExt")
 
-        val directAttempt = runCatching {
-            if (!file.exists() || !file.canWrite()) {
-                throw SecurityException("Direct file write not permitted on scoped storage")
+        try {
+            if (!copySourceToFile(context, track, directFile, tempFile) || !tempFile.exists()) {
+                return@withContext TagWriteResult.Error("Unable to read audio file for tag editing.")
             }
-            applyTagsToFile(file, resolvedPayload, newArtworkBytes)
-            scanEditedFile(context, file.absolutePath)
-            TagWriteResult.Success(resolvedPayload)
-        }
 
-        directAttempt.getOrElse { error ->
-            if (error is SecurityException || error is CannotWriteException || !file.canWrite()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val pendingIntent = runCatching {
-                        MediaStore.createWriteRequest(
-                            context.contentResolver,
-                            listOf(track.contentUri),
-                        )
-                    }.getOrNull()
-                    if (pendingIntent != null) {
-                        return@withContext TagWriteResult.RequiresWritePermission(pendingIntent)
-                    }
+            val tagResult = applyTagsToFileResult(tempFile, detectedExt, resolvedPayload, newArtworkBytes)
+            tagResult.onFailure { err ->
+                return@withContext TagWriteResult.Error(
+                    err.message ?: "This audio container does not support embedded tag writing."
+                )
+            }
+
+            if (directFile.exists() && directFile.canWrite()) {
+                val directWrite = runCatching {
+                    writeTempBackToDirectFile(tempFile, directFile)
+                    scanEditedFile(context, directFile.absolutePath)
+                }
+                if (directWrite.isSuccess) {
+                    return@withContext TagWriteResult.Success(resolvedPayload)
                 }
             }
-            TagWriteResult.Error(error.message ?: "Unable to write audio metadata tags.")
+
+            val streamWrite = runCatching {
+                writeTempBackToContentUri(context, tempFile, track)
+                if (fullPath.isNotBlank()) {
+                    scanEditedFile(context, fullPath)
+                }
+            }
+            if (streamWrite.isSuccess) {
+                return@withContext TagWriteResult.Success(resolvedPayload)
+            }
+
+            val writeError = streamWrite.exceptionOrNull()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pendingIntent = runCatching {
+                    MediaStore.createWriteRequest(
+                        context.contentResolver,
+                        listOf(track.contentUri),
+                    )
+                }.getOrNull()
+                if (pendingIntent != null) {
+                    return@withContext TagWriteResult.RequiresWritePermission(pendingIntent)
+                }
+            }
+
+            TagWriteResult.Error(
+                writeError?.message ?: "Write permission denied for this audio file."
+            )
+        } finally {
+            runCatching { tempFile.delete() }
         }
     }
 
@@ -283,95 +315,271 @@ object TagWriter {
         }
         val fullPath = resolveFullPath(track)
         val directFile = File(fullPath)
+        val fallbackExt = track.fileName.substringAfterLast('.', "mp3").lowercase(Locale.US)
+        val detectedExt = detectTrueContainerExtension(context, track, directFile, fallbackExt)
+        val tempFile = File(context.cacheDir, "tag_temp_${track.id}_${System.currentTimeMillis()}.$detectedExt")
 
-        // 1. Try direct POSIX write first if MediaStore grant unlocked it
-        if (directFile.exists() && directFile.canWrite()) {
-            val directSuccess = runCatching {
-                applyTagsToFile(directFile, resolvedPayload, newArtworkBytes)
-                scanEditedFile(context, directFile.absolutePath)
-            }
-            if (directSuccess.isSuccess) {
-                return@withContext TagWriteResult.Success(resolvedPayload)
-            }
-        }
-
-        // 2. Scoped storage fallback: copy -> Jaudiotagger edit -> overwrite ContentResolver stream
-        val ext = track.fileName.substringAfterLast('.', "tmp").ifBlank { "tmp" }
-        val tempFile = File(context.cacheDir, "tag_edit_${track.id}_${System.currentTimeMillis()}.$ext")
         try {
-            val copiedIn = context.contentResolver.openInputStream(track.contentUri)?.use { input ->
-                tempFile.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-                true
-            } ?: false
-            if (!copiedIn || !tempFile.exists()) {
+            if (!copySourceToFile(context, track, directFile, tempFile) || !tempFile.exists()) {
                 return@withContext TagWriteResult.Error("Unable to open audio file stream for editing.")
             }
 
-            applyTagsToFile(tempFile, resolvedPayload, newArtworkBytes)
-
-            val outputOpened = runCatching {
-                context.contentResolver.openOutputStream(track.contentUri, "wt")
-            }.getOrNull() ?: runCatching {
-                context.contentResolver.openOutputStream(track.contentUri, "w")
-            }.getOrNull()
-
-            if (outputOpened == null) {
-                return@withContext TagWriteResult.Error("Permission denied writing to MediaStore file.")
+            val tagResult = applyTagsToFileResult(tempFile, detectedExt, resolvedPayload, newArtworkBytes)
+            tagResult.onFailure { err ->
+                return@withContext TagWriteResult.Error(
+                    err.message ?: "This audio container does not support embedded tag writing."
+                )
             }
 
-            outputOpened.use { out ->
-                tempFile.inputStream().use { inp ->
-                    inp.copyTo(out)
+            if (directFile.exists() && directFile.canWrite()) {
+                val directSuccess = runCatching {
+                    writeTempBackToDirectFile(tempFile, directFile)
+                    scanEditedFile(context, directFile.absolutePath)
                 }
-                out.flush()
+                if (directSuccess.isSuccess) {
+                    return@withContext TagWriteResult.Success(resolvedPayload)
+                }
             }
 
-            if (fullPath.isNotBlank()) {
-                scanEditedFile(context, fullPath)
+            val streamResult = runCatching {
+                writeTempBackToContentUri(context, tempFile, track)
+                if (fullPath.isNotBlank()) {
+                    scanEditedFile(context, fullPath)
+                }
             }
-            TagWriteResult.Success(resolvedPayload)
-        } catch (t: Throwable) {
-            TagWriteResult.Error(t.message ?: "Failed to commit updated audio tags.")
+            streamResult.fold(
+                onSuccess = { TagWriteResult.Success(resolvedPayload) },
+                onFailure = { t ->
+                    TagWriteResult.Error(t.message ?: "Failed to commit updated audio tags.")
+                }
+            )
         } finally {
             runCatching { tempFile.delete() }
         }
     }
 
-    private fun applyTagsToFile(
-        file: File,
-        edited: EditableTrackMetadata,
-        newArtworkBytes: ByteArray?,
-    ) {
-        val audioFile = AudioFileIO.read(file)
-        val tag = audioFile.tagOrCreateAndSetDefault
-
-        setOrClearField(tag, FieldKey.TITLE, edited.title)
-        setOrClearField(tag, FieldKey.ARTIST, edited.artist)
-        setOrClearField(tag, FieldKey.ALBUM, edited.album)
-        setOrClearField(tag, FieldKey.ALBUM_ARTIST, edited.albumArtist)
-        setOrClearField(tag, FieldKey.GENRE, edited.genre)
-        setOrClearField(tag, FieldKey.YEAR, edited.year)
-        setOrClearField(tag, FieldKey.LYRICS, edited.embeddedLyrics)
-
-        val normalizedTrack = edited.trackNumber.trim()
-        if (normalizedTrack.isEmpty()) {
-            runCatching { tag.deleteField(FieldKey.TRACK) }
-        } else {
-            val numericTrack = normalizedTrack.substringBefore('/').filter { it.isDigit() }
-            if (numericTrack.isNotEmpty()) {
-                tag.setField(FieldKey.TRACK, numericTrack)
+    private fun detectTrueContainerExtension(
+        context: Context,
+        track: AudioTrack,
+        directFile: File,
+        fallbackExtension: String,
+    ): String {
+        val header = ByteArray(12)
+        val bytesRead = runCatching {
+            if (directFile.exists() && directFile.canRead()) {
+                directFile.inputStream().use { readHeaderBytes(it, header) }
             } else {
-                runCatching { tag.setField(FieldKey.TRACK, normalizedTrack) }
+                context.contentResolver.openInputStream(track.contentUri)?.use {
+                    readHeaderBytes(it, header)
+                } ?: 0
+            }
+        }.getOrDefault(0)
+
+        return detectExtensionFromMagicBytes(header, bytesRead, fallbackExtension)
+    }
+
+    private fun readHeaderBytes(input: InputStream, buffer: ByteArray): Int {
+        var offset = 0
+        while (offset < buffer.size) {
+            val count = input.read(buffer, offset, buffer.size - offset)
+            if (count <= 0) break
+            offset += count
+        }
+        return offset
+    }
+
+    private fun detectExtensionFromMagicBytes(
+        bytes: ByteArray,
+        readCount: Int,
+        fallbackExtension: String,
+    ): String {
+        if (readCount >= 4 &&
+            bytes[0] == 'f'.code.toByte() &&
+            bytes[1] == 'L'.code.toByte() &&
+            bytes[2] == 'a'.code.toByte() &&
+            bytes[3] == 'C'.code.toByte()
+        ) {
+            return "flac"
+        }
+
+        if (readCount >= 8 &&
+            bytes[4] == 'f'.code.toByte() &&
+            bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() &&
+            bytes[7] == 'p'.code.toByte()
+        ) {
+            return "m4a"
+        }
+
+        if ((readCount >= 3 &&
+                bytes[0] == 'I'.code.toByte() &&
+                bytes[1] == 'D'.code.toByte() &&
+                bytes[2] == '3'.code.toByte()) ||
+            (readCount >= 2 &&
+                bytes[0] == 0xFF.toByte() &&
+                (bytes[1].toInt() and 0xE0) == 0xE0)
+        ) {
+            return "mp3"
+        }
+
+        if (readCount >= 4 &&
+            bytes[0] == 'O'.code.toByte() &&
+            bytes[1] == 'g'.code.toByte() &&
+            bytes[2] == 'g'.code.toByte() &&
+            bytes[3] == 'S'.code.toByte()
+        ) {
+            return "ogg"
+        }
+
+        if (readCount >= 12 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'A'.code.toByte() &&
+            bytes[10] == 'V'.code.toByte() &&
+            bytes[11] == 'E'.code.toByte()
+        ) {
+            return "wav"
+        }
+
+        if (readCount >= 4 &&
+            bytes[0] == 'F'.code.toByte() &&
+            bytes[1] == 'O'.code.toByte() &&
+            bytes[2] == 'R'.code.toByte() &&
+            bytes[3] == 'M'.code.toByte()
+        ) {
+            return "aiff"
+        }
+
+        if (readCount >= 8 &&
+            bytes[0] == 0x30.toByte() &&
+            bytes[1] == 0x26.toByte() &&
+            bytes[2] == 0xB2.toByte() &&
+            bytes[3] == 0x75.toByte() &&
+            bytes[4] == 0x8E.toByte() &&
+            bytes[5] == 0x66.toByte() &&
+            bytes[6] == 0xCF.toByte() &&
+            bytes[7] == 0x11.toByte()
+        ) {
+            return "wma"
+        }
+
+        return fallbackExtension.lowercase(Locale.US).ifBlank { "mp3" }
+    }
+
+    private fun copySourceToFile(
+        context: Context,
+        track: AudioTrack,
+        directFile: File,
+        destFile: File,
+    ): Boolean {
+        if (directFile.exists() && directFile.canRead()) {
+            val copiedDirect = runCatching {
+                directFile.inputStream().use { input ->
+                    destFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                true
+            }.getOrDefault(false)
+            if (copiedDirect) return true
+        }
+
+        return runCatching {
+            context.contentResolver.openInputStream(track.contentUri)?.use { input ->
+                destFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+                true
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun writeTempBackToDirectFile(tempFile: File, directFile: File) {
+        tempFile.inputStream().use { input ->
+            directFile.outputStream().use { output ->
+                input.copyTo(output)
+                output.flush()
             }
         }
+    }
 
-        if (newArtworkBytes != null && newArtworkBytes.isNotEmpty()) {
-            embedCoverArtwork(tag, newArtworkBytes)
+    private fun writeTempBackToContentUri(
+        context: Context,
+        tempFile: File,
+        track: AudioTrack,
+    ) {
+        val outputOpened = runCatching {
+            context.contentResolver.openOutputStream(track.contentUri, "wt")
+        }.getOrNull() ?: context.contentResolver.openOutputStream(track.contentUri, "w")
+            ?: throw SecurityException("Permission denied writing to MediaStore file.")
+
+        outputOpened.use { out ->
+            tempFile.inputStream().use { inp ->
+                inp.copyTo(out)
+            }
+            out.flush()
         }
+    }
 
-        audioFile.commit()
+    private fun applyTagsToFileResult(
+        file: File,
+        detectedExt: String,
+        edited: EditableTrackMetadata,
+        newArtworkBytes: ByteArray?,
+    ): Result<Unit> {
+        return try {
+            val audioFile = AudioFileIO.read(file)
+            val tag = audioFile.tagOrCreateAndSetDefault
+
+            setOrClearField(tag, FieldKey.TITLE, edited.title)
+            setOrClearField(tag, FieldKey.ARTIST, edited.artist)
+            setOrClearField(tag, FieldKey.ALBUM, edited.album)
+            runCatching { setOrClearField(tag, FieldKey.ALBUM_ARTIST, edited.albumArtist) }
+            runCatching { setOrClearField(tag, FieldKey.GENRE, edited.genre) }
+            runCatching { setOrClearField(tag, FieldKey.YEAR, edited.year) }
+            runCatching { setOrClearField(tag, FieldKey.LYRICS, edited.embeddedLyrics) }
+
+            val normalizedTrack = edited.trackNumber.trim()
+            if (normalizedTrack.isEmpty()) {
+                runCatching { tag.deleteField(FieldKey.TRACK) }
+            } else {
+                val numericTrack = normalizedTrack.substringBefore('/').filter { it.isDigit() }
+                if (numericTrack.isNotEmpty()) {
+                    runCatching { tag.setField(FieldKey.TRACK, numericTrack) }
+                } else {
+                    runCatching { tag.setField(FieldKey.TRACK, normalizedTrack) }
+                }
+            }
+
+            if (newArtworkBytes != null && newArtworkBytes.isNotEmpty()) {
+                embedCoverArtwork(tag, newArtworkBytes)
+            }
+
+            audioFile.commit()
+            Result.success(Unit)
+        } catch (e: CannotReadException) {
+            Result.failure(
+                IllegalStateException(
+                    "This ${detectedExt.uppercase(Locale.US)} container could not be parsed for tag editing."
+                )
+            )
+        } catch (e: CannotWriteException) {
+            Result.failure(
+                IllegalStateException(
+                    "This ${detectedExt.uppercase(Locale.US)} container does not support writing embedded tags."
+                )
+            )
+        } catch (t: Throwable) {
+            Result.failure(
+                IllegalStateException(
+                    t.message?.takeIf { it.isNotBlank() }
+                        ?: "This ${detectedExt.uppercase(Locale.US)} file does not support embedded tag editing."
+                )
+            )
+        }
     }
 
     private fun embedCoverArtwork(tag: Tag, artworkBytes: ByteArray) {

@@ -533,22 +533,27 @@ fun MorphingPlayerSheet(
                                 )
                             }
 
-                            Box(
+                            IconButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showLyricFinderSheet = true
+                                },
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
-                                    .tactilePress {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        showLyricFinderSheet = true
-                                    }
+                                    .background(ThemeTokens.ElevatedSurface.copy(alpha = 0.88f))
+                                    .border(
+                                        width = 0.6.dp,
+                                        color = Color.White.copy(alpha = 0.16f),
+                                        shape = CircleShape,
+                                    )
                                     .testTag("lyrics_finder_header_button"),
-                                contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Search,
-                                    contentDescription = "Find lyrics",
-                                    tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(22.dp),
+                                    contentDescription = "Search or replace lyrics",
+                                    tint = ThemeTokens.TextPrimary,
+                                    modifier = Modifier.size(21.dp),
                                 )
                             }
                         }
