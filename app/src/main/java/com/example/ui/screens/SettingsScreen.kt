@@ -14,6 +14,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -87,6 +88,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -102,6 +104,7 @@ import com.example.data.UpdateCheckResult
 import com.example.ui.components.tactilePress
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
+import com.example.ui.state.VisualizerStyle
 import com.example.ui.theme.ThemeTokens
 import kotlinx.coroutines.launch
 import java.io.File
@@ -113,7 +116,7 @@ private enum class SettingsDestination(
     val subtitle: String,
 ) {
     HUB("Settings", "Audio transitions, library & system preferences"),
-    AUDIO_PLAYBACK("Audio & Playback", "Gapless, crossfade, ReplayGain & Bluetooth"),
+    AUDIO_PLAYBACK("Audio & Playback", "Gapless, crossfade, visualizer & ReplayGain"),
     LIBRARY_FOLDERS("Library & Folders", "Excluded folders, auto-ignore & local storage"),
     SYSTEM_POWER("System & Power", "Background survival & lossless engine"),
     APP_UPDATES("App Updates & About", "Version info & in-app release installer"),
@@ -401,11 +404,11 @@ private fun SettingsCategoryHub(
 
         item(key = "cat_audio") {
             val crossfadeTag = if (state.crossfadeDurationSec > 0) "Crossfade ${state.crossfadeDurationSec}s" else "Gapless"
-            val rgTag = if (state.replayGainEnabled) "ReplayGain On" else "ReplayGain Off"
+            val visTag = if (state.coverVisualizerEnabled) state.visualizerStyle.label else "Visualizer Off"
             SettingsCategoryCard(
                 icon = Icons.Rounded.Tune,
                 title = "Audio & Playback",
-                subtitle = "$crossfadeTag • $rgTag • Fade & Bluetooth",
+                subtitle = "$crossfadeTag • $visTag • Fade & Bluetooth",
                 onClick = { onOpenCategory(SettingsDestination.AUDIO_PLAYBACK) },
                 testTag = "settings_category_audio",
             )
@@ -798,6 +801,93 @@ private fun AudioPlaybackSettingsPage(
                     onCheckedChange = callbacks::setBluetoothAutoResumeEnabled,
                     testTag = "settings_bluetooth_autoresume_switch",
                 )
+            }
+        }
+
+        item(key = "visualizer_card") {
+            Spacer(modifier = Modifier.height(14.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(ThemeTokens.ElevatedSurface),
+            ) {
+                SettingsToggleRow(
+                    icon = Icons.Rounded.GraphicEq,
+                    iconActive = state.coverVisualizerEnabled,
+                    title = "Cover Art Audio Visualizer",
+                    subtitle = if (state.coverVisualizerEnabled) {
+                        "Dims cover art after 3.5s & overlays ${state.visualizerStyle.label}"
+                    } else {
+                        "Disabled • Cover art stays at full brightness"
+                    },
+                    checked = state.coverVisualizerEnabled,
+                    onCheckedChange = callbacks::setCoverVisualizerEnabled,
+                    testTag = "settings_cover_visualizer_switch",
+                )
+
+                AnimatedVisibility(
+                    visible = state.coverVisualizerEnabled,
+                    enter = expandVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeIn(),
+                    exit = shrinkVertically(animationSpec = ThemeTokens.fluidSpring()) + fadeOut(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        SettingsInfoDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Visualizer Style",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                VisualizerStyle.entries.forEach { style ->
+                                    val selected = state.visualizerStyle == style
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(
+                                                if (selected) ThemeTokens.CrimsonAccent.copy(alpha = 0.22f)
+                                                else ThemeTokens.ElevatedSurfaceSecondary
+                                            )
+                                            .border(
+                                                width = if (selected) 1.dp else 0.5.dp,
+                                                color = if (selected) ThemeTokens.CrimsonAccent else ThemeTokens.HairlineDivider,
+                                                shape = RoundedCornerShape(12.dp),
+                                            )
+                                            .tactilePress { callbacks.setVisualizerStyle(style) }
+                                            .padding(horizontal = 8.dp, vertical = 8.dp)
+                                            .testTag("settings_visualizer_style_${style.id.lowercase()}"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = style.label,
+                                            color = if (selected) ThemeTokens.TextPrimary else ThemeTokens.TextSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

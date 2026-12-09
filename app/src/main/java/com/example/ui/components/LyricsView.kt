@@ -101,6 +101,7 @@ fun LyricsView(
     isPlaying: Boolean,
     positionProvider: () -> Long,
     onSeekToLine: (Long) -> Unit,
+    dragPositionMs: Long? = null,
     track: AudioTrack? = null,
     lyricOffsetMs: Long = 0L,
     showOffsetControls: Boolean = false,
@@ -115,23 +116,28 @@ fun LyricsView(
     val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    var framePositionMs by remember(currentTrackId) { mutableLongStateOf(positionProvider()) }
+    var framePositionMs by remember(currentTrackId) { mutableLongStateOf(dragPositionMs ?: positionProvider()) }
 
     // Immediately snap lyrics back to top on song change before synced line tracking resumes
     LaunchedEffect(currentTrackId) {
-        framePositionMs = positionProvider()
+        framePositionMs = dragPositionMs ?: positionProvider()
         listState.scrollToItem(0)
     }
 
-    // 120Hz / 144Hz display-synced lyric clock
-    LaunchedEffect(currentTrackId, lyrics, isPlaying) {
+    // 120Hz / 144Hz display-synced lyric clock while playing or actively scrubbing
+    val isActivelyScrubbing = dragPositionMs != null
+    LaunchedEffect(currentTrackId, lyrics, isPlaying, isActivelyScrubbing) {
         if (lyrics == null || !lyrics.isSynced) {
+            framePositionMs = dragPositionMs ?: positionProvider()
+            return@LaunchedEffect
+        }
+        if (!isPlaying && !isActivelyScrubbing) {
             framePositionMs = positionProvider()
             return@LaunchedEffect
         }
         while (true) {
             withFrameNanos {
-                framePositionMs = positionProvider()
+                framePositionMs = dragPositionMs ?: positionProvider()
             }
         }
     }
@@ -220,16 +226,25 @@ fun LyricsView(
             }
 
             lyrics.isSynced -> {
-                val effectivePositionMs = (framePositionMs + lyricOffsetMs).coerceAtLeast(0L)
+                val activeBasePosMs = dragPositionMs ?: framePositionMs
+                val effectivePositionMs = (activeBasePosMs + lyricOffsetMs).coerceAtLeast(0L)
                 val activeIndex = findActiveLyricIndex(lyrics.lines, effectivePositionMs)
 
                 // Scroll active lyric line to the upper-third focal point (~28% from top)
                 LaunchedEffect(activeIndex, focalTopOffsetPx) {
                     if (activeIndex >= 0 && !listState.isScrollInProgress) {
-                        listState.animateScrollToItem(
-                            index = activeIndex,
-                            scrollOffset = -focalTopOffsetPx,
-                        )
+                        val jumpDistance = kotlin.math.abs(listState.firstVisibleItemIndex - activeIndex)
+                        if (dragPositionMs != null && jumpDistance > 18) {
+                            listState.scrollToItem(
+                                index = activeIndex,
+                                scrollOffset = -focalTopOffsetPx,
+                            )
+                        } else {
+                            listState.animateScrollToItem(
+                                index = activeIndex,
+                                scrollOffset = -focalTopOffsetPx,
+                            )
+                        }
                     }
                 }
 

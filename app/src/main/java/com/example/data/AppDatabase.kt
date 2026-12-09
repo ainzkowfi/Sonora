@@ -116,6 +116,8 @@ data class AppSettingsEntity(
     val playPauseFadeEnabled: Boolean = true,
     val playPauseFadeMs: Int = 350,
     val hasPromptedBackgroundUsage: Boolean = false,
+    val coverVisualizerEnabled: Boolean = true,
+    val visualizerStyle: String = "BARS",
 )
 
 @Immutable
@@ -440,7 +442,7 @@ interface TrackOverrideDao {
         ImportedLyricsEntity::class,
         TrackOverrideEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -660,6 +662,17 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `coverVisualizerEnabled` INTEGER NOT NULL DEFAULT 1"
+                )
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `visualizerStyle` TEXT NOT NULL DEFAULT 'BARS'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -679,6 +692,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_9_10,
                         MIGRATION_10_11,
                         MIGRATION_11_12,
+                        MIGRATION_12_13,
                     )
                     .build()
                     .also { instance = it }
@@ -878,6 +892,16 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         val current = getAppSettings()
         if (current.hasPromptedBackgroundUsage) return
         appSettingsDao.upsertSettings(current.copy(hasPromptedBackgroundUsage = true))
+    }
+
+    suspend fun setCoverVisualizerEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(coverVisualizerEnabled = enabled))
+    }
+
+    suspend fun setVisualizerStyle(style: String) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(visualizerStyle = style))
     }
 
     suspend fun setTrackLyricOffset(trackId: Long, offsetMs: Long) {

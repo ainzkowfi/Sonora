@@ -183,6 +183,16 @@ class FreeverbAudioProcessor(
         outBuffer.flip()
     }
 
+    override fun onQueueEndOfStream() {
+        clearDelayLines()
+        wasBypassedLastFrame = true
+        super.onQueueEndOfStream()
+    }
+
+    override fun isEnded(): Boolean {
+        return super.isEnded() && !hasPendingOutput()
+    }
+
     override fun onFlush() {
         clearDelayLines()
     }

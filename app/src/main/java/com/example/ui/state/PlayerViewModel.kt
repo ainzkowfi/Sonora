@@ -308,6 +308,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             trackPlayCounts = playCountsByTrackId,
                             hasLoadedSettings = true,
                             hasPromptedBackgroundUsage = bundle.settings.hasPromptedBackgroundUsage,
+                            coverVisualizerEnabled = bundle.settings.coverVisualizerEnabled,
+                            visualizerStyle = VisualizerStyle.fromId(bundle.settings.visualizerStyle),
                         )
                     )
                 }
@@ -580,6 +582,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         val mediaItems = queue.map { it.toMediaItem() }
         controller.setMediaItems(mediaItems, startIndex, 0L)
+        if (hasReceivedInitialSettings) {
+            val expectedRepeat = mapToPlayerRepeatMode(_uiState.value.repeatMode)
+            if (controller.repeatMode != expectedRepeat) {
+                controller.repeatMode = expectedRepeat
+            }
+        }
         controller.prepare()
         controller.play()
 
@@ -1057,6 +1065,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    override fun setCoverVisualizerEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setCoverVisualizerEnabled(enabled)
+        }
+    }
+
+    override fun setVisualizerStyle(style: VisualizerStyle) {
+        viewModelScope.launch {
+            repository.setVisualizerStyle(style.id)
+        }
+    }
+
     private fun resolveEffectivePlaying(player: Player): Boolean {
         return player.isPlaying ||
             (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
@@ -1496,6 +1516,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         Player.REPEAT_MODE_ALL -> RepeatModeState.ALL
         Player.REPEAT_MODE_ONE -> RepeatModeState.ONE
         else -> RepeatModeState.OFF
+    }
+
+    private fun mapToPlayerRepeatMode(state: RepeatModeState): Int = when (state) {
+        RepeatModeState.ALL -> Player.REPEAT_MODE_ALL
+        RepeatModeState.ONE -> Player.REPEAT_MODE_ONE
+        RepeatModeState.OFF -> Player.REPEAT_MODE_OFF
     }
 
     override fun onCleared() {

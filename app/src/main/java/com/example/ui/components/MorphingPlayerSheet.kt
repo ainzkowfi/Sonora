@@ -107,6 +107,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -354,9 +355,8 @@ fun MorphingPlayerSheet(
         var framePosMs by remember { mutableLongStateOf(positionProvider()) }
 
         LaunchedEffect(activeTrack.id) {
-            if (!isScrubberDragging) {
-                framePosMs = positionProvider()
-            }
+            isScrubberDragging = false
+            framePosMs = positionProvider()
         }
 
         LaunchedEffect(state.isPlaying, state.durationMs, activeTrack.id) {
@@ -380,11 +380,12 @@ fun MorphingPlayerSheet(
         }
 
         val safeDurationMs = state.durationMs.coerceAtLeast(1L)
-        val displayPosMs = if (isScrubberDragging) {
+        val activeDragPositionMs: Long? = if (isScrubberDragging) {
             (scrubberDragFraction * safeDurationMs).roundToLong()
         } else {
-            framePosMs
+            null
         }
+        val displayPosMs = activeDragPositionMs ?: framePosMs
         val rawTrackProgress = if (isScrubberDragging) {
             scrubberDragFraction
         } else {
@@ -522,7 +523,7 @@ fun MorphingPlayerSheet(
                         thickness = 0.5.dp,
                         color = Color.White.copy(alpha = 0.14f),
                     )
-                    // Edge-to-edge 2.5dp crimson glowing progress bar on collapsed Mini-Player bottom edge
+                    // Edge-to-edge 2.5dp rounded-cap crimson glowing progress bar on collapsed Mini-Player bottom edge
                     Canvas(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -530,37 +531,42 @@ fun MorphingPlayerSheet(
                             .height(10.5.dp)
                             .graphicsLayer { alpha = miniControlsAlpha },
                     ) {
-                        val lineHeightPx = 2.5.dp.toPx()
-                        val glowHeightPx = (size.height - lineHeightPx).coerceAtLeast(0f)
-                        val lineTopY = size.height - lineHeightPx
-                        val fillWidth = (size.width * sharedProgress).coerceIn(0f, size.width)
+                        val strokePx = 2.5.dp.toPx()
+                        val halfStroke = strokePx / 2f
+                        val lineCenterY = size.height - halfStroke
+                        val glowHeightPx = (size.height - strokePx).coerceAtLeast(0f)
+                        val clampedProgress = sharedProgress.coerceIn(0f, 1f)
+                        val usableWidth = (size.width - strokePx).coerceAtLeast(0f)
+                        val endX = halfStroke + usableWidth * clampedProgress
 
-                        drawRect(
+                        drawLine(
                             color = Color.White.copy(alpha = 0.12f),
-                            topLeft = Offset(0f, lineTopY),
-                            size = Size(size.width, lineHeightPx),
+                            start = Offset(halfStroke, lineCenterY),
+                            end = Offset(halfStroke + usableWidth, lineCenterY),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round,
                         )
-                        if (fillWidth > 0.5f) {
-                            if (glowHeightPx > 0.5f) {
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Transparent,
-                                            ThemeTokens.CrimsonAccent.copy(alpha = 0.35f),
-                                        ),
-                                        startY = 0f,
-                                        endY = lineTopY,
-                                    ),
-                                    topLeft = Offset(0f, 0f),
-                                    size = Size(fillWidth, glowHeightPx),
-                                )
-                            }
+                        if (glowHeightPx > 0.5f && clampedProgress > 0.002f) {
                             drawRect(
-                                color = ThemeTokens.CrimsonAccent,
-                                topLeft = Offset(0f, lineTopY),
-                                size = Size(fillWidth, lineHeightPx),
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        ThemeTokens.CrimsonAccent.copy(alpha = 0.35f),
+                                    ),
+                                    startY = 0f,
+                                    endY = lineCenterY - halfStroke,
+                                ),
+                                topLeft = Offset(0f, 0f),
+                                size = Size((endX + halfStroke).coerceIn(0f, size.width), glowHeightPx),
                             )
                         }
+                        drawLine(
+                            color = ThemeTokens.CrimsonAccent,
+                            start = Offset(halfStroke, lineCenterY),
+                            end = Offset(endX, lineCenterY),
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round,
+                        )
                     }
                 }
             }
@@ -675,8 +681,9 @@ fun MorphingPlayerSheet(
                             lyrics = state.lyrics,
                             isLoading = state.isLoadingLyrics,
                             isPlaying = state.isPlaying,
-                            positionProvider = positionProvider,
+                            positionProvider = { activeDragPositionMs ?: positionProvider() },
                             onSeekToLine = { ts -> callbacks.onSeekTo(ts) },
+                            dragPositionMs = activeDragPositionMs,
                             track = activeTrack,
                             lyricOffsetMs = state.activeLyricOffsetMs,
                             showOffsetControls = showLyricOffsetBar && state.lyrics?.isSynced == true,
@@ -738,6 +745,9 @@ fun MorphingPlayerSheet(
                             onDragStateChange = { dragging, fraction ->
                                 isScrubberDragging = dragging
                                 scrubberDragFraction = fraction
+                                if (!dragging) {
+                                    framePosMs = (fraction * safeDurationMs).roundToLong()
+                                }
                             },
                             onSeekTo = callbacks::onSeekTo,
                         )
@@ -971,8 +981,44 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 4: Centered Unblurred Foreground Cover Art with Ambient Drop Shadow & Double-Tap Heart Burst
+            // Layer 4: Centered Unblurred Foreground Cover Art with Auto-Dim Visualizer, Shadow & Double-Tap Heart Burst
             val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded
+            var visualizerUserHidden by remember(activeTrack.id) { mutableStateOf(false) }
+            var isVisualizerDelayElapsed by remember(activeTrack.id) { mutableStateOf(false) }
+
+            LaunchedEffect(
+                activeTrack.id,
+                state.isPlaying,
+                state.coverVisualizerEnabled,
+                visualizerUserHidden,
+                state.isLyricsExpanded,
+            ) {
+                isVisualizerDelayElapsed = false
+                if (state.coverVisualizerEnabled &&
+                    state.isPlaying &&
+                    !visualizerUserHidden &&
+                    !state.isLyricsExpanded
+                ) {
+                    delay(3_500L)
+                    isVisualizerDelayElapsed = true
+                }
+            }
+
+            val showCoverVisualizer = isVisualizerDelayElapsed &&
+                state.coverVisualizerEnabled &&
+                state.isPlaying &&
+                !visualizerUserHidden &&
+                isHeroDoubleTapEnabled
+
+            val visualizerOverlayAlpha by animateFloatAsState(
+                targetValue = if (showCoverVisualizer) 1f else 0f,
+                animationSpec = tween(durationMillis = 600),
+                label = "cover_visualizer_overlay_alpha",
+            )
+            val effectiveVisualizerAlpha = visualizerOverlayAlpha *
+                ((progress - 0.55f) / 0.30f).coerceIn(0f, 1f) *
+                (1f - lyricsFraction).coerceIn(0f, 1f)
+
             val transitionState = state.trackTransitionState ?: TrackTransitionState(
                 track = activeTrack,
                 sequenceId = state.trackTransitionSequence,
@@ -998,8 +1044,18 @@ fun MorphingPlayerSheet(
                     .clip(RoundedCornerShape(coverCornerRadius))
                     .then(
                         if (isHeroDoubleTapEnabled) {
-                            Modifier.pointerInput(activeTrack.id, isHeroDoubleTapEnabled) {
+                            Modifier.pointerInput(
+                                activeTrack.id,
+                                isHeroDoubleTapEnabled,
+                                state.coverVisualizerEnabled,
+                                state.isPlaying,
+                            ) {
                                 detectTapGestures(
+                                    onTap = {
+                                        if (state.coverVisualizerEnabled && state.isPlaying) {
+                                            visualizerUserHidden = !visualizerUserHidden
+                                        }
+                                    },
                                     onDoubleTap = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         if (!isFavorite) {
@@ -1039,6 +1095,26 @@ fun MorphingPlayerSheet(
                         displaySize = coverSize,
                         cornerRadius = coverCornerRadius,
                     )
+                }
+
+                // Auto-dimming scrim + centered mirrored audio visualizer after 3.5s continuous play
+                if (effectiveVisualizerAlpha > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = effectiveVisualizerAlpha },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.54f)),
+                        )
+                        CoverArtVisualizer(
+                            style = state.visualizerStyle,
+                            isActive = showCoverVisualizer,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
 
                 // Floating Heart Burst Overlay when Hero Cover Art is Double-Tapped
@@ -1586,23 +1662,32 @@ private fun FrameSyncedScrubber(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Box(
+            Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(barHeight)
-                    .drawBehind {
-                        val radius = CornerRadius(size.height / 2f, size.height / 2f)
-                        drawRoundRect(
-                            color = Color.White.copy(alpha = 0.24f),
-                            cornerRadius = radius,
-                        )
-                        drawRoundRect(
-                            color = Color.White,
-                            size = Size(size.width * progress, size.height),
-                            cornerRadius = radius,
-                        )
-                    },
-            )
+                    .height(barHeight),
+            ) {
+                val strokePx = size.height
+                val halfStroke = strokePx / 2f
+                val centerY = size.height / 2f
+                val usableWidth = (size.width - strokePx).coerceAtLeast(0f)
+                val endX = halfStroke + usableWidth * progress.coerceIn(0f, 1f)
+
+                drawLine(
+                    color = Color.White.copy(alpha = 0.24f),
+                    start = Offset(halfStroke, centerY),
+                    end = Offset(halfStroke + usableWidth, centerY),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = Color.White,
+                    start = Offset(halfStroke, centerY),
+                    end = Offset(endX, centerY),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round,
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))

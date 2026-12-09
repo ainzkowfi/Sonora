@@ -47,6 +47,18 @@ enum class RepeatModeState {
     ONE,
 }
 
+enum class VisualizerStyle(val id: String, val label: String) {
+    BARS("BARS", "Mirrored Bars"),
+    WAVE("WAVE", "Mirrored Wave"),
+    DOTS("DOTS", "Mirrored Dots");
+
+    companion object {
+        fun fromId(id: String?): VisualizerStyle {
+            return entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: BARS
+        }
+    }
+}
+
 @Immutable
 data class TrackTransitionState(
     val track: AudioTrack,
@@ -185,6 +197,8 @@ data class PlayerUiState(
     val trackPlayCounts: Map<Long, Int> = emptyMap(),
     val hasLoadedSettings: Boolean = false,
     val hasPromptedBackgroundUsage: Boolean = false,
+    val coverVisualizerEnabled: Boolean = true,
+    val visualizerStyle: VisualizerStyle = VisualizerStyle.BARS,
 )
 
 @Immutable
@@ -257,4 +271,6 @@ interface PlayerCallbacks {
     fun onRefreshBatteryStatus()
     fun onRequestIgnoreBatteryOptimizations()
     fun markBackgroundUsagePrompted()
+    fun setCoverVisualizerEnabled(enabled: Boolean)
+    fun setVisualizerStyle(style: VisualizerStyle)
 }

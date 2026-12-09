@@ -122,6 +122,7 @@ class PlaybackService : MediaSessionService() {
     private var playPauseFadeMs: Int = 350
 
     private var hasRestoredRepeatMode: Boolean = false
+    private var desiredRepeatMode: Int = Player.REPEAT_MODE_ALL
     private var activeReplayGainDb: Float? = null
     private var replayGainTargetLinear: Float = 1.0f
     private var currentNormalizedVolume: Float = 1.0f
@@ -215,6 +216,7 @@ class PlaybackService : MediaSessionService() {
 
         override fun onRepeatModeChanged(repeatMode: Int) {
             if (!hasRestoredRepeatMode) return
+            desiredRepeatMode = repeatMode
             ioStatsScope.launch {
                 repository.setRepeatMode(repeatMode)
             }
@@ -235,6 +237,7 @@ class PlaybackService : MediaSessionService() {
                 }
                 activeListeningLastTickElapsedMs = SystemClock.elapsedRealtime()
             } else {
+                VisualizerAudioTap.clear()
                 if (isCrossfadeHandoffActive && p?.playWhenReady == false) {
                     cancelActiveCrossfade()
                 }
@@ -367,14 +370,48 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 if (sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
+                    p.pause()
                     clearSleepTimerState()
+                    VisualizerAudioTap.clear()
+                    return
+                }
+
+                if (p.mediaItemCount > 0 && p.playWhenReady) {
+                    when (p.repeatMode) {
+                        Player.REPEAT_MODE_ALL -> {
+                            val currentIdx = p.currentMediaItemIndex
+                            val nextIdx = if (currentIdx in 0 until p.mediaItemCount - 1) {
+                                currentIdx + 1
+                            } else {
+                                0
+                            }
+                            p.seekTo(nextIdx, 0L)
+                            p.prepare()
+                            p.play()
+                        }
+                        Player.REPEAT_MODE_ONE -> {
+                            p.seekTo(0L)
+                            p.prepare()
+                            p.play()
+                        }
+                        else -> VisualizerAudioTap.clear()
+                    }
+                } else {
+                    VisualizerAudioTap.clear()
                 }
             }
         }
 
         override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-                val current = player?.currentMediaItem
+                val p = player
+                if (p != null) {
+                    p.pauseAtEndOfMediaItems = false
+                    if (hasRestoredRepeatMode && p.repeatMode != desiredRepeatMode) {
+                        p.repeatMode = desiredRepeatMode
+                    }
+                }
+                val current = p?.currentMediaItem
                 if (current != null && current.mediaMetadata.artworkData == null) {
                     updateActiveTrackVinylArtwork(current)
                 }
@@ -510,6 +547,7 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
 
+        exoPlayer.pauseAtEndOfMediaItems = false
         exoPlayer.repeatMode = Player.REPEAT_MODE_ALL
         exoPlayer.addListener(playerListener)
         player = exoPlayer
@@ -647,6 +685,7 @@ class PlaybackService : MediaSessionService() {
         flushListeningDurationOnly()
         persistCurrentPlaybackSnapshot()
 
+        VisualizerAudioTap.clear()
         player?.let { p ->
             p.playWhenReady = false
             p.pause()
@@ -730,7 +769,11 @@ class PlaybackService : MediaSessionService() {
                 Player.REPEAT_MODE_ALL -> persistedMode
                 else -> Player.REPEAT_MODE_ALL
             }
-            player?.repeatMode = validMode
+            desiredRepeatMode = validMode
+            player?.let { p ->
+                p.pauseAtEndOfMediaItems = false
+                p.repeatMode = validMode
+            }
             hasRestoredRepeatMode = true
         }
     }
@@ -903,6 +946,10 @@ class PlaybackService : MediaSessionService() {
                 silenceSkipTriggeredTransition = true
                 isNearTrackEndForSilenceSkip = false
                 p.seekToNextMediaItem()
+            } else if (p.repeatMode == Player.REPEAT_MODE_ALL && p.mediaItemCount > 0) {
+                silenceSkipTriggeredTransition = true
+                isNearTrackEndForSilenceSkip = false
+                p.seekToDefaultPosition(0)
             }
         }
     }
@@ -1037,6 +1084,7 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
 
+        incomingPlayer.pauseAtEndOfMediaItems = false
         incomingPlayer.volume = 0f
         incomingPlayer.repeatMode = currentRepeat
         incomingPlayer.shuffleModeEnabled = currentShuffle
@@ -1388,6 +1436,7 @@ class PlaybackService : MediaSessionService() {
         replayGainJob?.cancel()
         artworkJob?.cancel()
         periodicSnapshotJob?.cancel()
+        VisualizerAudioTap.clear()
         effectsManager.setVolumeDuckCallback(null)
         outgoingPlayer?.release()
         outgoingPlayer = null
