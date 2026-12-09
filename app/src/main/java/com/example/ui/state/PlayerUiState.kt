@@ -172,6 +172,7 @@ data class PlayerUiState(
     val bluetoothAutoResumeEnabled: Boolean = false,
     val autoIgnoreSystemAudioEnabled: Boolean = true,
     val gaplessPlaybackEnabled: Boolean = true,
+    val skipSilenceEnabled: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val playPauseFadeEnabled: Boolean = true,
     val playPauseFadeMs: Int = 350,
@@ -235,6 +236,7 @@ interface PlayerCallbacks {
     fun setBluetoothAutoResumeEnabled(enabled: Boolean)
     fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean)
     fun setGaplessPlaybackEnabled(enabled: Boolean)
+    fun setSkipSilenceEnabled(enabled: Boolean)
     fun setCrossfadeDurationSec(seconds: Int)
     fun setPlayPauseFadeEnabled(enabled: Boolean)
     fun setPlayPauseFadeMs(durationMs: Int)

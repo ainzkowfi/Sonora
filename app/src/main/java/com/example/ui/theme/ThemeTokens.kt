@@ -14,6 +14,8 @@ object ThemeTokens {
     val ElevatedSurface = Color(0xFF1C1C1E)
     val ElevatedSurfaceSecondary = Color(0xFF2C2C2E)
     val CrimsonAccent = Color(0xFFFA2D48)
+    val CrimsonFill = Color(0xFFD91E3A)
+    val CrimsonText = Color(0xFFFF5A70)
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xFF8E8E93)
     val HairlineDivider = Color(0x14FFFFFF) // rgba(255, 255, 255, 0.08)

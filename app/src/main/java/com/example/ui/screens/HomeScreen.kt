@@ -393,7 +393,7 @@ private fun FavoriteSongCard(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "FAVORITE SONG",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.8.sp,
@@ -498,7 +498,7 @@ private fun FavoriteArtistCard(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "FAVORITE ARTIST",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.8.sp,
@@ -594,7 +594,7 @@ private fun HomeTrackStatRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = track.title,
-                    color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                    color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextPrimary,
                     fontSize = 16.sp,
                     fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
@@ -613,7 +613,7 @@ private fun HomeTrackStatRow(
 
             Text(
                 text = trailingStat,
-                color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                 fontSize = 12.sp,
                 fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                 style = TextStyle(fontFeatureSettings = "tnum"),

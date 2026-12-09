@@ -262,7 +262,7 @@ fun AddToPlaylistSheet(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(ThemeTokens.CrimsonAccent),
+                        .background(ThemeTokens.CrimsonFill),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -275,7 +275,7 @@ fun AddToPlaylistSheet(
                 Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = "New Playlist",
-                    color = ThemeTokens.CrimsonAccent,
+                    color = ThemeTokens.CrimsonText,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -452,7 +452,7 @@ fun AddToPlaylistSheet(
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = "Delete from Device",
-                        color = ThemeTokens.CrimsonAccent,
+                        color = ThemeTokens.CrimsonText,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -526,7 +526,7 @@ fun NewPlaylistInputDialog(
                 onClick = { if (canSave) onConfirm(playlistName.trim()) },
                 enabled = canSave,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = ThemeTokens.CrimsonAccent,
+                    containerColor = ThemeTokens.CrimsonFill,
                     contentColor = ThemeTokens.TextPrimary,
                     disabledContainerColor = ThemeTokens.ElevatedSurfaceSecondary,
                     disabledContentColor = ThemeTokens.TextSecondary,

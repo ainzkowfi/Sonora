@@ -192,7 +192,7 @@ fun QueueAndModesSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = track.title,
-                            color = if (isCurrent) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                            color = if (isCurrent) ThemeTokens.CrimsonText else ThemeTokens.TextPrimary,
                             fontSize = 15.sp,
                             fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,

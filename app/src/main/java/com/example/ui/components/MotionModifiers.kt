@@ -13,6 +13,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -38,9 +39,11 @@ fun Modifier.tactilePress(
             scaleX = scale
             scaleY = scale
         }
-        .semantics(mergeDescendants = false) {
+        .semantics(mergeDescendants = true) {
             role = Role.Button
-            if (enabled) {
+            if (!enabled) {
+                disabled()
+            } else {
                 onClick {
                     onClick()
                     true

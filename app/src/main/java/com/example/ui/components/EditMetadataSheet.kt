@@ -357,7 +357,7 @@ fun EditMetadataSheet(
                         ) {
                             Text(
                                 text = "New cover art staged",
-                                color = ThemeTokens.CrimsonAccent,
+                                color = ThemeTokens.CrimsonText,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -421,7 +421,7 @@ fun EditMetadataSheet(
                     if (candidates.isNotEmpty()) {
                         Text(
                             text = if (showCandidateList) "Hide" else "Results (${candidates.size})",
-                            color = ThemeTokens.CrimsonAccent,
+                            color = ThemeTokens.CrimsonText,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
@@ -475,7 +475,7 @@ fun EditMetadataSheet(
                         enabled = !isSearchingOnline && autoFindQuery.isNotBlank(),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ThemeTokens.CrimsonAccent,
+                            containerColor = ThemeTokens.CrimsonFill,
                             contentColor = ThemeTokens.TextPrimary,
                             disabledContainerColor = ThemeTokens.ElevatedSurface,
                             disabledContentColor = ThemeTokens.TextSecondary,
@@ -548,7 +548,7 @@ fun EditMetadataSheet(
                             onlineSearchError != null -> {
                                 Text(
                                     text = onlineSearchError.orEmpty(),
-                                    color = ThemeTokens.CrimsonAccent,
+                                    color = ThemeTokens.CrimsonText,
                                     fontSize = 12.5.sp,
                                     modifier = Modifier.padding(vertical = 8.dp),
                                 )
@@ -665,7 +665,7 @@ fun EditMetadataSheet(
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = err,
-                    color = ThemeTokens.CrimsonAccent,
+                    color = ThemeTokens.CrimsonText,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier
@@ -741,7 +741,7 @@ fun EditMetadataSheet(
                     },
                     enabled = !isSaving && !isLoadingInitial && !isDownloadingCover,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ThemeTokens.CrimsonAccent,
+                        containerColor = ThemeTokens.CrimsonFill,
                         contentColor = ThemeTokens.TextPrimary,
                         disabledContainerColor = ThemeTokens.ElevatedSurfaceSecondary,
                         disabledContentColor = ThemeTokens.TextSecondary,

@@ -295,6 +295,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             bluetoothAutoResumeEnabled = bundle.settings.bluetoothAutoResumeEnabled,
                             autoIgnoreSystemAudioEnabled = bundle.settings.autoIgnoreSystemAudioEnabled,
                             gaplessPlaybackEnabled = bundle.settings.gaplessPlaybackEnabled,
+                            skipSilenceEnabled = bundle.settings.skipSilenceEnabled,
                             crossfadeDurationSec = bundle.settings.crossfadeDurationSec,
                             playPauseFadeEnabled = bundle.settings.playPauseFadeEnabled,
                             playPauseFadeMs = bundle.settings.playPauseFadeMs,
@@ -951,6 +952,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     override fun setGaplessPlaybackEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.setGaplessPlaybackEnabled(enabled)
+        }
+    }
+
+    override fun setSkipSilenceEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setSkipSilenceEnabled(enabled)
         }
     }
 

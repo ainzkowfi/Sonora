@@ -5,12 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -23,6 +18,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -34,6 +30,8 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.example.data.AudioTrack
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.abs
@@ -66,95 +64,62 @@ fun MovingAmbientBackground(
         targetPalette = extractCoverPalette(context, track.artworkUri)
     }
 
-    val color0 by animateColorAsState(
+    val color0State = animateColorAsState(
         targetValue = targetPalette.getOrElse(0) { FallbackLivingPalette[0] },
         animationSpec = tween(durationMillis = 850),
         label = "ambient_color_0",
     )
-    val color1 by animateColorAsState(
+    val color1State = animateColorAsState(
         targetValue = targetPalette.getOrElse(1) { FallbackLivingPalette[1] },
         animationSpec = tween(durationMillis = 850),
         label = "ambient_color_1",
     )
-    val color2 by animateColorAsState(
+    val color2State = animateColorAsState(
         targetValue = targetPalette.getOrElse(2) { FallbackLivingPalette[2] },
         animationSpec = tween(durationMillis = 850),
         label = "ambient_color_2",
     )
-    val color3 by animateColorAsState(
+    val color3State = animateColorAsState(
         targetValue = targetPalette.getOrElse(3) { FallbackLivingPalette[3] },
         animationSpec = tween(durationMillis = 850),
         label = "ambient_color_3",
     )
 
-    val orbitTransition = rememberInfiniteTransition(label = "ambient_living_orbits")
-    val rawPhase7 by orbitTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = TWO_PI,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 7_200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orbit_phase_7s",
-    )
-    val rawPhase8 by orbitTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = TWO_PI,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 8_400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orbit_phase_8s",
-    )
-    val rawPhase9 by orbitTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = TWO_PI,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9_600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orbit_phase_9s",
-    )
-    val rawPhase11 by orbitTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = TWO_PI,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 10_800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orbit_phase_11s",
-    )
+    val motionScaleAnim = remember { Animatable(if (isPlaying) 1f else 0f) }
+    val phase7State = remember { mutableFloatStateOf(0.2f) }
+    val phase8State = remember { mutableFloatStateOf(1.7f) }
+    val phase9State = remember { mutableFloatStateOf(3.4f) }
+    val phase11State = remember { mutableFloatStateOf(4.9f) }
 
-    val motionScale by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0f,
-        animationSpec = tween(durationMillis = 480),
-        label = "ambient_motion_pause_scale",
-    )
+    LaunchedEffect(isPlaying) {
+        val scaleJob = launch {
+            motionScaleAnim.animateTo(
+                targetValue = if (isPlaying) 1f else 0f,
+                animationSpec = tween(durationMillis = 480),
+            )
+        }
 
-    var prev7 by remember { mutableFloatStateOf(rawPhase7) }
-    var prev8 by remember { mutableFloatStateOf(rawPhase8) }
-    var prev9 by remember { mutableFloatStateOf(rawPhase9) }
-    var prev11 by remember { mutableFloatStateOf(rawPhase11) }
+        if (!isPlaying && motionScaleAnim.value <= 0.001f) {
+            return@LaunchedEffect
+        }
 
-    var phase7 by remember { mutableFloatStateOf(0.2f) }
-    var phase8 by remember { mutableFloatStateOf(1.7f) }
-    var phase9 by remember { mutableFloatStateOf(3.4f) }
-    var phase11 by remember { mutableFloatStateOf(4.9f) }
-
-    val d7 = (rawPhase7 - prev7).let { if (it < 0f) it + TWO_PI else it }
-    val d8 = (rawPhase8 - prev8).let { if (it < 0f) it + TWO_PI else it }
-    val d9 = (rawPhase9 - prev9).let { if (it < 0f) it + TWO_PI else it }
-    val d11 = (rawPhase11 - prev11).let { if (it < 0f) it + TWO_PI else it }
-
-    prev7 = rawPhase7
-    prev8 = rawPhase8
-    prev9 = rawPhase9
-    prev11 = rawPhase11
-
-    phase7 = (phase7 + d7 * motionScale) % TWO_PI
-    phase8 = (phase8 + d8 * motionScale) % TWO_PI
-    phase9 = (phase9 + d9 * motionScale) % TWO_PI
-    phase11 = (phase11 + d11 * motionScale) % TWO_PI
+        var lastFrameNanos = 0L
+        while (isActive && (isPlaying || scaleJob.isActive || motionScaleAnim.value > 0.001f)) {
+            withFrameNanos { frameNanos ->
+                if (lastFrameNanos != 0L) {
+                    val dtSec = ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    val scale = motionScaleAnim.value
+                    if (scale > 0.0005f) {
+                        phase7State.floatValue = (phase7State.floatValue + dtSec * (TWO_PI / 7.2f) * scale) % TWO_PI
+                        phase8State.floatValue = (phase8State.floatValue + dtSec * (TWO_PI / 8.4f) * scale) % TWO_PI
+                        phase9State.floatValue = (phase9State.floatValue + dtSec * (TWO_PI / 9.6f) * scale) % TWO_PI
+                        phase11State.floatValue = (phase11State.floatValue + dtSec * (TWO_PI / 10.8f) * scale) % TWO_PI
+                    }
+                }
+                lastFrameNanos = frameNanos
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -170,6 +135,16 @@ fun MovingAmbientBackground(
             val h = size.height
             val minDim = minOf(w, h).coerceAtLeast(1f)
             val maxDim = maxOf(w, h).coerceAtLeast(1f)
+
+            val color0 = color0State.value
+            val color1 = color1State.value
+            val color2 = color2State.value
+            val color3 = color3State.value
+
+            val phase7 = phase7State.floatValue
+            val phase8 = phase8State.floatValue
+            val phase9 = phase9State.floatValue
+            val phase11 = phase11State.floatValue
 
             // Blob 0: Sweeping primary glow (7.2s cycle, wide canvas travel)
             val c0 = Offset(

@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -11,6 +12,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,11 +67,26 @@ fun TrackRow(
     onClick: () -> Unit,
     @Suppress("UNUSED_PARAMETER") onToggleFavorite: () -> Unit = {},
     onLongPress: () -> Unit = {},
+    isActionSheetOpen: Boolean = false,
     endPadding: Dp = ThemeTokens.TrackRowEndPaddingForRail,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val isHighlighted = isPressed || isActionSheetOpen
+
+    val rowBackgroundColor by animateColorAsState(
+        targetValue = if (isHighlighted) ThemeTokens.ElevatedSurface else ThemeTokens.OledBlack,
+        animationSpec = tween(durationMillis = 150),
+        label = "track_row_bg",
+    )
+    val rowScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.985f else 1.0f,
+        animationSpec = ThemeTokens.fluidSpring(),
+        label = "track_row_scale",
+    )
 
     val coverAlpha by animateFloatAsState(
         targetValue = if (isActive) 0.55f else 1.0f,
@@ -89,11 +106,16 @@ fun TrackRow(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ThemeTokens.OledBlack)
+                .graphicsLayer {
+                    scaleX = rowScale
+                    scaleY = rowScale
+                }
+                .background(rowBackgroundColor)
                 .combinedClickable(
-                    interactionSource = remember { MutableInteractionSource() },
+                    interactionSource = interactionSource,
                     indication = null,
                     onClick = onClick,
+                    onLongClickLabel = "More options",
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onLongPress()
@@ -168,7 +190,7 @@ fun TrackRow(
                 ) {
                     Text(
                         text = track.title,
-                        color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                        color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
@@ -188,7 +210,7 @@ fun TrackRow(
 
                 Text(
                     text = formattedDuration,
-                    color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                    color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
@@ -216,46 +238,46 @@ fun AnimatedEqualizerBars(
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "eq_bars")
-    val bar1 by transition.animateFloat(
-        initialValue = 0.28f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 360, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq_bar_1",
-    )
-    val bar2 by transition.animateFloat(
-        initialValue = 0.95f,
-        targetValue = 0.30f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 440, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq_bar_2",
-    )
-    val bar3 by transition.animateFloat(
-        initialValue = 0.42f,
-        targetValue = 0.92f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 310, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq_bar_3",
-    )
-
-    val restingScale = 0.35f
-    val s1 = if (isPlaying) bar1 else restingScale
-    val s2 = if (isPlaying) bar2 else 0.55f
-    val s3 = if (isPlaying) bar3 else restingScale
+    val barScales: List<Float> = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "eq_bars")
+        val bar1 by transition.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 360, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq_bar_1",
+        )
+        val bar2 by transition.animateFloat(
+            initialValue = 0.95f,
+            targetValue = 0.30f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 440, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq_bar_2",
+        )
+        val bar3 by transition.animateFloat(
+            initialValue = 0.42f,
+            targetValue = 0.92f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 310, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq_bar_3",
+        )
+        listOf(bar1, bar2, bar3)
+    } else {
+        listOf(0.35f, 0.55f, 0.35f)
+    }
 
     Row(
         modifier = modifier.height(16.dp),
         horizontalArrangement = Arrangement.spacedBy(2.5.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        listOf(s1, s2, s3).forEach { barScale ->
+        barScales.forEach { barScale ->
             Box(
                 modifier = Modifier
                     .width(3.dp)

@@ -294,7 +294,7 @@ fun LibraryScreen(
                             text = {
                                 Text(
                                     text = option.label,
-                                    color = if (isSelected) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary,
+                                    color = if (isSelected) ThemeTokens.CrimsonText else ThemeTokens.TextPrimary,
                                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                                 )
                             },
@@ -391,30 +391,35 @@ fun LibraryScreen(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = trackForPlaylistSheet?.id,
                     onOpenPlaylistSheet = { trackForPlaylistSheet = it },
                 )
                 LibrarySubTab.ARTISTS -> ArtistsSubTabContent(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = trackForPlaylistSheet?.id,
                     onOpenPlaylistSheet = { trackForPlaylistSheet = it },
                 )
                 LibrarySubTab.ALBUMS -> AlbumsSubTabContent(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = trackForPlaylistSheet?.id,
                     onOpenPlaylistSheet = { trackForPlaylistSheet = it },
                 )
                 LibrarySubTab.FOLDERS -> FoldersSubTabContent(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = trackForPlaylistSheet?.id,
                     onOpenPlaylistSheet = { trackForPlaylistSheet = it },
                 )
                 LibrarySubTab.PLAYLISTS -> PlaylistsSubTabContent(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = trackForPlaylistSheet?.id,
                     onOpenPlaylistSheet = { trackForPlaylistSheet = it },
                 )
             }
@@ -464,6 +469,7 @@ private fun SongsSubTabContent(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -510,6 +516,7 @@ private fun SongsSubTabContent(
                         onClick = { callbacks.onPlayTrack(track, state.filteredTracks) },
                         onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                         onLongPress = { onOpenPlaylistSheet(track) },
+                        isActionSheetOpen = highlightedTrackId == track.id,
                         endPadding = ThemeTokens.TrackRowEndPaddingForRail,
                         modifier = Modifier.animateItem(),
                     )
@@ -534,6 +541,7 @@ private fun ArtistsSubTabContent(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
     BackHandler(enabled = state.selectedArtistName != null) {
@@ -593,6 +601,7 @@ private fun ArtistsSubTabContent(
                 state = state,
                 callbacks = callbacks,
                 bottomDockClearance = bottomDockClearance,
+                highlightedTrackId = highlightedTrackId,
                 onBack = { callbacks.onOpenArtist(null) },
                 onOpenPlaylistSheet = onOpenPlaylistSheet,
             )
@@ -605,6 +614,7 @@ private fun AlbumsSubTabContent(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
     BackHandler(enabled = state.selectedAlbumName != null) {
@@ -655,6 +665,7 @@ private fun AlbumsSubTabContent(
                 state = state,
                 callbacks = callbacks,
                 bottomDockClearance = bottomDockClearance,
+                highlightedTrackId = highlightedTrackId,
                 onBack = { callbacks.onOpenAlbum(null) },
                 onOpenPlaylistSheet = onOpenPlaylistSheet,
             )
@@ -667,6 +678,7 @@ private fun FoldersSubTabContent(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
     BackHandler(enabled = state.selectedFolderPath != null) {
@@ -712,6 +724,7 @@ private fun FoldersSubTabContent(
                 state = state,
                 callbacks = callbacks,
                 bottomDockClearance = bottomDockClearance,
+                highlightedTrackId = highlightedTrackId,
                 onBack = { callbacks.onOpenFolder(null) },
                 onOpenPlaylistSheet = onOpenPlaylistSheet,
             )
@@ -724,6 +737,7 @@ private fun PlaylistsSubTabContent(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -754,6 +768,7 @@ private fun PlaylistsSubTabContent(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = highlightedTrackId,
                     onBack = { callbacks.onOpenLikedSongs(false) },
                     onOpenPlaylistSheet = onOpenPlaylistSheet,
                 )
@@ -765,6 +780,7 @@ private fun PlaylistsSubTabContent(
                     state = state,
                     callbacks = callbacks,
                     bottomDockClearance = bottomDockClearance,
+                    highlightedTrackId = highlightedTrackId,
                     onBack = { callbacks.onOpenPlaylist(null) },
                     onOpenPlaylistSheet = onOpenPlaylistSheet,
                 )
@@ -793,7 +809,7 @@ private fun PlaylistsSubTabContent(
                                 modifier = Modifier
                                     .size(38.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(ThemeTokens.CrimsonAccent),
+                                    .background(ThemeTokens.CrimsonFill),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -807,7 +823,7 @@ private fun PlaylistsSubTabContent(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "New Playlist",
-                                    color = ThemeTokens.CrimsonAccent,
+                                    color = ThemeTokens.CrimsonText,
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -965,6 +981,7 @@ private fun LikedSongsDetailView(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onBack: () -> Unit,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
@@ -995,7 +1012,7 @@ private fun LikedSongsDetailView(
             }
             Text(
                 text = "Playlists",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.tactilePress(onClick = onBack),
@@ -1104,6 +1121,7 @@ private fun LikedSongsDetailView(
                         onClick = { callbacks.onPlayTrack(track, tracks) },
                         onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                         onLongPress = { onOpenPlaylistSheet(track) },
+                        isActionSheetOpen = highlightedTrackId == track.id,
                         endPadding = 16.dp,
                         modifier = Modifier.animateItem(),
                     )
@@ -1185,7 +1203,7 @@ private fun PlaylistCardRow(
                         text = {
                             Text(
                                 text = "Delete Playlist",
-                                color = ThemeTokens.CrimsonAccent,
+                                color = ThemeTokens.CrimsonText,
                                 fontWeight = FontWeight.Medium,
                             )
                         },
@@ -1222,6 +1240,7 @@ private fun PlaylistDrillDownView(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onBack: () -> Unit,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
@@ -1272,7 +1291,7 @@ private fun PlaylistDrillDownView(
             if (playlist.tracks.size > 1) {
                 Text(
                     text = if (isEditingOrder) "Done" else "Reorder",
-                    color = ThemeTokens.CrimsonAccent,
+                    color = ThemeTokens.CrimsonText,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
@@ -1306,7 +1325,7 @@ private fun PlaylistDrillDownView(
                         text = {
                             Text(
                                 text = "Delete Playlist",
-                                color = ThemeTokens.CrimsonAccent,
+                                color = ThemeTokens.CrimsonText,
                                 fontWeight = FontWeight.Medium,
                             )
                         },
@@ -1339,7 +1358,7 @@ private fun PlaylistDrillDownView(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(ThemeTokens.CrimsonAccent)
+                        .background(ThemeTokens.CrimsonFill)
                         .tactilePress { callbacks.onPlayTrack(playlist.tracks.first(), playlist.tracks) }
                         .padding(vertical = 11.dp)
                         .testTag("playlist_play_button"),
@@ -1381,7 +1400,7 @@ private fun PlaylistDrillDownView(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Shuffle",
-                        color = ThemeTokens.CrimsonAccent,
+                        color = ThemeTokens.CrimsonText,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1431,7 +1450,7 @@ private fun PlaylistDrillDownView(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(ThemeTokens.CrimsonAccent)
+                                    .background(ThemeTokens.CrimsonFill)
                                     .padding(end = 22.dp),
                                 contentAlignment = Alignment.CenterEnd,
                             ) {
@@ -1514,6 +1533,7 @@ private fun PlaylistDrillDownView(
                                     onClick = { callbacks.onPlayTrack(track, playlist.tracks) },
                                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                                     onLongPress = { onOpenPlaylistSheet(track) },
+                                    isActionSheetOpen = highlightedTrackId == track.id,
                                     endPadding = 16.dp,
                                 )
                             }
@@ -1784,7 +1804,7 @@ private fun LibraryFolderRow(
                         text = {
                             Text(
                                 text = "Exclude Folder",
-                                color = ThemeTokens.CrimsonAccent,
+                                color = ThemeTokens.CrimsonText,
                                 fontWeight = FontWeight.Medium,
                             )
                         },
@@ -1821,6 +1841,7 @@ private fun ArtistDetailView(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onBack: () -> Unit,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
@@ -1855,7 +1876,7 @@ private fun ArtistDetailView(
             }
             Text(
                 text = "Artists",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.tactilePress(onClick = onBack),
@@ -1957,6 +1978,7 @@ private fun ArtistDetailView(
                     onClick = { callbacks.onPlayTrack(track, tracks) },
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                     onLongPress = { onOpenPlaylistSheet(track) },
+                    isActionSheetOpen = highlightedTrackId == track.id,
                     endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
@@ -1972,6 +1994,7 @@ private fun AlbumDetailView(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onBack: () -> Unit,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
@@ -2016,7 +2039,7 @@ private fun AlbumDetailView(
             }
             Text(
                 text = "Albums",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.tactilePress(onClick = onBack),
@@ -2086,7 +2109,7 @@ private fun AlbumDetailView(
 
                     Text(
                         text = artistLabel,
-                        color = ThemeTokens.CrimsonAccent,
+                        color = ThemeTokens.CrimsonText,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
@@ -2130,6 +2153,7 @@ private fun AlbumDetailView(
                     onClick = { callbacks.onPlayTrack(track, tracks) },
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                     onLongPress = { onOpenPlaylistSheet(track) },
+                    isActionSheetOpen = highlightedTrackId == track.id,
                     endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
@@ -2153,7 +2177,7 @@ private fun DetailPlayShuffleRow(
             modifier = Modifier
                 .weight(1f)
                 .clip(RoundedCornerShape(14.dp))
-                .background(ThemeTokens.CrimsonAccent)
+                .background(ThemeTokens.CrimsonFill)
                 .tactilePress(onClick = onPlay)
                 .padding(vertical = 12.dp)
                 .testTag(playTag),
@@ -2195,7 +2219,7 @@ private fun DetailPlayShuffleRow(
             Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = "Shuffle",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -2210,6 +2234,7 @@ private fun DrillDownTrackList(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     bottomDockClearance: Dp,
+    highlightedTrackId: Long?,
     onBack: () -> Unit,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
@@ -2252,7 +2277,7 @@ private fun DrillDownTrackList(
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .background(ThemeTokens.CrimsonAccent)
+                        .background(ThemeTokens.CrimsonFill)
                         .tactilePress { callbacks.onPlayTrack(tracks.first(), tracks) }
                         .padding(horizontal = 14.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2291,6 +2316,7 @@ private fun DrillDownTrackList(
                     onClick = { callbacks.onPlayTrack(track, tracks) },
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                     onLongPress = { onOpenPlaylistSheet(track) },
+                    isActionSheetOpen = highlightedTrackId == track.id,
                     endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )

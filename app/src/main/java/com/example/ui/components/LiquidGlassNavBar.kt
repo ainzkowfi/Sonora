@@ -49,6 +49,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -288,10 +293,21 @@ fun <T> LiquidGlassSegmentedPill(
                     } else {
                         selectedIndex == index
                     }
+                    val isSelectedTab = selectedIndex == index
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Tab
+                                selected = isSelectedTab
+                                onClick {
+                                    if (!isSelectedTab) {
+                                        latestOnSelect(index, item)
+                                    }
+                                    true
+                                }
+                            }
                             .testTag(itemTestTag(index, item)),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -362,7 +378,7 @@ fun LiquidGlassNavBar(
             )
             Text(
                 text = label,
-                color = if (isActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                 fontSize = 10.sp,
                 fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,

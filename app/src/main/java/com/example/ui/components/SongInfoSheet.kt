@@ -120,7 +120,7 @@ fun SongInfoSheet(
                     )
                     Text(
                         text = spec?.toDisplayLabel() ?: "Inspecting audio stream...",
-                        color = ThemeTokens.CrimsonAccent,
+                        color = ThemeTokens.CrimsonText,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -151,7 +151,7 @@ fun SongInfoSheet(
                     )
                     Text(
                         text = "Edit Metadata",
-                        color = ThemeTokens.CrimsonAccent,
+                        color = ThemeTokens.CrimsonText,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

@@ -111,6 +111,7 @@ data class AppSettingsEntity(
     val autoIgnoreSystemAudioEnabled: Boolean = true,
     val repeatMode: Int = DEFAULT_REPEAT_MODE_ALL,
     val gaplessPlaybackEnabled: Boolean = true,
+    val skipSilenceEnabled: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val playPauseFadeEnabled: Boolean = true,
     val playPauseFadeMs: Int = 350,
@@ -439,7 +440,7 @@ interface TrackOverrideDao {
         ImportedLyricsEntity::class,
         TrackOverrideEntity::class,
     ],
-    version = 11,
+    version = 12,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -651,6 +652,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `app_settings` ADD COLUMN `skipSilenceEnabled` INTEGER NOT NULL DEFAULT 1"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -669,6 +678,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_8_9,
                         MIGRATION_9_10,
                         MIGRATION_10_11,
+                        MIGRATION_11_12,
                     )
                     .build()
                     .also { instance = it }
@@ -840,6 +850,11 @@ class LibraryPreferencesRepository(database: AppDatabase) {
     suspend fun setGaplessPlaybackEnabled(enabled: Boolean) {
         val current = getAppSettings()
         appSettingsDao.upsertSettings(current.copy(gaplessPlaybackEnabled = enabled))
+    }
+
+    suspend fun setSkipSilenceEnabled(enabled: Boolean) {
+        val current = getAppSettings()
+        appSettingsDao.upsertSettings(current.copy(skipSilenceEnabled = enabled))
     }
 
     suspend fun setCrossfadeDurationSec(seconds: Int) {

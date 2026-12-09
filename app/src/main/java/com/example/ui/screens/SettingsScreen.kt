@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.LinearScale
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
@@ -505,7 +506,7 @@ private fun SettingsCategoryCard(
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = subtitle,
-                color = if (highlightSubtitle) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                color = if (highlightSubtitle) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                 fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -550,7 +551,7 @@ private fun SettingsSubPageHeader(
             )
             Text(
                 text = "Settings",
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -621,6 +622,22 @@ private fun AudioPlaybackSettingsPage(
 
                 SettingsInfoDivider()
 
+                SettingsToggleRow(
+                    icon = Icons.Rounded.SkipNext,
+                    iconActive = state.skipSilenceEnabled,
+                    title = "Skip Track Silence (Start & End)",
+                    subtitle = if (state.skipSilenceEnabled) {
+                        "Automatically trims leading and trailing dead air (< -55 dBFS)"
+                    } else {
+                        "Play tracks with original leading and trailing silence"
+                    },
+                    checked = state.skipSilenceEnabled,
+                    onCheckedChange = callbacks::setSkipSilenceEnabled,
+                    testTag = "settings_skip_silence_switch",
+                )
+
+                SettingsInfoDivider()
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -653,7 +670,7 @@ private fun AudioPlaybackSettingsPage(
                         val secDisplay = crossfadeSliderSec.roundToInt()
                         Text(
                             text = if (secDisplay == 0) "Off" else "${secDisplay}s",
-                            color = if (secDisplay > 0) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                            color = if (secDisplay > 0) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             style = TextStyle(fontFeatureSettings = "tnum"),
@@ -719,7 +736,7 @@ private fun AudioPlaybackSettingsPage(
                             )
                             Text(
                                 text = "${playPauseFadeSliderMs.roundToInt()} ms",
-                                color = ThemeTokens.CrimsonAccent,
+                                color = ThemeTokens.CrimsonText,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 style = TextStyle(fontFeatureSettings = "tnum"),
@@ -925,7 +942,7 @@ private fun LibraryFoldersSettingsPage(
                     }
                     Text(
                         text = "$excludedCount hidden",
-                        color = if (excludedCount > 0) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        color = if (excludedCount > 0) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         style = TextStyle(fontFeatureSettings = "tnum"),
@@ -1016,7 +1033,7 @@ private fun SystemPowerSettingsPage(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .background(ThemeTokens.CrimsonAccent)
+                            .background(ThemeTokens.CrimsonFill)
                             .tactilePress { callbacks.onRequestIgnoreBatteryOptimizations() }
                             .padding(vertical = 12.dp)
                             .testTag("settings_battery_optimization_button"),
@@ -1162,7 +1179,7 @@ private fun AppUpdatesAboutPage(
                         )
                         Text(
                             text = updateStatusText,
-                            color = if (availableRelease != null) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                            color = if (availableRelease != null) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                             fontSize = 12.5.sp,
                             style = TextStyle(fontFeatureSettings = "tnum"),
                         )
@@ -1229,7 +1246,7 @@ private fun AppUpdatesAboutPage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(ThemeTokens.CrimsonAccent)
+                                .background(ThemeTokens.CrimsonFill)
                                 .tactilePress { onInstallDownloadedApk(downloadedApkFile) }
                                 .padding(vertical = 12.dp)
                                 .testTag("settings_install_update_button"),
@@ -1247,7 +1264,7 @@ private fun AppUpdatesAboutPage(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(ThemeTokens.CrimsonAccent)
+                                .background(ThemeTokens.CrimsonFill)
                                 .tactilePress { onDownloadUpdate(release) }
                                 .padding(vertical = 12.dp)
                                 .testTag("settings_download_update_button"),
@@ -1549,7 +1566,7 @@ private fun ExcludedFoldersManagerSheet(
                             }
                             Text(
                                 text = subtitle,
-                                color = if (item.isExcluded) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                                color = if (item.isExcluded) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -1575,7 +1592,7 @@ private fun ExcludedFoldersManagerSheet(
                                 )
                                 Text(
                                     text = "Restore",
-                                    color = ThemeTokens.CrimsonAccent,
+                                    color = ThemeTokens.CrimsonText,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )

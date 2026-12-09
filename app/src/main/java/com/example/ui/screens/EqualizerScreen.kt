@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -58,8 +59,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -131,7 +139,7 @@ fun EqualizerScreen(
                     eq.isSupported -> "Hardware DSP • Session ${eq.audioSessionId}"
                     else -> "Start playback to bind hardware DSP"
                 },
-                color = if (eq.directBypassEnabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                color = if (eq.directBypassEnabled) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -241,7 +249,7 @@ fun EqualizerScreen(
                     if (eq.bands.isNotEmpty()) {
                         Text(
                             text = "Reset",
-                            color = ThemeTokens.CrimsonAccent,
+                            color = ThemeTokens.CrimsonText,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
@@ -279,7 +287,7 @@ fun EqualizerScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(
-                                        if (isSelected) ThemeTokens.CrimsonAccent
+                                        if (isSelected) ThemeTokens.CrimsonFill
                                         else ThemeTokens.ElevatedSurfaceSecondary
                                     )
                                     .tactilePress(enabled = dspInteractive) { callbacks.onApplyEqPreset(index) }
@@ -369,7 +377,7 @@ fun EqualizerScreen(
                     if (abs(eq.bassToneDb) > 0.05f || abs(eq.trebleToneDb) > 0.05f) {
                         Text(
                             text = "Reset",
-                            color = ThemeTokens.CrimsonAccent,
+                            color = ThemeTokens.CrimsonText,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
@@ -533,7 +541,7 @@ fun EqualizerScreen(
                     }
                     Text(
                         text = if (eq.reverbMix <= 0f) "Dry" else "${(eq.reverbMix * 100f).roundToInt()}% Wet",
-                        color = if (eq.reverbMix > 0f) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                        color = if (eq.reverbMix > 0f) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         style = TextStyle(fontFeatureSettings = "tnum"),
@@ -640,7 +648,7 @@ fun EqualizerScreen(
                     Text(
                         text = if (abs(eq.playbackSpeed - 1.0f) < 0.01f) "1.00x" else "Reset 1.00x",
                         color = if (abs(eq.playbackSpeed - 1.0f) > 0.01f) {
-                            ThemeTokens.CrimsonAccent
+                            ThemeTokens.CrimsonText
                         } else {
                             ThemeTokens.TextSecondary
                         },
@@ -715,7 +723,7 @@ fun EqualizerScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .background(ThemeTokens.CrimsonAccent)
+                            .background(ThemeTokens.CrimsonFill)
                             .tactilePress { callbacks.onRequestIgnoreBatteryOptimizations() }
                             .padding(vertical = 11.dp)
                             .testTag("originos_battery_button"),
@@ -751,12 +759,15 @@ private fun HorizontalLineGauge(
     testTag: String = "",
 ) {
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestValue by rememberUpdatedState(value)
     val latestRange by rememberUpdatedState(valueRange)
     val latestDetent by rememberUpdatedState(detentValue)
 
     var trackWidthPx by remember { mutableIntStateOf(1) }
     var lastHapticBucket by remember { mutableIntStateOf(-1) }
+    var dragValue by remember { mutableFloatStateOf(value) }
 
     val minVal = valueRange.start
     val maxVal = valueRange.endInclusive
@@ -764,20 +775,22 @@ private fun HorizontalLineGauge(
     val fraction = ((value - minVal) / span).coerceIn(0f, 1f)
     val detentFraction = detentValue?.let { ((it - minVal) / span).coerceIn(0f, 1f) }
 
-    fun updateFromX(xPx: Float) {
+    fun applyRelativeDelta(dragAmountX: Float) {
         val range = latestRange
         val rangeMin = range.start
         val rangeMax = range.endInclusive
         val rangeSpan = (rangeMax - rangeMin).coerceAtLeast(0.0001f)
 
-        val padPx = 12f
+        val padPx = with(density) { 10.dp.toPx() }
         val usable = (trackWidthPx.toFloat() - padPx * 2f).coerceAtLeast(1f)
-        val norm = ((xPx - padPx) / usable).coerceIn(0f, 1f)
-        var next = rangeMin + norm * rangeSpan
+        val deltaValue = (dragAmountX / usable) * rangeSpan
+        dragValue = (dragValue + deltaValue).coerceIn(rangeMin, rangeMax)
 
+        var emitted = dragValue
         val detent = latestDetent
-        if (detent != null && abs(next - detent) <= rangeSpan * 0.03f) {
-            next = detent
+        val norm = ((dragValue - rangeMin) / rangeSpan).coerceIn(0f, 1f)
+        if (detent != null && abs(dragValue - detent) <= rangeSpan * 0.025f) {
+            emitted = detent
             val detentBucket = 999
             if (lastHapticBucket != detentBucket) {
                 lastHapticBucket = detentBucket
@@ -792,7 +805,7 @@ private fun HorizontalLineGauge(
                 }
             }
         }
-        latestOnValueChange(next.coerceIn(rangeMin, rangeMax))
+        latestOnValueChange(emitted.coerceIn(rangeMin, rangeMax))
     }
 
     Column(
@@ -818,7 +831,7 @@ private fun HorizontalLineGauge(
                 if (badge != null) {
                     Text(
                         text = badge,
-                        color = ThemeTokens.CrimsonAccent,
+                        color = ThemeTokens.CrimsonText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         style = TextStyle(fontFeatureSettings = "tnum"),
@@ -832,7 +845,7 @@ private fun HorizontalLineGauge(
 
             Text(
                 text = readout,
-                color = if (highlightWhenActive && enabled) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                color = if (highlightWhenActive && enabled) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 style = TextStyle(fontFeatureSettings = "tnum"),
@@ -850,8 +863,26 @@ private fun HorizontalLineGauge(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
+                .height(48.dp)
                 .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
+                .semantics(mergeDescendants = true) {
+                    progressBarRangeInfo = ProgressBarRangeInfo(
+                        current = value.coerceIn(minVal, maxVal),
+                        range = minVal..maxVal,
+                    )
+                    stateDescription = readout
+                    if (!enabled) {
+                        disabled()
+                    } else {
+                        setProgress { targetFraction ->
+                            val clamped = targetFraction.coerceIn(0f, 1f)
+                            val range = latestRange
+                            val rangeSpan = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
+                            latestOnValueChange((range.start + clamped * rangeSpan).coerceIn(range.start, range.endInclusive))
+                            true
+                        }
+                    }
+                }
                 .pointerInput(enabled, minVal, maxVal) {
                     if (!enabled) return@pointerInput
                     detectTapGestures(
@@ -861,16 +892,18 @@ private fun HorizontalLineGauge(
                                 onResetTap()
                             }
                         },
-                        onTap = { offset -> updateFromX(offset.x) },
                     )
                 }
                 .pointerInput(enabled, minVal, maxVal) {
                     if (!enabled) return@pointerInput
                     detectHorizontalDragGestures(
-                        onDragStart = { offset -> updateFromX(offset.x) },
-                        onHorizontalDrag = { change, _ ->
+                        onDragStart = {
+                            dragValue = latestValue
+                            lastHapticBucket = -1
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
                             change.consume()
-                            updateFromX(change.position.x)
+                            applyRelativeDelta(dragAmount)
                         },
                     )
                 },
@@ -941,24 +974,30 @@ private fun VerticalEqFader(
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val latestOnLevelChanged by rememberUpdatedState(onLevelChanged)
+    val latestLevelMb by rememberUpdatedState(band.levelMb)
     var trackHeightPx by remember { mutableIntStateOf(1) }
+    var dragMb by remember(band.index) { mutableFloatStateOf(band.levelMb.toFloat()) }
 
     val range = (maxMb - minMb).toFloat().coerceAtLeast(1f)
     val fraction = ((band.levelMb - minMb) / range).coerceIn(0f, 1f)
     val dbLabel = String.format(Locale.US, "%+.0f", band.levelMb / 100f)
 
-    fun updateFromY(yPx: Float) {
-        val norm = 1f - (yPx / trackHeightPx.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-        val rawMb = minMb + (norm * range)
-        val snappedMb = if (abs(rawMb) < 75f) {
-            if (band.levelMb != 0.toShort()) {
+    fun applyRelativeVerticalDelta(dragAmountY: Float) {
+        val padY = with(density) { 10.dp.toPx() }
+        val usableH = (trackHeightPx.toFloat() - padY * 2f).coerceAtLeast(1f)
+        val deltaMb = -(dragAmountY / usableH) * range
+        dragMb = (dragMb + deltaMb).coerceIn(minMb.toFloat(), maxMb.toFloat())
+        val snappedMb = if (abs(dragMb) < 75f) {
+            if (latestLevelMb != 0.toShort()) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             }
             0.toShort()
         } else {
-            rawMb.roundToInt().toShort()
+            dragMb.roundToInt().coerceIn(minMb.toInt(), maxMb.toInt()).toShort()
         }
-        onLevelChanged(snappedMb)
+        latestOnLevelChanged(snappedMb)
     }
 
     Column(
@@ -977,18 +1016,46 @@ private fun VerticalEqFader(
         Box(
             modifier = Modifier
                 .weight(1f)
-                .width(44.dp)
+                .width(48.dp)
                 .onSizeChanged { trackHeightPx = it.height.coerceAtLeast(1) }
-                .pointerInput(enabled, minMb, maxMb) {
-                    if (!enabled) return@pointerInput
-                    detectTapGestures { offset -> updateFromY(offset.y) }
+                .semantics(mergeDescendants = true) {
+                    progressBarRangeInfo = ProgressBarRangeInfo(
+                        current = band.levelMb.toFloat().coerceIn(minMb.toFloat(), maxMb.toFloat()),
+                        range = minMb.toFloat()..maxMb.toFloat(),
+                    )
+                    stateDescription = "${dbLabel}dB"
+                    if (!enabled) {
+                        disabled()
+                    } else {
+                        setProgress { targetFraction ->
+                            val clamped = targetFraction.coerceIn(0f, 1f)
+                            val targetMb = (minMb + clamped * range)
+                                .roundToInt()
+                                .coerceIn(minMb.toInt(), maxMb.toInt())
+                                .toShort()
+                            latestOnLevelChanged(targetMb)
+                            true
+                        }
+                    }
                 }
                 .pointerInput(enabled, minMb, maxMb) {
                     if (!enabled) return@pointerInput
-                    detectVerticalDragGestures { change, _ ->
-                        change.consume()
-                        updateFromY(change.position.y)
-                    }
+                    detectTapGestures(
+                        onDoubleTap = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            latestOnLevelChanged(0.toShort())
+                        },
+                    )
+                }
+                .pointerInput(enabled, minMb, maxMb) {
+                    if (!enabled) return@pointerInput
+                    detectVerticalDragGestures(
+                        onDragStart = { dragMb = latestLevelMb.toFloat() },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            applyRelativeVerticalDelta(dragAmount)
+                        },
+                    )
                 },
             contentAlignment = Alignment.Center,
         ) {

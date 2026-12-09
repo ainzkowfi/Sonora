@@ -221,7 +221,7 @@ private fun AudioPermissionGate(
                 onClick = onRequestPermission,
                 shape = RoundedCornerShape(ThemeTokens.ControlCornerRadius),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = ThemeTokens.CrimsonAccent,
+                    containerColor = ThemeTokens.CrimsonFill,
                     contentColor = ThemeTokens.TextPrimary,
                 ),
                 modifier = Modifier.testTag("grant_audio_permission_button"),
@@ -370,7 +370,7 @@ private fun SonoraMainShell(
                             callbacks.onRequestIgnoreBatteryOptimizations()
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ThemeTokens.CrimsonAccent,
+                            containerColor = ThemeTokens.CrimsonFill,
                             contentColor = ThemeTokens.TextPrimary,
                         ),
                         shape = RoundedCornerShape(12.dp),

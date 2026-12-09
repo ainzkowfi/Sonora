@@ -147,7 +147,7 @@ fun AlphabetIndexRail(
         ) {
             Text(
                 text = activeLetter?.toString().orEmpty(),
-                color = ThemeTokens.CrimsonAccent,
+                color = ThemeTokens.CrimsonText,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
             )
@@ -194,7 +194,7 @@ fun AlphabetIndexRail(
                 val isSelected = isDragging && activeLetter == letter
                 Text(
                     text = letter.toString(),
-                    color = if (isSelected) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                    color = if (isSelected) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                     fontSize = 10.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                     lineHeight = 11.sp,

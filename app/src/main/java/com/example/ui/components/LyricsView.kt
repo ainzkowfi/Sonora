@@ -505,7 +505,7 @@ private fun LyricFinderModalSheet(
                 unfocusedBorderColor = ThemeTokens.HairlineDivider,
                 focusedTextColor = ThemeTokens.TextPrimary,
                 unfocusedTextColor = ThemeTokens.TextPrimary,
-                focusedLabelColor = ThemeTokens.CrimsonAccent,
+                focusedLabelColor = ThemeTokens.CrimsonText,
                 unfocusedLabelColor = ThemeTokens.TextSecondary,
                 cursorColor = ThemeTokens.CrimsonAccent,
             )
@@ -564,7 +564,7 @@ private fun LyricFinderModalSheet(
                     enabled = !isSearching && (titleQuery.isNotBlank() || artistQuery.isNotBlank()),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ThemeTokens.CrimsonAccent,
+                        containerColor = ThemeTokens.CrimsonFill,
                         contentColor = ThemeTokens.TextPrimary,
                         disabledContainerColor = ThemeTokens.ElevatedSurfaceSecondary,
                         disabledContentColor = ThemeTokens.TextSecondary,
@@ -587,7 +587,7 @@ private fun LyricFinderModalSheet(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = importError.orEmpty(),
-                    color = ThemeTokens.CrimsonAccent,
+                    color = ThemeTokens.CrimsonText,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
@@ -822,7 +822,7 @@ private fun LyricCandidateCard(
             ) {
                 Text(
                     text = if (candidate.isSynced) "SYNCED" else "PLAIN",
-                    color = if (candidate.isSynced) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+                    color = if (candidate.isSynced) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.6.sp,
@@ -852,9 +852,9 @@ private fun LyricCandidateCard(
                     .clip(RoundedCornerShape(14.dp))
                     .background(
                         if (isAnyImporting && !isImporting) {
-                            ThemeTokens.CrimsonAccent.copy(alpha = 0.4f)
+                            ThemeTokens.CrimsonFill.copy(alpha = 0.4f)
                         } else {
-                            ThemeTokens.CrimsonAccent
+                            ThemeTokens.CrimsonFill
                         }
                     )
                     .clickable(enabled = !isAnyImporting, onClick = onImport)
@@ -1020,7 +1020,7 @@ private fun LyricSyncOffsetBar(
 
         Text(
             text = "Reset",
-            color = if (offsetMs != 0L) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
+            color = if (offsetMs != 0L) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier
