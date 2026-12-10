@@ -73,43 +73,18 @@ object VisualizerAudioTap {
 }
 
 /**
- * Pure-Kotlin PCM AudioProcessor chained before [FreeverbAudioProcessor] in Media3's
- * [androidx.media3.exoplayer.audio.DefaultAudioSink].
- *
- * Responsibilities:
- * 1. **Leading silence skip**: Drops initial digital dead-air frames below `-55 dBFS` at the start
- *    of a track (up to a safety cap of 8 seconds) so playback starts cleanly on the first transient.
- * 2. **Trailing silence skip**: When playback is within the final 4.5 seconds of a track and RMS
- *    remains continuously below `-55 dBFS` for 350 ms, invokes [onTrailingSilenceDetected] once
- *    so the service can advance gaplessly to the next item.
- * 3. **PCM frequency analysis**: Computes 24 log-spaced frequency band magnitudes from outgoing
- *    PCM audio buffers and publishes them to [VisualizerAudioTap] as a fallback when post-mix
- *    Visualizer capture is inactive.
+ * Pure passthrough PCM observer chained before [FreeverbAudioProcessor] in Media3's
+ * [androidx.media3.exoplayer.audio.DefaultAudioSink]. It forwards every byte untouched for
+ * native gapless playback while computing 24 log-spaced FFT bands for [VisualizerAudioTap]
+ * as a zero-latency fallback when post-mix Visualizer capture is unavailable.
  */
 @UnstableApi
-class SmartGaplessProcessor(
-    private val enabledProvider: () -> Boolean,
-    private val isNearTrackEndProvider: () -> Boolean,
-    private val trackEpochProvider: () -> Long,
-    private val seekEpochProvider: () -> Long,
-    private val onTrailingSilenceDetected: () -> Unit,
-) : BaseAudioProcessor() {
+class PcmVisualizerTapProcessor : BaseAudioProcessor() {
 
     private var sampleRateHz: Int = 44_100
     private var channels: Int = 2
     private var pcmEncoding: Int = C.ENCODING_PCM_16BIT
 
-    private var lastSeenTrackEpoch: Long = -1L
-    private var lastSeenSeekEpoch: Long = -1L
-    private var inLeadingSilence: Boolean = true
-    private var skippedLeadingMs: Float = 0f
-    private var trailingSilenceMs: Float = 0f
-    private var hasTriggeredTrailingSkip: Boolean = false
-    private var hasProcessedNonSilenceInTrack: Boolean = false
-    @Volatile
-    private var awaitingEpochFromEndOfStream: Boolean = false
-
-    // Pre-allocated zero-GC 512-sample FFT workspace for 24-band spectrum analysis
     private val pcmRing = FloatArray(FFT_SIZE)
     private var pcmRingIndex = 0
     private val fftRe = FloatArray(FFT_SIZE)
@@ -157,7 +132,6 @@ class SmartGaplessProcessor(
         channels = inputAudioFormat.channelCount
         pcmEncoding = inputAudioFormat.encoding
         recomputeBandBinMappings(sampleRateHz)
-        syncEpochsIfNeeded()
         return inputAudioFormat
     }
 
@@ -165,96 +139,12 @@ class SmartGaplessProcessor(
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
 
-        syncEpochsIfNeeded()
         inputBuffer.order(ByteOrder.nativeOrder())
+        analyzeSpectrumForVisualizer(inputBuffer, inputBuffer.position(), remaining)
 
-        if (!enabledProvider()) {
-            trailingSilenceMs = 0f
-            analyzeSpectrumForVisualizer(inputBuffer, inputBuffer.position(), remaining)
-            val outBuffer = replaceOutputBuffer(remaining)
-            outBuffer.put(inputBuffer)
-            outBuffer.flip()
-            return
-        }
-
-        val bytesPerSample = if (pcmEncoding == C.ENCODING_PCM_16BIT) 2 else 4
-        val frameBytes = channels * bytesPerSample
-        val totalFrames = remaining / frameBytes
-        if (totalFrames <= 0) {
-            val outBuffer = replaceOutputBuffer(remaining)
-            outBuffer.put(inputBuffer)
-            outBuffer.flip()
-            return
-        }
-
-        // 1. Skip leading silence below -55 dBFS at track start (with 8s safety cap)
-        if (inLeadingSilence) {
-            while (inputBuffer.remaining() >= frameBytes) {
-                val availableFrames = inputBuffer.remaining() / frameBytes
-                val windowFrames = availableFrames.coerceAtMost(LEADING_WINDOW_FRAMES)
-                val startPos = inputBuffer.position()
-                val rms = computeWindowRms(inputBuffer, startPos, windowFrames)
-
-                if (rms < SILENCE_RMS_THRESHOLD && skippedLeadingMs < MAX_LEADING_SKIP_MS) {
-                    inputBuffer.position(startPos + windowFrames * frameBytes)
-                    skippedLeadingMs += (windowFrames * 1000f) / sampleRateHz.toFloat()
-                } else {
-                    inLeadingSilence = false
-                    break
-                }
-            }
-        }
-
-        val bytesToEmit = inputBuffer.remaining()
-        if (bytesToEmit <= 0) {
-            return
-        }
-
-        // 2. Inspect trailing silence near end of track only after active audio was emitted
-        val shouldMonitorTrailing = hasProcessedNonSilenceInTrack &&
-            isNearTrackEndProvider() &&
-            !hasTriggeredTrailingSkip
-        if (shouldMonitorTrailing) {
-            val emitFrames = bytesToEmit / frameBytes
-            if (emitFrames > 0) {
-                val rms = computeWindowRms(inputBuffer, inputBuffer.position(), emitFrames)
-                val chunkDurationMs = (emitFrames * 1000f) / sampleRateHz.toFloat()
-                if (rms < SILENCE_RMS_THRESHOLD) {
-                    trailingSilenceMs += chunkDurationMs
-                    if (trailingSilenceMs >= TRAILING_SILENCE_TRIGGER_MS) {
-                        hasTriggeredTrailingSkip = true
-                        onTrailingSilenceDetected()
-                    }
-                } else {
-                    trailingSilenceMs = 0f
-                }
-            }
-        } else {
-            trailingSilenceMs = 0f
-            if (!inLeadingSilence && !hasProcessedNonSilenceInTrack) {
-                val emitFrames = bytesToEmit / frameBytes
-                if (emitFrames > 0 && computeWindowRms(inputBuffer, inputBuffer.position(), emitFrames) >= SILENCE_RMS_THRESHOLD) {
-                    hasProcessedNonSilenceInTrack = true
-                }
-            }
-        }
-
-        // 3. Extract 24-band PCM spectrum before handing bytes to output buffer
-        analyzeSpectrumForVisualizer(inputBuffer, inputBuffer.position(), bytesToEmit)
-
-        val outBuffer = replaceOutputBuffer(bytesToEmit)
+        val outBuffer = replaceOutputBuffer(remaining)
         outBuffer.put(inputBuffer)
         outBuffer.flip()
-    }
-
-    override fun onQueueEndOfStream() {
-        awaitingEpochFromEndOfStream = true
-        trailingSilenceMs = 0f
-        hasTriggeredTrailingSkip = false
-        inLeadingSilence = true
-        skippedLeadingMs = 0f
-        hasProcessedNonSilenceInTrack = false
-        super.onQueueEndOfStream()
     }
 
     override fun isEnded(): Boolean {
@@ -262,57 +152,17 @@ class SmartGaplessProcessor(
     }
 
     override fun onFlush() {
-        awaitingEpochFromEndOfStream = false
-        trailingSilenceMs = 0f
-        hasTriggeredTrailingSkip = false
         pcmRing.fill(0f)
         pcmRingIndex = 0
-        syncEpochsIfNeeded()
     }
 
     override fun onReset() {
-        lastSeenTrackEpoch = -1L
-        lastSeenSeekEpoch = -1L
-        awaitingEpochFromEndOfStream = false
-        inLeadingSilence = true
-        skippedLeadingMs = 0f
-        trailingSilenceMs = 0f
-        hasTriggeredTrailingSkip = false
-        hasProcessedNonSilenceInTrack = false
         pcmRing.fill(0f)
         pcmRingIndex = 0
         smoothedBands.fill(0f)
         rawBandValues.fill(0f)
         globalPeakEnvelope = MIN_GLOBAL_PEAK_FLOOR
         VisualizerAudioTap.clear()
-    }
-
-    private fun syncEpochsIfNeeded() {
-        val currentTrackEpoch = trackEpochProvider()
-        if (currentTrackEpoch != lastSeenTrackEpoch) {
-            lastSeenTrackEpoch = currentTrackEpoch
-            lastSeenSeekEpoch = seekEpochProvider()
-            if (awaitingEpochFromEndOfStream) {
-                awaitingEpochFromEndOfStream = false
-            } else {
-                inLeadingSilence = true
-                skippedLeadingMs = 0f
-                trailingSilenceMs = 0f
-                hasTriggeredTrailingSkip = false
-                hasProcessedNonSilenceInTrack = false
-            }
-            return
-        }
-
-        val currentSeekEpoch = seekEpochProvider()
-        if (currentSeekEpoch != lastSeenSeekEpoch) {
-            lastSeenSeekEpoch = currentSeekEpoch
-            inLeadingSilence = false
-            skippedLeadingMs = 0f
-            trailingSilenceMs = 0f
-            hasTriggeredTrailingSkip = false
-            hasProcessedNonSilenceInTrack = true
-        }
     }
 
     private fun recomputeBandBinMappings(rateHz: Int) {
@@ -374,7 +224,6 @@ class SmartGaplessProcessor(
             }
         }
 
-        // Copy chronological ring samples into bit-reversed windowed FFT buffer
         for (i in 0 until FFT_SIZE) {
             val ringSample = pcmRing[(pcmRingIndex + i) and FFT_MASK]
             val dst = bitReversedIndex[i]
@@ -382,7 +231,6 @@ class SmartGaplessProcessor(
             fftIm[dst] = 0f
         }
 
-        // In-place iterative radix-2 Cooley-Tukey FFT
         var halfSize = 1
         while (halfSize < FFT_SIZE) {
             val step = halfSize shl 1
@@ -408,7 +256,6 @@ class SmartGaplessProcessor(
             halfSize = step
         }
 
-        // Aggregate into 24 log-spaced perceptual bands normalized against a slow-decaying global peak envelope
         val coherentFullScaleMag = FFT_SIZE * 0.25f
         var framePeak = 0f
         for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
@@ -463,46 +310,12 @@ class SmartGaplessProcessor(
         VisualizerAudioTap.publish(smoothedBands)
     }
 
-    private fun computeWindowRms(
-        buffer: ByteBuffer,
-        startPos: Int,
-        frameCount: Int,
-    ): Float {
-        val sampleCount = frameCount * channels
-        if (sampleCount <= 0) return 0f
-
-        var sumSquares = 0.0
-        if (pcmEncoding == C.ENCODING_PCM_16BIT) {
-            var offset = startPos
-            for (i in 0 until sampleCount) {
-                val sample = buffer.getShort(offset).toDouble() * INV_INT16_SCALE
-                sumSquares += sample * sample
-                offset += 2
-            }
-        } else {
-            var offset = startPos
-            for (i in 0 until sampleCount) {
-                val sample = buffer.getFloat(offset).toDouble()
-                sumSquares += sample * sample
-                offset += 4
-            }
-        }
-        return sqrt(sumSquares / max(1, sampleCount).toDouble()).toFloat()
-    }
-
     companion object {
         private const val FFT_SIZE = 512
         private const val LOG2_FFT_SIZE = 9
         private const val HALF_FFT = FFT_SIZE / 2
         private const val FFT_MASK = FFT_SIZE - 1
-
-        // -55 dBFS = 10^(-55 / 20)
-        private const val SILENCE_RMS_THRESHOLD = 0.0017782794f
-        private const val LEADING_WINDOW_FRAMES = 96
-        private const val MAX_LEADING_SKIP_MS = 8_000f
-        private const val TRAILING_SILENCE_TRIGGER_MS = 350f
         private const val MIN_GLOBAL_PEAK_FLOOR = 0.42f
-        private const val INV_INT16_SCALE = 1.0 / 32768.0
         private const val INV_INT16_SCALE_F = 1.0f / 32768.0f
     }
 }

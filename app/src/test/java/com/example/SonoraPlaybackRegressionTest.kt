@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Looper
 import androidx.annotation.OptIn
@@ -31,16 +32,23 @@ import com.example.data.AppDatabase
 import com.example.data.AppUpdater
 import com.example.data.AudioTrack
 import com.example.data.EditableTrackMetadata
+import com.example.data.LibraryPreferencesRepository
+import com.example.data.LyricCandidate
 import com.example.data.LyricsContent
+import com.example.data.LyricsImportResult
+import com.example.data.LyricsLoader
 import com.example.playback.AudioEffectsManager
 import com.example.playback.FreeverbAudioProcessor
 import com.example.playback.FreeverbParams
+import com.example.playback.PcmVisualizerTapProcessor
 import com.example.playback.PlaybackService
 import com.example.playback.SleepTimerOption
-import com.example.playback.SmartGaplessProcessor
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.components.MorphingPlayerSheet
 import com.example.ui.components.sampleMirroredTwinPeak
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import org.junit.Assert.assertFalse
 import com.example.ui.state.AppTab
 import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
@@ -186,7 +194,6 @@ class SonoraPlaybackRegressionTest {
             override fun setBluetoothAutoResumeEnabled(enabled: Boolean) {}
             override fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {}
             override fun setGaplessPlaybackEnabled(enabled: Boolean) {}
-            override fun setSkipSilenceEnabled(enabled: Boolean) {}
             override fun setCrossfadeDurationSec(seconds: Int) {}
             override fun setPlayPauseFadeEnabled(enabled: Boolean) {}
             override fun setPlayPauseFadeMs(durationMs: Int) {}
@@ -270,26 +277,20 @@ class SonoraPlaybackRegressionTest {
     @Test
     fun `audio processors gracefully bypass unsupported formats and keep relaxed FFT headroom`() {
         val freeverb = FreeverbAudioProcessor { FreeverbParams(wetMix = 0.5f) }
-        val smart = SmartGaplessProcessor(
-            enabledProvider = { true },
-            isNearTrackEndProvider = { false },
-            trackEpochProvider = { 1L },
-            seekEpochProvider = { 0L },
-            onTrailingSilenceDetected = {},
-        )
+        val pcmTap = PcmVisualizerTapProcessor()
 
         // Multi-channel or 24-bit PCM must return NOT_SET (never throw UnhandledAudioFormatException)
         assertEquals(AudioFormat.NOT_SET, freeverb.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
         assertEquals(AudioFormat.NOT_SET, freeverb.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
-        assertEquals(AudioFormat.NOT_SET, smart.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
-        assertEquals(AudioFormat.NOT_SET, smart.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
+        assertEquals(AudioFormat.NOT_SET, pcmTap.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
+        assertEquals(AudioFormat.NOT_SET, pcmTap.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
 
         // Supported 44.1kHz stereo PCM_16BIT configures cleanly
         val validFmt = AudioFormat(44_100, 2, C.ENCODING_PCM_16BIT)
-        assertEquals(validFmt, smart.configure(validFmt))
-        smart.flush()
+        assertEquals(validFmt, pcmTap.configure(validFmt))
+        pcmTap.flush()
 
-        // Feed relaxed -20 dBFS (0.10 amplitude) 440Hz sine wave into SmartGaplessProcessor
+        // Feed relaxed -20 dBFS (0.10 amplitude) 440Hz sine wave into PcmVisualizerTapProcessor
         VisualizerAudioTap.clear()
         val frames = 1024
         val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
@@ -300,7 +301,7 @@ class SonoraPlaybackRegressionTest {
             buf.putShort(s)
         }
         buf.flip()
-        smart.queueInput(buf)
+        pcmTap.queueInput(buf)
 
         val bands = FloatArray(VisualizerAudioTap.BAND_COUNT)
         VisualizerAudioTap.copyBands(bands)
@@ -311,7 +312,7 @@ class SonoraPlaybackRegressionTest {
         repeat(6) {
             val silenceBuf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
             silenceBuf.limit(frames * 4)
-            smart.queueInput(silenceBuf)
+            pcmTap.queueInput(silenceBuf)
         }
         val decayedBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
         VisualizerAudioTap.copyBands(decayedBands)
@@ -626,5 +627,177 @@ class SonoraPlaybackRegressionTest {
             clear()
         }
         svcController.destroy()
+    }
+
+    @Test
+    fun `three track queue advances strictly sequentially without double skip`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        val service = svcController.get()
+        looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+        val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+        val exo = exoField.get(service) as ExoPlayer
+        exo.repeatMode = Player.REPEAT_MODE_ALL
+
+        val wav1 = createWavFile("seq1.wav", durationMs = 450)
+        val wav2 = createWavFile("seq2.wav", durationMs = 4000)
+        val wav3 = createWavFile("seq3.wav", durationMs = 4000)
+        exo.setMediaItems(
+            listOf(
+                MediaItem.Builder().setMediaId("5001").setUri(Uri.fromFile(wav1)).build(),
+                MediaItem.Builder().setMediaId("5002").setUri(Uri.fromFile(wav2)).build(),
+                MediaItem.Builder().setMediaId("5003").setUri(Uri.fromFile(wav3)).build(),
+            ),
+            0,
+            200L,
+        )
+        exo.prepare()
+        exo.play()
+
+        val advanceDeadline = System.currentTimeMillis() + 2500L
+        while (exo.currentMediaItemIndex == 0 && System.currentTimeMillis() < advanceDeadline) {
+            looper.idleFor(35, TimeUnit.MILLISECONDS)
+        }
+        looper.idleFor(250, TimeUnit.MILLISECONDS)
+        assertEquals("Expected sequential advance from index 0 to index 1 (never skipping to 2)", 1, exo.currentMediaItemIndex)
+        assertTrue(exo.playWhenReady)
+
+        svcController.destroy()
+    }
+
+    @Test
+    fun `audio focus loss ducks or smoothly fades out and fades back in on gain`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        val service = svcController.get()
+        looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+        val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+        val exo = exoField.get(service) as ExoPlayer
+
+        val wav = createWavFile("focus.wav", durationMs = 8000)
+        exo.setMediaItem(MediaItem.Builder().setMediaId("6001").setUri(Uri.fromFile(wav)).build())
+        exo.prepare()
+        exo.play()
+        val readyDeadline = System.currentTimeMillis() + 2000L
+        while (exo.playbackState != Player.STATE_READY && System.currentTimeMillis() < readyDeadline) {
+            looper.idleFor(25, TimeUnit.MILLISECONDS)
+        }
+        assertTrue(exo.isPlaying)
+
+        // 1. Ducking ramps volume to ~0.25 while keeping playback active
+        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        looper.idleFor(250, TimeUnit.MILLISECONDS)
+        assertTrue("Expected ducked volume <= 0.30, got ${exo.volume}", exo.volume <= 0.30f)
+        assertTrue(exo.playWhenReady)
+
+        // Gain restores full volume
+        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        looper.idleFor(250, TimeUnit.MILLISECONDS)
+        assertTrue("Expected restored volume >= 0.95, got ${exo.volume}", exo.volume >= 0.95f)
+
+        // 2. Transient focus loss fades volume down and pauses while remembering playback state
+        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        looper.idleFor(450, TimeUnit.MILLISECONDS)
+        assertFalse("Expected player paused after focus loss fade-out", exo.playWhenReady)
+        assertEquals(0f, exo.volume, 0.05f)
+
+        // 3. Regaining focus resumes playback and fades volume cleanly back up
+        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        assertTrue("Expected playback to resume on AUDIOFOCUS_GAIN", exo.playWhenReady)
+        looper.idleFor(450, TimeUnit.MILLISECONDS)
+        assertTrue("Expected volume to fade back near 1.0, got ${exo.volume}", exo.volume >= 0.90f)
+
+        svcController.destroy()
+    }
+
+    @Test
+    fun `known tracks sync marks only newly added tracks as NEW and clears badge once played`() = runBlocking(Dispatchers.IO) {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = AppDatabase.getInstance(app)
+        db.clearAllTables()
+        val repo = LibraryPreferencesRepository(db)
+
+        // First scan: existing library tracks must NOT show NEW badges
+        repo.syncKnownTracks(setOf(101L, 102L))
+        assertEquals(emptySet<Long>(), repo.newTrackIds.first())
+
+        // Second scan: newly added track 103L gets NEW badge
+        repo.syncKnownTracks(setOf(101L, 102L, 103L))
+        assertEquals(setOf(103L), repo.newTrackIds.first())
+
+        // Tapping/playing track 103L clears its NEW flag immediately
+        repo.markTrackSeen(103L)
+        assertEquals(emptySet<Long>(), repo.newTrackIds.first())
+    }
+
+    @Test
+    fun `importing lyrics persists Room fallback cleanly even on uneditable WAV containers`() = runBlocking(Dispatchers.IO) {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = AppDatabase.getInstance(app)
+        db.clearAllTables()
+        val wavFile = createWavFile("lyrics_test.wav", durationMs = 5000)
+
+        val track = AudioTrack(
+            id = 7777L,
+            title = "Wave Song",
+            artist = "Test Artist",
+            album = "Test Album",
+            albumId = 77L,
+            durationMs = 5000L,
+            contentUri = Uri.fromFile(wavFile),
+            artworkUri = Uri.EMPTY,
+            folderPath = wavFile.parent.orEmpty(),
+            folderName = "temp",
+            fileName = wavFile.name,
+            dateAddedSec = 100L,
+        )
+        val candidate = LyricCandidate(
+            id = 900L,
+            trackName = "Wave Song",
+            artistName = "Test Artist",
+            albumName = "Test Album",
+            durationSec = 5,
+            syncedLyrics = "[00:01.00]First synced line\n[00:03.00]Second synced line",
+            plainLyrics = "First synced line\nSecond synced line",
+        )
+
+        val importResult = LyricsLoader.importLyrics(app, track, candidate)
+        assertTrue(importResult is LyricsImportResult.Success)
+        val loaded = LyricsLoader.loadLyrics(app, track)
+        assertTrue(loaded != null && loaded.isSynced && loaded.lines.size == 2)
+        assertEquals("First synced line", loaded?.lines?.first()?.text)
     }
 }

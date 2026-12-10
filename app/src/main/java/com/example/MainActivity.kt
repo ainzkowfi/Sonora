@@ -132,11 +132,7 @@ private fun SonoraAppRoot(
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val granted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.READ_MEDIA_AUDIO,
-                ) == PackageManager.PERMISSION_GRANTED
-                viewModel.onAudioPermissionResult(granted)
+                viewModel.onAppResumed()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

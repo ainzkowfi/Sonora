@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaMetadataRetriever
@@ -30,6 +31,21 @@ data class LyricsContent(
     val isSynced: Boolean,
     val sourceLabel: String,
 )
+
+sealed interface LyricsImportResult {
+    data class Success(
+        val lyrics: LyricsContent,
+        val embeddedIntoFile: Boolean,
+    ) : LyricsImportResult
+
+    data class RequiresWritePermission(
+        val pendingIntent: PendingIntent,
+        val rawLyrics: String,
+        val fallbackLyrics: LyricsContent,
+    ) : LyricsImportResult
+
+    data class Failure(val message: String) : LyricsImportResult
+}
 
 object LyricsLoader {
 
@@ -78,29 +94,56 @@ object LyricsLoader {
         context: Context,
         track: AudioTrack,
         candidate: LyricCandidate,
-    ): LyricsContent? = withContext(Dispatchers.IO) {
-        val rawLyrics = candidate.preferredRawLyrics ?: return@withContext null
-        val sidecarSaved = tryWriteSidecarLrc(context, track, rawLyrics)
-        val parsed = parseLyricsText(
-            rawText = rawLyrics,
-            sourceLabel = if (sidecarSaved) "LRC" else "Imported",
-        ) ?: return@withContext null
+    ): LyricsImportResult = withContext(Dispatchers.IO) {
+        val rawLyrics = candidate.preferredRawLyrics?.trim()
+        if (rawLyrics.isNullOrEmpty()) {
+            return@withContext LyricsImportResult.Failure("Selected entry has no lyrics text.")
+        }
 
-        val db = AppDatabase.getInstance(context)
-        db.importedLyricsDao().upsertImportedLyrics(
-            ImportedLyricsEntity(
-                trackId = track.id,
-                lyricsContent = rawLyrics,
-                isSynced = parsed.isSynced,
-            )
+        val parsedFallback = parseLyricsText(
+            rawText = rawLyrics,
+            sourceLabel = "Imported",
+        ) ?: return@withContext LyricsImportResult.Failure("Could not parse selected lyrics.")
+
+        // Immediately persist Room fallback so lyrics work even on fragmented containers or if permission is denied
+        TagWriter.saveLyricsFallbackToRoom(
+            context = context,
+            trackId = track.id,
+            rawLyrics = rawLyrics,
+            isSynced = parsedFallback.isSynced,
         )
-        runCatching {
-            val existingOverride = db.trackOverrideDao().getOverride(track.id)
-            if (existingOverride != null && !existingOverride.lyrics.isNullOrBlank()) {
-                db.trackOverrideDao().upsertOverride(existingOverride.copy(lyrics = rawLyrics))
+
+        when (val writeResult = TagWriter.writeEmbeddedLyrics(context, track, rawLyrics)) {
+            is TagWriteResult.Success -> {
+                LyricsImportResult.Success(
+                    lyrics = parsedFallback.copy(sourceLabel = "Embedded"),
+                    embeddedIntoFile = true,
+                )
+            }
+            is TagWriteResult.RequiresWritePermission -> {
+                LyricsImportResult.RequiresWritePermission(
+                    pendingIntent = writeResult.pendingIntent,
+                    rawLyrics = rawLyrics,
+                    fallbackLyrics = parsedFallback,
+                )
+            }
+            is TagWriteResult.Error -> {
+                LyricsImportResult.Success(
+                    lyrics = parsedFallback,
+                    embeddedIntoFile = false,
+                )
             }
         }
-        parsed
+    }
+
+    suspend fun completeLyricsImportAfterPermission(
+        context: Context,
+        track: AudioTrack,
+        rawLyrics: String,
+    ): LyricsContent? = withContext(Dispatchers.IO) {
+        val writeResult = TagWriter.writeEmbeddedLyricsAfterPermission(context, track, rawLyrics)
+        val label = if (writeResult is TagWriteResult.Success) "Embedded" else "Imported"
+        parseLyricsText(rawLyrics, sourceLabel = label)
     }
 
     fun extractPreviewSnippet(rawLyrics: String, maxLines: Int = 3): String {

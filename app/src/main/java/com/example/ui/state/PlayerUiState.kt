@@ -184,7 +184,6 @@ data class PlayerUiState(
     val bluetoothAutoResumeEnabled: Boolean = false,
     val autoIgnoreSystemAudioEnabled: Boolean = true,
     val gaplessPlaybackEnabled: Boolean = true,
-    val skipSilenceEnabled: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val playPauseFadeEnabled: Boolean = true,
     val playPauseFadeMs: Int = 350,
@@ -194,6 +193,7 @@ data class PlayerUiState(
     val trackLyricOffsets: Map<Long, Long> = emptyMap(),
     val activeLyricOffsetMs: Long = 0L,
     val hiddenTrackIds: Set<Long> = emptySet(),
+    val newTrackIds: Set<Long> = emptySet(),
     val trackPlayCounts: Map<Long, Int> = emptyMap(),
     val hasLoadedSettings: Boolean = false,
     val hasPromptedBackgroundUsage: Boolean = false,
@@ -250,7 +250,6 @@ interface PlayerCallbacks {
     fun setBluetoothAutoResumeEnabled(enabled: Boolean)
     fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean)
     fun setGaplessPlaybackEnabled(enabled: Boolean)
-    fun setSkipSilenceEnabled(enabled: Boolean)
     fun setCrossfadeDurationSec(seconds: Int)
     fun setPlayPauseFadeEnabled(enabled: Boolean)
     fun setPlayPauseFadeMs(durationMs: Int)

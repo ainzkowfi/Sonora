@@ -368,6 +368,182 @@ object TagWriter {
         }
     }
 
+    suspend fun writeEmbeddedLyrics(
+        context: Context,
+        track: AudioTrack,
+        rawLyrics: String,
+    ): TagWriteResult = withContext(Dispatchers.IO) {
+        val trimmedLyrics = rawLyrics.trim()
+        if (trimmedLyrics.isEmpty()) {
+            return@withContext TagWriteResult.Error("Cannot embed empty lyrics.")
+        }
+
+        val fullPath = resolveFullPath(track)
+        val directFile = File(fullPath)
+        val fallbackExt = track.fileName.substringAfterLast('.', "mp3").lowercase(Locale.US)
+        val detectedExt = detectTrueContainerExtension(context, track, directFile, fallbackExt)
+        val tempFile = File(context.cacheDir, "tag_lyrics_${track.id}_${System.currentTimeMillis()}.$detectedExt")
+
+        try {
+            if (!copySourceToFile(context, track, directFile, tempFile) || !tempFile.exists()) {
+                return@withContext TagWriteResult.Error("Could not read audio file for tag baking.")
+            }
+
+            val tagResult = applyLyricsOnlyToFileResult(tempFile, detectedExt, trimmedLyrics)
+            if (tagResult.isFailure) {
+                return@withContext TagWriteResult.Error(
+                    tagResult.exceptionOrNull()?.message
+                        ?: "This ${detectedExt.uppercase(Locale.US)} container does not support writing embedded lyrics."
+                )
+            }
+
+            if (directFile.exists() && directFile.canWrite()) {
+                val directWrite = runCatching {
+                    writeTempBackToDirectFile(tempFile, directFile)
+                    scanEditedFile(context, directFile.absolutePath)
+                }
+                if (directWrite.isSuccess) {
+                    return@withContext TagWriteResult.Success(
+                        buildLyricsOnlyEditedMetadata(track, trimmedLyrics, context)
+                    )
+                }
+            }
+
+            val streamWrite = runCatching {
+                writeTempBackToContentUri(context, tempFile, track)
+                if (fullPath.isNotBlank()) {
+                    scanEditedFile(context, fullPath)
+                }
+            }
+            if (streamWrite.isSuccess) {
+                return@withContext TagWriteResult.Success(
+                    buildLyricsOnlyEditedMetadata(track, trimmedLyrics, context)
+                )
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pendingIntent = runCatching {
+                    MediaStore.createWriteRequest(
+                        context.contentResolver,
+                        listOf(track.contentUri),
+                    )
+                }.getOrNull()
+                if (pendingIntent != null) {
+                    return@withContext TagWriteResult.RequiresWritePermission(pendingIntent)
+                }
+            }
+
+            TagWriteResult.Error("Permission required to write embedded lyrics to file.")
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    suspend fun writeEmbeddedLyricsAfterPermission(
+        context: Context,
+        track: AudioTrack,
+        rawLyrics: String,
+    ): TagWriteResult = withContext(Dispatchers.IO) {
+        val trimmedLyrics = rawLyrics.trim()
+        if (trimmedLyrics.isEmpty()) {
+            return@withContext TagWriteResult.Error("Cannot embed empty lyrics.")
+        }
+
+        val fullPath = resolveFullPath(track)
+        val directFile = File(fullPath)
+        val fallbackExt = track.fileName.substringAfterLast('.', "mp3").lowercase(Locale.US)
+        val detectedExt = detectTrueContainerExtension(context, track, directFile, fallbackExt)
+        val tempFile = File(context.cacheDir, "tag_lyrics_${track.id}_${System.currentTimeMillis()}.$detectedExt")
+
+        try {
+            if (!copySourceToFile(context, track, directFile, tempFile) || !tempFile.exists()) {
+                return@withContext TagWriteResult.Error("Could not read audio file for tag baking.")
+            }
+
+            val tagResult = applyLyricsOnlyToFileResult(tempFile, detectedExt, trimmedLyrics)
+            if (tagResult.isFailure) {
+                return@withContext TagWriteResult.Error(
+                    tagResult.exceptionOrNull()?.message
+                        ?: "This ${detectedExt.uppercase(Locale.US)} container does not support writing embedded lyrics."
+                )
+            }
+
+            val directWritten = directFile.exists() && directFile.canWrite() && runCatching {
+                writeTempBackToDirectFile(tempFile, directFile)
+                scanEditedFile(context, directFile.absolutePath)
+            }.isSuccess
+
+            if (!directWritten) {
+                val streamWrite = runCatching {
+                    writeTempBackToContentUri(context, tempFile, track)
+                    if (fullPath.isNotBlank()) {
+                        scanEditedFile(context, fullPath)
+                    }
+                }
+                if (streamWrite.isFailure) {
+                    return@withContext TagWriteResult.Error("Failed to write embedded lyrics to MediaStore file.")
+                }
+            }
+
+            TagWriteResult.Success(buildLyricsOnlyEditedMetadata(track, trimmedLyrics, context))
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    suspend fun saveLyricsFallbackToRoom(
+        context: Context,
+        trackId: Long,
+        rawLyrics: String,
+        isSynced: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        val db = AppDatabase.getInstance(context)
+        db.importedLyricsDao().upsertImportedLyrics(
+            ImportedLyricsEntity(
+                trackId = trackId,
+                lyricsContent = rawLyrics,
+                isSynced = isSynced,
+            )
+        )
+        val overrideDao = db.trackOverrideDao()
+        val existing = runCatching { overrideDao.getOverride(trackId) }.getOrNull()
+        val updatedOverride = existing?.copy(lyrics = rawLyrics)
+            ?: TrackOverrideEntity(
+                trackId = trackId,
+                title = null,
+                artist = null,
+                album = null,
+                albumArtist = null,
+                genre = null,
+                year = null,
+                trackNumber = null,
+                lyrics = rawLyrics,
+                customCoverUri = null,
+            )
+        overrideDao.upsertOverride(updatedOverride)
+    }
+
+    private suspend fun buildLyricsOnlyEditedMetadata(
+        track: AudioTrack,
+        lyrics: String,
+        context: Context,
+    ): EditableTrackMetadata {
+        val existing = runCatching {
+            AppDatabase.getInstance(context).trackOverrideDao().getOverride(track.id)
+        }.getOrNull()
+        return EditableTrackMetadata(
+            title = existing?.title ?: track.title,
+            artist = existing?.artist ?: track.artist,
+            album = existing?.album ?: track.album,
+            albumArtist = existing?.albumArtist.orEmpty(),
+            trackNumber = existing?.trackNumber.orEmpty(),
+            genre = existing?.genre.orEmpty(),
+            embeddedLyrics = lyrics,
+            year = existing?.year.orEmpty(),
+            customCoverUri = existing?.customCoverUri,
+        )
+    }
+
     private suspend fun saveTrackOverrideToRoom(
         context: Context,
         track: AudioTrack,
@@ -645,6 +821,43 @@ object TagWriter {
                 IllegalStateException(
                     t.message?.takeIf { it.isNotBlank() }
                         ?: "This ${detectedExt.uppercase(Locale.US)} file does not support embedded tag editing.",
+                    t,
+                )
+            )
+        }
+    }
+
+    private fun applyLyricsOnlyToFileResult(
+        file: File,
+        detectedExt: String,
+        rawLyrics: String,
+    ): Result<Unit> {
+        return try {
+            val audioFile = AudioFileIO.read(file)
+            val tag = audioFile.tagOrCreateAndSetDefault
+            runCatching { tag.deleteField(FieldKey.LYRICS) }
+            tag.setField(FieldKey.LYRICS, rawLyrics)
+            audioFile.commit()
+            Result.success(Unit)
+        } catch (e: CannotReadException) {
+            Result.failure(
+                IllegalStateException(
+                    "This ${detectedExt.uppercase(Locale.US)} container could not be parsed for tag editing.",
+                    e,
+                )
+            )
+        } catch (e: CannotWriteException) {
+            Result.failure(
+                IllegalStateException(
+                    "This ${detectedExt.uppercase(Locale.US)} container does not support writing embedded lyrics.",
+                    e,
+                )
+            )
+        } catch (t: Throwable) {
+            Result.failure(
+                IllegalStateException(
+                    t.message?.takeIf { it.isNotBlank() }
+                        ?: "This ${detectedExt.uppercase(Locale.US)} file does not support embedded lyrics.",
                     t,
                 )
             )

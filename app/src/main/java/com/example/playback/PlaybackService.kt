@@ -19,6 +19,7 @@ import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -43,10 +44,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -118,8 +117,6 @@ class PlaybackService : MediaSessionService() {
     private var playbackSpeed: Float = 1.0f
     private var bluetoothAutoResumeEnabled: Boolean = false
     private var gaplessPlaybackEnabled: Boolean = true
-    @Volatile
-    private var skipSilenceEnabled: Boolean = true
     private var crossfadeDurationSec: Int = 0
     private var playPauseFadeEnabled: Boolean = true
     private var playPauseFadeMs: Int = 350
@@ -136,6 +133,8 @@ class PlaybackService : MediaSessionService() {
     private var playPauseFadeMultiplier: Float = 1.0f
     private var crossfadeIncomingGain: Float = 1.0f
     private var eqTransitionDuckMultiplier: Float = 1.0f
+    private var audioFocusVolumeMultiplier: Float = 1.0f
+    private var audioFocusDuckMultiplier: Float = 1.0f
 
     private var favoriteTrackIdsCache: Set<Long> = emptySet()
 
@@ -146,21 +145,14 @@ class PlaybackService : MediaSessionService() {
     private var serviceStartedElapsedMs: Long = 0L
     private var lastAutoResumeElapsedMs: Long = 0L
 
-    // Play/Pause fade, Smart Silence Skip & Dual-player crossfade control
+    // Play/Pause fade, AudioFocus fade & Dual-player crossfade control
     private var isPausingWithFade: Boolean = false
     private var isCrossfadeHandoffActive: Boolean = false
     private var crossfadeTriggeredTransition: Boolean = false
-    private var silenceSkipTriggeredTransition: Boolean = false
     private var outgoingStartLinearGain: Float = 1.0f
-
-    @Volatile
-    private var isNearTrackEndForSilenceSkip: Boolean = false
-
-    @Volatile
-    private var silenceTrackEpoch: Long = 0L
-
-    @Volatile
-    private var silenceSeekEpoch: Long = 0L
+    private var hasAudioFocus: Boolean = false
+    private var wasPlayingBeforeFocusLoss: Boolean = false
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     // Persistent Listening Duration, 5s Recent Play & Strict Natural Completion (>= 90%) Play Count tracking
     private var activeStatsTrackId: Long? = null
@@ -175,15 +167,19 @@ class PlaybackService : MediaSessionService() {
     private var artworkJob: Job? = null
     private var volumeEaseJob: Job? = null
     private var playPauseFadeJob: Job? = null
+    private var audioFocusFadeJob: Job? = null
     private var crossfadeMonitorJob: Job? = null
     private var crossfadeRampJob: Job? = null
-    private var silenceMonitorJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var periodicSnapshotJob: Job? = null
 
     private lateinit var loadControl: DefaultLoadControl
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        handleAudioFocusChange(focusChange)
+    }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
@@ -267,12 +263,6 @@ class PlaybackService : MediaSessionService() {
                 if (!crossfadeTriggeredTransition && isCrossfadeHandoffActive) {
                     cancelActiveCrossfade()
                 }
-                if (!silenceSkipTriggeredTransition) {
-                    isNearTrackEndForSilenceSkip = false
-                    silenceSeekEpoch++
-                } else if (oldPosition.mediaItemIndex == newPosition.mediaItemIndex) {
-                    silenceSkipTriggeredTransition = false
-                }
                 persistCurrentPlaybackSnapshot()
             }
         }
@@ -291,11 +281,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             val wasCrossfadeTransition = crossfadeTriggeredTransition
-            val wasSilenceSkipTransition = silenceSkipTriggeredTransition
             crossfadeTriggeredTransition = false
-            silenceSkipTriggeredTransition = false
-            isNearTrackEndForSilenceSkip = false
-            silenceTrackEpoch++
 
             if (!wasCrossfadeTransition && isCrossfadeHandoffActive) {
                 cancelActiveCrossfade()
@@ -309,14 +295,9 @@ class PlaybackService : MediaSessionService() {
             val prevPlayCountRecorded = activePlayCountRecorded
             val isNaturalCompletion = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
-                wasCrossfadeTransition ||
-                wasSilenceSkipTransition
+                wasCrossfadeTransition
 
-            val effectiveMinRatio = when {
-                wasCrossfadeTransition -> 0.72
-                wasSilenceSkipTransition -> 0.80
-                else -> COMPLETION_THRESHOLD_RATIO
-            }
+            val effectiveMinRatio = if (wasCrossfadeTransition) 0.72 else COMPLETION_THRESHOLD_RATIO
             val meetsCompletionThreshold = prevDurationMs > 0L &&
                 prevAccumulatedPlayMs >= (prevDurationMs * effectiveMinRatio).toLong()
 
@@ -436,7 +417,6 @@ class PlaybackService : MediaSessionService() {
             val nextIdx = p.nextMediaItemIndex
             when {
                 nextIdx != C.INDEX_UNSET && nextIdx != currentIdx && errorIdx < 2 -> {
-                    silenceTrackEpoch++
                     p.seekTo(nextIdx, 0L)
                     p.prepare()
                     p.play()
@@ -493,6 +473,12 @@ class PlaybackService : MediaSessionService() {
             if (super.getPlaybackState() == Player.STATE_IDLE && super.getMediaItemCount() > 0) {
                 super.prepare()
             }
+            audioFocusFadeJob?.cancel()
+            wasPlayingBeforeFocusLoss = false
+            audioFocusVolumeMultiplier = 1.0f
+            audioFocusDuckMultiplier = 1.0f
+            requestAudioFocusIfNeeded()
+
             val targetMs = if (playPauseFadeEnabled) playPauseFadeMs.coerceIn(0, 800) else 0
             playPauseFadeJob?.cancel()
             isPausingWithFade = false
@@ -546,12 +532,15 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun pause() {
+            audioFocusFadeJob?.cancel()
+            wasPlayingBeforeFocusLoss = false
             val targetMs = if (playPauseFadeEnabled) playPauseFadeMs.coerceIn(0, 800) else 0
             if (targetMs <= 0 || !super.isPlaying() || isPausingWithFade) {
                 playPauseFadeJob?.cancel()
                 isPausingWithFade = false
                 super.pause()
                 playPauseFadeMultiplier = 1.0f
+                audioFocusVolumeMultiplier = 1.0f
                 applyCombinedVolume()
                 return
             }
@@ -573,8 +562,8 @@ class PlaybackService : MediaSessionService() {
                 applyCombinedVolume()
                 super.pause()
                 isPausingWithFade = false
-                // Restore ready gain while paused so OS audio-focus regain never resumes silently
                 playPauseFadeMultiplier = 1.0f
+                audioFocusVolumeMultiplier = 1.0f
                 applyCombinedVolume()
             }
         }
@@ -583,7 +572,7 @@ class PlaybackService : MediaSessionService() {
             playPauseFadeJob?.cancel()
             isPausingWithFade = false
             playPauseFadeMultiplier = 1.0f
-            applyCombinedVolume()
+            abandonAudioFocus()
             super.stop()
         }
     }
@@ -615,31 +604,12 @@ class PlaybackService : MediaSessionService() {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
-                val smartGaplessProcessor = SmartGaplessProcessor(
-                    enabledProvider = { skipSilenceEnabled && !directBypassEnabled && crossfadeDurationSec == 0 },
-                    isNearTrackEndProvider = { isNearTrackEndForSilenceSkip },
-                    trackEpochProvider = { silenceTrackEpoch },
-                    seekEpochProvider = { silenceSeekEpoch },
-                    onTrailingSilenceDetected = { handleTrailingSilenceDetected() },
-                )
+                val pcmVisualizerTap = PcmVisualizerTapProcessor()
                 val freeverbProcessor = FreeverbAudioProcessor { effectsManager.currentFreeverbParams() }
-                val silenceSkippingProcessor = SilenceSkippingAudioProcessor(
-                    /* minimumSilenceDurationUs = */ 1_000_000L,
-                    /* silenceRetentionRatio = */ 0.08f,
-                    /* maxSilenceToKeepDurationUs = */ 120_000L,
-                    /* minVolumeToKeepPercentageWhenMuting = */ 0,
-                    /* silenceThresholdLevel = */ 58.toShort(), // -55 dBFS on 16-bit PCM
-                )
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessorChain(
-                        DefaultAudioSink.DefaultAudioProcessorChain(
-                            arrayOf(smartGaplessProcessor, freeverbProcessor),
-                            silenceSkippingProcessor,
-                            SonicAudioProcessor(),
-                        )
-                    )
+                    .setAudioProcessors(arrayOf(pcmVisualizerTap, freeverbProcessor))
                     .build()
             }
         }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -655,7 +625,7 @@ class PlaybackService : MediaSessionService() {
 
         val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
-            .setAudioAttributes(audioAttributes, true)
+            .setAudioAttributes(audioAttributes, false)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
@@ -806,7 +776,7 @@ class PlaybackService : MediaSessionService() {
             p.stop()
         }
         playPauseFadeMultiplier = 1.0f
-        applyCombinedVolume()
+        abandonAudioFocus()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -814,7 +784,7 @@ class PlaybackService : MediaSessionService() {
     private fun applyAudioPipelineParameters() {
         val exoPlayer = player ?: return
         exoPlayer.pauseAtEndOfMediaItems = false
-        exoPlayer.skipSilenceEnabled = skipSilenceEnabled && !directBypassEnabled && crossfadeDurationSec == 0
+        exoPlayer.skipSilenceEnabled = false
         // Keep software PCM path active so vendor audio offload HALs cannot stall gapless or repeat-all transitions.
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
             .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
@@ -905,13 +875,11 @@ class PlaybackService : MediaSessionService() {
             repository.appSettings.collect { settings ->
                 val replayGainChanged = settings.replayGainEnabled != replayGainEnabled
                 val pipelineChanged = settings.gaplessPlaybackEnabled != gaplessPlaybackEnabled ||
-                    settings.crossfadeDurationSec != crossfadeDurationSec ||
-                    settings.skipSilenceEnabled != skipSilenceEnabled
+                    settings.crossfadeDurationSec != crossfadeDurationSec
 
                 replayGainEnabled = settings.replayGainEnabled
                 bluetoothAutoResumeEnabled = settings.bluetoothAutoResumeEnabled
                 gaplessPlaybackEnabled = settings.gaplessPlaybackEnabled
-                skipSilenceEnabled = settings.skipSilenceEnabled
                 crossfadeDurationSec = settings.crossfadeDurationSec.coerceIn(0, 12)
                 playPauseFadeEnabled = settings.playPauseFadeEnabled
                 playPauseFadeMs = settings.playPauseFadeMs.coerceIn(0, 800)
@@ -926,15 +894,6 @@ class PlaybackService : MediaSessionService() {
                         }
                     } else if (crossfadeMonitorJob?.isActive != true) {
                         startCrossfadeMonitor()
-                    }
-                    if (skipSilenceEnabled && crossfadeDurationSec == 0) {
-                        if (silenceMonitorJob?.isActive != true) {
-                            startSilenceEndMonitor()
-                        }
-                    } else {
-                        silenceMonitorJob?.cancel()
-                        silenceMonitorJob = null
-                        isNearTrackEndForSilenceSkip = false
                     }
                 }
                 if (replayGainChanged) {
@@ -1010,100 +969,148 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun startSilenceEndMonitor() {
-        silenceMonitorJob?.cancel()
-        if (!skipSilenceEnabled || crossfadeDurationSec > 0) {
-            isNearTrackEndForSilenceSkip = false
-            silenceMonitorJob = null
-            return
-        }
-        silenceMonitorJob = mainScope.launch {
-            while (isActive) {
-                if (!skipSilenceEnabled || crossfadeDurationSec > 0) {
-                    isNearTrackEndForSilenceSkip = false
-                    break
-                }
-                val p = player
-                if (p != null &&
-                    p.isPlaying &&
-                    p.playbackState == Player.STATE_READY &&
-                    !isCrossfadeHandoffActive &&
-                    !isPausingWithFade &&
-                    !directBypassEnabled
-                ) {
-                    val duration = p.duration
-                    val position = p.currentPosition.coerceAtLeast(0L)
-                    if (duration != C.TIME_UNSET && duration > 10_000L && position > 10_000L) {
-                        val remaining = (duration - position).coerceAtLeast(0L)
-                        isNearTrackEndForSilenceSkip = remaining in 120L..4_500L
-                        delay(if (remaining <= 6_000L) 150L else 400L)
-                    } else {
-                        isNearTrackEndForSilenceSkip = false
-                        delay(400L)
-                    }
-                } else {
-                    isNearTrackEndForSilenceSkip = false
-                    delay(450L)
-                }
-            }
-        }
+    private fun ensureAudioFocusRequest(): AudioFocusRequest {
+        return audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setAcceptsDelayedFocusGain(true)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+            .build()
+            .also { audioFocusRequest = it }
     }
 
-    private fun handleTrailingSilenceDetected() {
-        mainHandler.post {
-            if (!skipSilenceEnabled || directBypassEnabled || crossfadeDurationSec > 0) return@post
-            val p = player ?: return@post
-            if (!p.isPlaying || p.playbackState != Player.STATE_READY) return@post
-            if (isCrossfadeHandoffActive || isPausingWithFade || silenceSkipTriggeredTransition) return@post
+    private fun requestAudioFocusIfNeeded(): Boolean {
+        if (hasAudioFocus) return true
+        val res = runCatching {
+            audioManager.requestAudioFocus(ensureAudioFocusRequest())
+        }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return hasAudioFocus
+    }
 
-            val duration = p.duration
-            val position = p.currentPosition.coerceAtLeast(0L)
-            if (duration == C.TIME_UNSET || duration <= 10_000L || position <= 10_000L) return@post
+    private fun abandonAudioFocus() {
+        audioFocusFadeJob?.cancel()
+        audioFocusFadeJob = null
+        audioFocusRequest?.let { req ->
+            runCatching { audioManager.abandonAudioFocusRequest(req) }
+        }
+        hasAudioFocus = false
+        wasPlayingBeforeFocusLoss = false
+        audioFocusVolumeMultiplier = 1.0f
+        audioFocusDuckMultiplier = 1.0f
+        applyCombinedVolume()
+    }
 
-            val remaining = duration - position
-            if (remaining !in 120L..4_500L) return@post
-
-            if (p.repeatMode == Player.REPEAT_MODE_ONE) {
-                isNearTrackEndForSilenceSkip = false
-                silenceTrackEpoch++
-                p.seekTo(0L)
-                if (p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE) {
-                    p.prepare()
+    internal fun handleAudioFocusChange(focusChange: Int) {
+        val p = player ?: return
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                audioFocusFadeJob?.cancel()
+                playPauseFadeJob?.cancel()
+                isPausingWithFade = false
+                if (isCrossfadeHandoffActive || outgoingPlayer != null) {
+                    cancelActiveCrossfade()
                 }
-                if (!p.playWhenReady) {
+                val wasActive = p.isPlaying || p.playWhenReady
+                if (!wasActive) {
+                    wasPlayingBeforeFocusLoss = false
+                    audioFocusVolumeMultiplier = 1.0f
+                    audioFocusDuckMultiplier = 1.0f
+                    applyCombinedVolume()
+                    return
+                }
+                wasPlayingBeforeFocusLoss = true
+                val startMultiplier = audioFocusVolumeMultiplier.coerceIn(0.05f, 1.0f)
+                audioFocusFadeJob = mainScope.launch {
+                    val steps = 20
+                    val stepDelayMs = AUDIO_FOCUS_FADE_OUT_MS / steps
+                    for (step in 1..steps) {
+                        val t = step / steps.toFloat()
+                        audioFocusVolumeMultiplier = startMultiplier * (1.0f - t)
+                        applyCombinedVolume()
+                        delay(stepDelayMs)
+                    }
+                    audioFocusVolumeMultiplier = 0f
+                    applyCombinedVolume()
+                    p.pause()
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                audioFocusFadeJob?.cancel()
+                val startDuck = audioFocusDuckMultiplier.coerceIn(0.10f, 1.0f)
+                audioFocusFadeJob = mainScope.launch {
+                    val steps = 10
+                    val stepDelayMs = 18L
+                    for (step in 1..steps) {
+                        val t = step / steps.toFloat()
+                        audioFocusDuckMultiplier = startDuck + (AUDIO_FOCUS_DUCK_FACTOR - startDuck) * t
+                        applyCombinedVolume()
+                        delay(stepDelayMs)
+                    }
+                    audioFocusDuckMultiplier = AUDIO_FOCUS_DUCK_FACTOR
+                    applyCombinedVolume()
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                audioFocusFadeJob?.cancel()
+                if (wasPlayingBeforeFocusLoss) {
+                    wasPlayingBeforeFocusLoss = false
+                    playPauseFadeJob?.cancel()
+                    isPausingWithFade = false
+                    playPauseFadeMultiplier = 1.0f
+                    audioFocusDuckMultiplier = 1.0f
+                    audioFocusVolumeMultiplier = 0f
+                    applyCombinedVolume()
+                    if (p.playbackState == Player.STATE_ENDED && p.mediaItemCount > 0) {
+                        p.seekToDefaultPosition()
+                    }
+                    if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount > 0) {
+                        p.prepare()
+                    }
                     p.play()
-                }
-            } else {
-                val nextIdx = p.nextMediaItemIndex
-                if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until p.mediaItemCount) {
-                    isNearTrackEndForSilenceSkip = false
-                    if (nextIdx == p.currentMediaItemIndex) {
-                        silenceTrackEpoch++
-                        p.seekTo(0L)
+                    audioFocusFadeJob = mainScope.launch {
+                        val steps = 25
+                        val stepDelayMs = AUDIO_FOCUS_FADE_IN_MS / steps
+                        for (step in 1..steps) {
+                            val t = step / steps.toFloat()
+                            audioFocusVolumeMultiplier = t
+                            applyCombinedVolume()
+                            delay(stepDelayMs)
+                        }
+                        audioFocusVolumeMultiplier = 1.0f
+                        applyCombinedVolume()
+                    }
+                } else {
+                    val startVol = audioFocusVolumeMultiplier.coerceIn(0f, 1.0f)
+                    val startDuck = audioFocusDuckMultiplier.coerceIn(0.10f, 1.0f)
+                    if (startVol >= 0.99f && startDuck >= 0.99f) {
+                        audioFocusVolumeMultiplier = 1.0f
+                        audioFocusDuckMultiplier = 1.0f
+                        applyCombinedVolume()
                     } else {
-                        silenceSkipTriggeredTransition = true
-                        p.seekTo(nextIdx, 0L)
-                    }
-                    if (p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE) {
-                        p.prepare()
-                    }
-                    if (!p.playWhenReady) {
-                        p.play()
-                    }
-                } else if (p.repeatMode == Player.REPEAT_MODE_ALL && p.mediaItemCount > 0) {
-                    isNearTrackEndForSilenceSkip = false
-                    if (p.currentMediaItemIndex == 0) {
-                        silenceTrackEpoch++
-                        p.seekTo(0L)
-                    } else {
-                        silenceSkipTriggeredTransition = true
-                        p.seekToDefaultPosition(0)
-                    }
-                    if (p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE) {
-                        p.prepare()
-                    }
-                    if (!p.playWhenReady) {
-                        p.play()
+                        audioFocusFadeJob = mainScope.launch {
+                            val steps = 12
+                            for (step in 1..steps) {
+                                val t = step / steps.toFloat()
+                                audioFocusVolumeMultiplier = startVol + (1.0f - startVol) * t
+                                audioFocusDuckMultiplier = startDuck + (1.0f - startDuck) * t
+                                applyCombinedVolume()
+                                delay(16L)
+                            }
+                            audioFocusVolumeMultiplier = 1.0f
+                            audioFocusDuckMultiplier = 1.0f
+                            applyCombinedVolume()
+                        }
                     }
                 }
             }
@@ -1235,7 +1242,7 @@ class PlaybackService : MediaSessionService() {
             .build()
         val incomingPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
-            .setAudioAttributes(musicAttributes, true)
+            .setAudioAttributes(musicAttributes, false)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
@@ -1416,7 +1423,9 @@ class PlaybackService : MediaSessionService() {
                 sleepFadeMultiplier *
                 playPauseFadeMultiplier *
                 crossfadeIncomingGain *
-                eqTransitionDuckMultiplier
+                eqTransitionDuckMultiplier *
+                audioFocusVolumeMultiplier *
+                audioFocusDuckMultiplier
             ).coerceIn(0f, 1.0f)
         player?.volume = target
     }
@@ -1586,12 +1595,13 @@ class PlaybackService : MediaSessionService() {
         sleepTimerJob?.cancel()
         volumeEaseJob?.cancel()
         playPauseFadeJob?.cancel()
+        audioFocusFadeJob?.cancel()
         crossfadeMonitorJob?.cancel()
         crossfadeRampJob?.cancel()
-        silenceMonitorJob?.cancel()
         replayGainJob?.cancel()
         artworkJob?.cancel()
         periodicSnapshotJob?.cancel()
+        abandonAudioFocus()
         PostMixVisualizerEngine.release()
         VisualizerAudioTap.clear()
         effectsManager.setVolumeDuckCallback(null)
@@ -1652,6 +1662,9 @@ class PlaybackService : MediaSessionService() {
         private const val DEVICE_CALLBACK_GRACE_MS = 2_500L
         private const val COMPLETION_THRESHOLD_RATIO = 0.90
         private const val RECENT_PLAY_MIN_THRESHOLD_MS = 5_000L
+        private const val AUDIO_FOCUS_FADE_OUT_MS = 350L
+        private const val AUDIO_FOCUS_FADE_IN_MS = 450L
+        private const val AUDIO_FOCUS_DUCK_FACTOR = 0.25f
 
         private val EXTERNAL_AUDIO_OUTPUT_TYPES = setOf(
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,

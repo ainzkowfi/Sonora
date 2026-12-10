@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -8,6 +9,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -68,6 +71,7 @@ fun TrackRow(
     @Suppress("UNUSED_PARAMETER") onToggleFavorite: () -> Unit = {},
     onLongPress: () -> Unit = {},
     isActionSheetOpen: Boolean = false,
+    isNew: Boolean = false,
     endPadding: Dp = ThemeTokens.TrackRowEndPaddingForRail,
     modifier: Modifier = Modifier,
 ) {
@@ -188,14 +192,42 @@ fun TrackRow(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = track.title,
-                        color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = track.title,
+                            color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        AnimatedVisibility(
+                            visible = isNew,
+                            exit = fadeOut(animationSpec = tween(durationMillis = 450)) +
+                                shrinkHorizontally(animationSpec = tween(durationMillis = 350)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(ThemeTokens.CrimsonAccent.copy(alpha = 0.16f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    .testTag("track_new_badge_${track.id}"),
+                            ) {
+                                Text(
+                                    text = "NEW",
+                                    color = ThemeTokens.CrimsonText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.4.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = "${track.artist} • ${track.album}",
                         color = ThemeTokens.TextSecondary,

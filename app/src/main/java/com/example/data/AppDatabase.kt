@@ -111,13 +111,20 @@ data class AppSettingsEntity(
     val autoIgnoreSystemAudioEnabled: Boolean = true,
     val repeatMode: Int = DEFAULT_REPEAT_MODE_ALL,
     val gaplessPlaybackEnabled: Boolean = true,
-    val skipSilenceEnabled: Boolean = true,
     val crossfadeDurationSec: Int = 0,
     val playPauseFadeEnabled: Boolean = true,
     val playPauseFadeMs: Int = 350,
     val hasPromptedBackgroundUsage: Boolean = false,
     val coverVisualizerEnabled: Boolean = true,
     val visualizerStyle: String = "BARS",
+    val hasInitializedKnownTracks: Boolean = false,
+)
+
+@Immutable
+@Entity(tableName = "known_tracks")
+data class KnownTrackEntity(
+    @PrimaryKey val trackId: Long,
+    val isNew: Boolean = false,
 )
 
 @Immutable
@@ -427,6 +434,21 @@ interface TrackOverrideDao {
     suspend fun upsertOverride(entity: TrackOverrideEntity)
 }
 
+@Dao
+interface KnownTrackDao {
+    @Query("SELECT trackId FROM known_tracks WHERE isNew = 1")
+    fun observeNewTrackIds(): Flow<List<Long>>
+
+    @Query("SELECT trackId FROM known_tracks")
+    suspend fun getAllKnownTrackIds(): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertKnownTracks(tracks: List<KnownTrackEntity>)
+
+    @Query("UPDATE known_tracks SET isNew = 0 WHERE trackId = :trackId")
+    suspend fun clearNewFlag(trackId: Long)
+}
+
 @Database(
     entities = [
         FavoriteTrackEntity::class,
@@ -441,8 +463,9 @@ interface TrackOverrideDao {
         TrackLyricOffsetEntity::class,
         ImportedLyricsEntity::class,
         TrackOverrideEntity::class,
+        KnownTrackEntity::class,
     ],
-    version = 13,
+    version = 14,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -457,6 +480,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun trackLyricOffsetDao(): TrackLyricOffsetDao
     abstract fun importedLyricsDao(): ImportedLyricsDao
     abstract fun trackOverrideDao(): TrackOverrideDao
+    abstract fun knownTrackDao(): KnownTrackDao
 
     companion object {
         @Volatile
@@ -673,6 +697,58 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `app_settings_new` (
+                        `id` INTEGER NOT NULL,
+                        `replayGainEnabled` INTEGER NOT NULL,
+                        `bluetoothAutoResumeEnabled` INTEGER NOT NULL,
+                        `autoIgnoreSystemAudioEnabled` INTEGER NOT NULL,
+                        `repeatMode` INTEGER NOT NULL,
+                        `gaplessPlaybackEnabled` INTEGER NOT NULL,
+                        `crossfadeDurationSec` INTEGER NOT NULL,
+                        `playPauseFadeEnabled` INTEGER NOT NULL,
+                        `playPauseFadeMs` INTEGER NOT NULL,
+                        `hasPromptedBackgroundUsage` INTEGER NOT NULL,
+                        `coverVisualizerEnabled` INTEGER NOT NULL,
+                        `visualizerStyle` TEXT NOT NULL,
+                        `hasInitializedKnownTracks` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `app_settings_new` (
+                        `id`, `replayGainEnabled`, `bluetoothAutoResumeEnabled`, `autoIgnoreSystemAudioEnabled`,
+                        `repeatMode`, `gaplessPlaybackEnabled`, `crossfadeDurationSec`, `playPauseFadeEnabled`,
+                        `playPauseFadeMs`, `hasPromptedBackgroundUsage`, `coverVisualizerEnabled`, `visualizerStyle`,
+                        `hasInitializedKnownTracks`
+                    )
+                    SELECT
+                        `id`, `replayGainEnabled`, `bluetoothAutoResumeEnabled`, `autoIgnoreSystemAudioEnabled`,
+                        `repeatMode`, `gaplessPlaybackEnabled`, `crossfadeDurationSec`, `playPauseFadeEnabled`,
+                        `playPauseFadeMs`, `hasPromptedBackgroundUsage`, `coverVisualizerEnabled`, `visualizerStyle`,
+                        0
+                    FROM `app_settings`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `app_settings`")
+                db.execSQL("ALTER TABLE `app_settings_new` RENAME TO `app_settings`")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `known_tracks` (
+                        `trackId` INTEGER NOT NULL,
+                        `isNew` INTEGER NOT NULL,
+                        PRIMARY KEY(`trackId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -693,6 +769,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_10_11,
                         MIGRATION_11_12,
                         MIGRATION_12_13,
+                        MIGRATION_13_14,
                     )
                     .build()
                     .also { instance = it }
@@ -713,6 +790,10 @@ class LibraryPreferencesRepository(database: AppDatabase) {
     private val trackLyricOffsetDao = database.trackLyricOffsetDao()
     private val importedLyricsDao = database.importedLyricsDao()
     private val trackOverrideDao = database.trackOverrideDao()
+    private val knownTrackDao = database.knownTrackDao()
+
+    val newTrackIds: Flow<Set<Long>> =
+        knownTrackDao.observeNewTrackIds().map { it.toSet() }
 
     val trackOverrides: Flow<Map<Long, TrackOverrideEntity>> =
         trackOverrideDao.getAllOverridesFlow().map { list ->
@@ -866,11 +947,6 @@ class LibraryPreferencesRepository(database: AppDatabase) {
         appSettingsDao.upsertSettings(current.copy(gaplessPlaybackEnabled = enabled))
     }
 
-    suspend fun setSkipSilenceEnabled(enabled: Boolean) {
-        val current = getAppSettings()
-        appSettingsDao.upsertSettings(current.copy(skipSilenceEnabled = enabled))
-    }
-
     suspend fun setCrossfadeDurationSec(seconds: Int) {
         val current = getAppSettings()
         val clamped = seconds.coerceIn(0, 12)
@@ -941,5 +1017,35 @@ class LibraryPreferencesRepository(database: AppDatabase) {
 
     suspend fun upsertTrackOverride(entity: TrackOverrideEntity) {
         trackOverrideDao.upsertOverride(entity)
+    }
+
+    suspend fun syncKnownTracks(scannedTrackIds: Set<Long>) {
+        val settings = getAppSettings()
+        val existingIds = knownTrackDao.getAllKnownTrackIds().toSet()
+
+        if (!settings.hasInitializedKnownTracks && existingIds.isEmpty()) {
+            if (scannedTrackIds.isNotEmpty()) {
+                knownTrackDao.insertKnownTracks(
+                    scannedTrackIds.map { id -> KnownTrackEntity(trackId = id, isNew = false) }
+                )
+            }
+            appSettingsDao.upsertSettings(settings.copy(hasInitializedKnownTracks = true))
+            return
+        }
+
+        if (!settings.hasInitializedKnownTracks) {
+            appSettingsDao.upsertSettings(settings.copy(hasInitializedKnownTracks = true))
+        }
+
+        val newlyDiscovered = scannedTrackIds - existingIds
+        if (newlyDiscovered.isNotEmpty()) {
+            knownTrackDao.insertKnownTracks(
+                newlyDiscovered.map { id -> KnownTrackEntity(trackId = id, isNew = true) }
+            )
+        }
+    }
+
+    suspend fun markTrackSeen(trackId: Long) {
+        knownTrackDao.clearNewFlag(trackId)
     }
 }

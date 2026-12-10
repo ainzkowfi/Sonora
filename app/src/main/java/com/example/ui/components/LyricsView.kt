@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
@@ -86,6 +90,7 @@ import com.example.data.LyricCandidate
 import com.example.data.LyricLine
 import com.example.data.LyricsContent
 import com.example.data.LyricsFinder
+import com.example.data.LyricsImportResult
 import com.example.data.LyricsLoader
 import com.example.data.LyricsSearchResult
 import com.example.ui.theme.ThemeTokens
@@ -423,6 +428,34 @@ private fun LyricFinderModalSheet(
     var candidates by remember(track.id) { mutableStateOf<List<LyricCandidate>>(emptyList()) }
     var importingCandidateId by remember { mutableStateOf<Long?>(null) }
     var importError by remember { mutableStateOf<String?>(null) }
+    var pendingBakeRequest by remember { mutableStateOf<Pair<String, LyricsContent>?>(null) }
+
+    val writePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val pending = pendingBakeRequest
+        pendingBakeRequest = null
+        if (pending == null) {
+            importingCandidateId = null
+            return@rememberLauncherForActivityResult
+        }
+        val (rawLyrics, fallbackLyrics) = pending
+        scope.launch {
+            val resolvedLyrics = if (result.resultCode == Activity.RESULT_OK) {
+                LyricsLoader.completeLyricsImportAfterPermission(
+                    context = context,
+                    track = track,
+                    rawLyrics = rawLyrics,
+                ) ?: fallbackLyrics
+            } else {
+                fallbackLyrics
+            }
+            importingCandidateId = null
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onLyricsImported(resolvedLyrics)
+            onDismiss()
+        }
+    }
 
     fun executeSearch(useExactMatch: Boolean) {
         scope.launch {
@@ -716,18 +749,38 @@ private fun LyricFinderModalSheet(
                                         scope.launch {
                                             importingCandidateId = candidate.id
                                             importError = null
-                                            val imported = LyricsLoader.importLyrics(
-                                                context = context,
-                                                track = track,
-                                                candidate = candidate,
-                                            )
-                                            importingCandidateId = null
-                                            if (imported != null) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onLyricsImported(imported)
-                                                onDismiss()
-                                            } else {
-                                                importError = "Could not parse selected lyrics."
+                                            when (
+                                                val importResult = LyricsLoader.importLyrics(
+                                                    context = context,
+                                                    track = track,
+                                                    candidate = candidate,
+                                                )
+                                            ) {
+                                                is LyricsImportResult.Success -> {
+                                                    importingCandidateId = null
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onLyricsImported(importResult.lyrics)
+                                                    onDismiss()
+                                                }
+                                                is LyricsImportResult.RequiresWritePermission -> {
+                                                    if (context is Activity) {
+                                                        pendingBakeRequest = importResult.rawLyrics to importResult.fallbackLyrics
+                                                        writePermissionLauncher.launch(
+                                                            IntentSenderRequest.Builder(
+                                                                importResult.pendingIntent.intentSender
+                                                            ).build()
+                                                        )
+                                                    } else {
+                                                        importingCandidateId = null
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        onLyricsImported(importResult.fallbackLyrics)
+                                                        onDismiss()
+                                                    }
+                                                }
+                                                is LyricsImportResult.Failure -> {
+                                                    importingCandidateId = null
+                                                    importError = importResult.message
+                                                }
                                             }
                                         }
                                     },

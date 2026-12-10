@@ -517,6 +517,7 @@ private fun SongsSubTabContent(
                         onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                         onLongPress = { onOpenPlaylistSheet(track) },
                         isActionSheetOpen = highlightedTrackId == track.id,
+                        isNew = track.id in state.newTrackIds,
                         endPadding = ThemeTokens.TrackRowEndPaddingForRail,
                         modifier = Modifier.animateItem(),
                     )
@@ -1122,6 +1123,7 @@ private fun LikedSongsDetailView(
                         onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                         onLongPress = { onOpenPlaylistSheet(track) },
                         isActionSheetOpen = highlightedTrackId == track.id,
+                        isNew = track.id in state.newTrackIds,
                         endPadding = 16.dp,
                         modifier = Modifier.animateItem(),
                     )
@@ -1534,6 +1536,7 @@ private fun PlaylistDrillDownView(
                                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                                     onLongPress = { onOpenPlaylistSheet(track) },
                                     isActionSheetOpen = highlightedTrackId == track.id,
+                                    isNew = track.id in state.newTrackIds,
                                     endPadding = 16.dp,
                                 )
                             }
@@ -1979,6 +1982,7 @@ private fun ArtistDetailView(
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                     onLongPress = { onOpenPlaylistSheet(track) },
                     isActionSheetOpen = highlightedTrackId == track.id,
+                    isNew = track.id in state.newTrackIds,
                     endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
@@ -2154,6 +2158,7 @@ private fun AlbumDetailView(
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                     onLongPress = { onOpenPlaylistSheet(track) },
                     isActionSheetOpen = highlightedTrackId == track.id,
+                    isNew = track.id in state.newTrackIds,
                     endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )
@@ -2317,6 +2322,7 @@ private fun DrillDownTrackList(
                     onToggleFavorite = { callbacks.onToggleFavorite(track.id) },
                     onLongPress = { onOpenPlaylistSheet(track) },
                     isActionSheetOpen = highlightedTrackId == track.id,
+                    isNew = track.id in state.newTrackIds,
                     endPadding = 16.dp,
                     modifier = Modifier.animateItem(),
                 )

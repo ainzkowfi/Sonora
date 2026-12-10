@@ -621,7 +621,6 @@ private fun AudioPlaybackSettingsPage(
                     .clip(RoundedCornerShape(18.dp))
                     .background(ThemeTokens.ElevatedSurface),
             ) {
-                val directBypassActive = state.eqState.directBypassEnabled
                 val crossfadeActive = crossfadeSliderSec.roundToInt() > 0
 
                 SettingsToggleRow(
@@ -636,23 +635,6 @@ private fun AudioPlaybackSettingsPage(
                     checked = state.gaplessPlaybackEnabled,
                     onCheckedChange = callbacks::setGaplessPlaybackEnabled,
                     testTag = "settings_gapless_switch",
-                )
-
-                SettingsInfoDivider()
-
-                SettingsToggleRow(
-                    icon = Icons.Rounded.SkipNext,
-                    iconActive = state.skipSilenceEnabled && !directBypassActive && !crossfadeActive,
-                    title = "Skip Track Silence (Start & End)",
-                    subtitle = when {
-                        !state.skipSilenceEnabled -> "Play tracks with original leading and trailing silence"
-                        directBypassActive -> "Paused while Direct / Bit-Perfect Bypass is enabled"
-                        crossfadeActive -> "Paused while Crossfade is active"
-                        else -> "Media3 silence compression + 8s start / 4.5s end trim (< -55 dBFS)"
-                    },
-                    checked = state.skipSilenceEnabled,
-                    onCheckedChange = callbacks::setSkipSilenceEnabled,
-                    testTag = "settings_skip_silence_switch",
                 )
 
                 SettingsInfoDivider()

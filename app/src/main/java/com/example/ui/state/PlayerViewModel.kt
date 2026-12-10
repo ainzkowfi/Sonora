@@ -4,9 +4,13 @@ import android.Manifest
 import android.app.Application
 import android.content.ComponentName
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -41,6 +45,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +64,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private val effectsManager = AudioEffectsManager.getInstance(appContext)
 
     private val _searchQueryFlow = MutableStateFlow("")
+    private val mediaStoreRefreshFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private var mediaStoreObserver: ContentObserver? = null
 
     private val _uiState = MutableStateFlow(
         PlayerUiState(
@@ -83,6 +90,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var trackOverridesMap: Map<Long, TrackOverrideEntity> = emptyMap()
 
     private var activeTrackMetadataJob: Job? = null
+    private var libraryScanJob: Job? = null
     private var positionTickerJob: Job? = null
     private var attemptedColdRestore: Boolean = false
     private var userInteractedBeforeColdRestore: Boolean = false
@@ -170,6 +178,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     init {
         connectMediaController()
         observeDebouncedSearch()
+        observeMediaStoreChanges()
         observePreferencesStatsPlaylistsAndEffects()
         startPositionTicker()
         if (_uiState.value.hasAudioPermission) {
@@ -245,6 +254,35 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    private fun observeMediaStoreChanges() {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                mediaStoreRefreshFlow.tryEmit(Unit)
+            }
+
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                mediaStoreRefreshFlow.tryEmit(Unit)
+            }
+        }
+        mediaStoreObserver = observer
+        runCatching {
+            appContext.contentResolver.registerContentObserver(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                true,
+                observer,
+            )
+        }
+        viewModelScope.launch {
+            mediaStoreRefreshFlow
+                .debounce(500L)
+                .collect {
+                    if (_uiState.value.hasAudioPermission) {
+                        refreshLibraryInternal(showSpinner = false)
+                    }
+                }
+        }
+    }
+
     private fun observePreferencesStatsPlaylistsAndEffects() {
         viewModelScope.launch {
             combine(
@@ -259,6 +297,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 PlaybackService.runtimeInfo,
                 repository.hiddenTrackIds,
                 repository.trackOverrides,
+                repository.newTrackIds,
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 PreferencesBundle(
@@ -273,6 +312,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     runtimeInfo = values[8] as PlaybackRuntimeInfo,
                     hiddenTracks = values[9] as Set<Long>,
                     trackOverrides = values[10] as Map<Long, TrackOverrideEntity>,
+                    newTrackIds = values[11] as Set<Long>,
                 )
             }.collect { bundle ->
                 val newExcludedSet = bundle.excluded.map {
@@ -367,7 +407,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             bluetoothAutoResumeEnabled = bundle.settings.bluetoothAutoResumeEnabled,
                             autoIgnoreSystemAudioEnabled = bundle.settings.autoIgnoreSystemAudioEnabled,
                             gaplessPlaybackEnabled = bundle.settings.gaplessPlaybackEnabled,
-                            skipSilenceEnabled = bundle.settings.skipSilenceEnabled,
                             crossfadeDurationSec = bundle.settings.crossfadeDurationSec,
                             playPauseFadeEnabled = bundle.settings.playPauseFadeEnabled,
                             playPauseFadeMs = bundle.settings.playPauseFadeMs,
@@ -377,6 +416,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             trackLyricOffsets = bundle.lyricOffsets,
                             activeLyricOffsetMs = activeOffset,
                             hiddenTrackIds = bundle.hiddenTracks,
+                            newTrackIds = bundle.newTrackIds,
                             trackPlayCounts = playCountsByTrackId,
                             hasLoadedSettings = true,
                             hasPromptedBackgroundUsage = bundle.settings.hasPromptedBackgroundUsage,
@@ -435,6 +475,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    fun onAppResumed() {
+        val granted = isAudioPermissionGranted()
+        val wasGranted = _uiState.value.hasAudioPermission
+        _uiState.update { it.copy(hasAudioPermission = granted) }
+        if (granted) {
+            refreshLibraryInternal(showSpinner = !wasGranted || allScannedTracks.isEmpty())
+        }
+    }
+
     override fun onSelectTab(tab: AppTab) {
         _uiState.update { it.copy(selectedTab = tab) }
     }
@@ -455,14 +504,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onRefreshLibrary() {
+        refreshLibraryInternal(showSpinner = true)
+    }
+
+    private fun refreshLibraryInternal(showSpinner: Boolean) {
         if (!_uiState.value.hasAudioPermission) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanning = true) }
+        if (libraryScanJob?.isActive == true) return
+        libraryScanJob = viewModelScope.launch {
+            if (showSpinner) {
+                _uiState.update { it.copy(isScanning = true) }
+            }
             val result = MediaStoreScanner.scanLibrary(
                 context = appContext,
                 excludedFolders = excludedFolderPaths,
                 autoIgnoreSystemAudio = autoIgnoreSystemAudio,
             )
+            repository.syncKnownTracks(result.allScannedTracks.map { it.id }.toSet())
             allScannedTracks = result.allScannedTracks
             allDeviceFoldersCache = result.allDeviceFolders
             val visibleTracks = result.tracks.filterNot { it.id in hiddenTrackIdsSet }
@@ -677,6 +734,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             )
         }
         loadActiveTrackDetails(queue[startIndex])
+        markTrackSeenAsync(queue[startIndex].id)
 
         val mediaItems = queue.map { it.toMediaItem() }
         withConnectedController { controller ->
@@ -695,6 +753,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     override fun onPlayQueueIndex(index: Int) {
         val queue = _uiState.value.queue
         if (index !in queue.indices) return
+        markTrackSeenAsync(queue[index].id)
         val controller = mediaController ?: return
         enqueueSkipDirection(if (index >= _uiState.value.currentQueueIndex) 1 else -1)
         if (controller.playbackState == Player.STATE_IDLE) {
@@ -1178,12 +1237,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
-    override fun setSkipSilenceEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            repository.setSkipSilenceEnabled(enabled)
-        }
-    }
-
     override fun setCrossfadeDurationSec(seconds: Int) {
         viewModelScope.launch {
             repository.setCrossfadeDurationSec(seconds)
@@ -1420,6 +1473,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
         if (matchedTrack != null) {
             loadActiveTrackDetails(matchedTrack)
+            markTrackSeenAsync(matchedTrack.id)
+        }
+    }
+
+    private fun markTrackSeenAsync(trackId: Long) {
+        if (trackId !in _uiState.value.newTrackIds) return
+        viewModelScope.launch {
+            repository.markTrackSeen(trackId)
         }
     }
 
@@ -1765,8 +1826,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onCleared() {
+        libraryScanJob?.cancel()
         positionTickerJob?.cancel()
         activeTrackMetadataJob?.cancel()
+        mediaStoreObserver?.let { observer ->
+            runCatching { appContext.contentResolver.unregisterContentObserver(observer) }
+        }
+        mediaStoreObserver = null
         mediaController?.removeListener(playerListener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         mediaController = null
@@ -1785,5 +1851,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val runtimeInfo: PlaybackRuntimeInfo,
         val hiddenTracks: Set<Long>,
         val trackOverrides: Map<Long, TrackOverrideEntity>,
+        val newTrackIds: Set<Long>,
     )
 }
