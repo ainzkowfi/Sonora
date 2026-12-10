@@ -1046,6 +1046,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
         _uiState.update { it.copy(positionMs = target) }
 
+        val snapshotTrackId = state.currentTrack?.id
+        val snapshotQueueIds = state.queue.map { it.id }
+        if (snapshotTrackId != null) {
+            viewModelScope.launch {
+                repository.savePlaybackSnapshot(
+                    lastTrackId = snapshotTrackId,
+                    queueTrackIds = snapshotQueueIds,
+                    positionMs = target,
+                )
+            }
+        }
+
         withConnectedController { controller ->
             if (controller.mediaItemCount == 0) {
                 val queueToRestore = _uiState.value.queue.ifEmpty {

@@ -8,7 +8,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.log10
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
@@ -91,8 +91,10 @@ class SmartGaplessProcessor(
     private val fftRe = FloatArray(FFT_SIZE)
     private val fftIm = FloatArray(FFT_SIZE)
     private val smoothedBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
+    private val rawBandValues = FloatArray(VisualizerAudioTap.BAND_COUNT)
     private val bandBinStart = IntArray(VisualizerAudioTap.BAND_COUNT)
     private val bandBinEnd = IntArray(VisualizerAudioTap.BAND_COUNT)
+    private var globalPeakEnvelope: Float = MIN_GLOBAL_PEAK_FLOOR
 
     private val hannWindow = FloatArray(FFT_SIZE) { i ->
         (0.5 - 0.5 * cos((2.0 * PI * i) / (FFT_SIZE - 1))).toFloat()
@@ -256,6 +258,8 @@ class SmartGaplessProcessor(
         pcmRing.fill(0f)
         pcmRingIndex = 0
         smoothedBands.fill(0f)
+        rawBandValues.fill(0f)
+        globalPeakEnvelope = MIN_GLOBAL_PEAK_FLOOR
         VisualizerAudioTap.clear()
     }
 
@@ -380,8 +384,9 @@ class SmartGaplessProcessor(
             halfSize = step
         }
 
-        // Aggregate into 24 log-spaced perceptual bands with wide dynamic headroom & soft-knee ceiling
+        // Aggregate into 24 log-spaced perceptual bands normalized against a slow-decaying global peak envelope
         val coherentFullScaleMag = FFT_SIZE * 0.25f
+        var framePeak = 0f
         for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
             val bStart = bandBinStart[b]
             val bEnd = bandBinEnd[b]
@@ -399,21 +404,35 @@ class SmartGaplessProcessor(
             val avgMag = if (count > 0) sumMag / count.toFloat() else 0f
             val combinedMag = peakMag * 0.50f + avgMag * 0.50f
             val highFreqTilt = 1.0f + (b.toFloat() / VisualizerAudioTap.BAND_COUNT) * 0.45f
-            val normalizedMag = ((combinedMag * highFreqTilt) / coherentFullScaleMag).coerceAtLeast(1e-6f)
-            val db = 20f * log10(normalizedMag)
-            val linear = ((db + 60f) / 58f).coerceIn(0f, 1f)
-            val curved = linear.pow(1.85f)
-            val target = if (curved > 0.75f) {
-                (0.75f + (curved - 0.75f) * 0.65f).coerceAtMost(0.96f)
-            } else {
-                curved
-            }
+            val normalizedMag = ((combinedMag * highFreqTilt) / coherentFullScaleMag).coerceAtLeast(0f)
+            val bandVal = sqrt(normalizedMag)
+            rawBandValues[b] = bandVal
+            if (bandVal > framePeak) framePeak = bandVal
+        }
 
+        val dtSec = (totalFrames.toFloat() / sampleRateHz.coerceAtLeast(8_000).toFloat())
+            .coerceIn(0.002f, 0.2f)
+        if (framePeak > globalPeakEnvelope) {
+            val attackCoeff = 1f - exp(-dtSec / 0.06f)
+            globalPeakEnvelope += (framePeak - globalPeakEnvelope) * attackCoeff
+        } else {
+            globalPeakEnvelope = max(
+                MIN_GLOBAL_PEAK_FLOOR,
+                globalPeakEnvelope * exp(-dtSec / 3.0f),
+            )
+        }
+        val effectiveRef = max(globalPeakEnvelope, MIN_GLOBAL_PEAK_FLOOR) * 1.22f
+
+        for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
+            val target = (rawBandValues[b] / effectiveRef)
+                .coerceIn(0f, 1f)
+                .pow(1.30f)
+                .coerceIn(0f, 0.96f)
             val prev = smoothedBands[b]
             smoothedBands[b] = if (target > prev) {
-                prev + (target - prev) * 0.54f
+                prev + (target - prev) * 0.82f
             } else {
-                prev + (target - prev) * 0.22f
+                maxOf(target, prev * 0.65f)
             }
         }
 
@@ -458,6 +477,7 @@ class SmartGaplessProcessor(
         private const val LEADING_WINDOW_FRAMES = 96
         private const val MAX_LEADING_SKIP_MS = 8_000f
         private const val TRAILING_SILENCE_TRIGGER_MS = 350f
+        private const val MIN_GLOBAL_PEAK_FLOOR = 0.42f
         private const val INV_INT16_SCALE = 1.0 / 32768.0
         private const val INV_INT16_SCALE_F = 1.0f / 32768.0f
     }

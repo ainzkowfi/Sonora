@@ -363,15 +363,44 @@ fun MorphingPlayerSheet(
         // Shared adaptive track progress states (isolated from root MorphingPlayerSheet composition scope
         // so 120Hz frame ticks never cancel pointerInput gestures on repeat/shuffle/utility buttons).
         val currentPositionProvider by rememberUpdatedState(positionProvider)
+        val effectiveDurationMs = state.durationMs.takeIf { it > 0L } ?: activeTrack.durationMs.coerceAtLeast(1L)
+        val currentDurationForRewind by rememberUpdatedState(effectiveDurationMs)
         val isScrubberDraggingState = remember { mutableStateOf(false) }
         val scrubberDragFractionState = remember { mutableFloatStateOf(0f) }
         val framePosMsState = remember { mutableLongStateOf(positionProvider()) }
-        val effectiveDurationMs = state.durationMs.takeIf { it > 0L } ?: activeTrack.durationMs.coerceAtLeast(1L)
+        val rewindAnimatable = remember { Animatable(0f) }
+        val rewindFractionState: State<Float> = rewindAnimatable.asState()
+        val isRewindingTrackState = remember { mutableStateOf(false) }
+        val lastRenderedFractionState = remember { mutableFloatStateOf(0f) }
 
         LaunchedEffect(activeTrack.id) {
             isScrubberDraggingState.value = false
             scrubberDragFractionState.floatValue = 0f
-            framePosMsState.longValue = currentPositionProvider()
+            val initialPos = currentPositionProvider()
+            framePosMsState.longValue = initialPos
+            val prevFrac = lastRenderedFractionState.floatValue.coerceIn(0f, 1f)
+            val targetFrac = (initialPos.toFloat() / currentDurationForRewind.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            if (prevFrac > 0.005f && abs(prevFrac - targetFrac) > 0.01f) {
+                isRewindingTrackState.value = true
+                try {
+                    rewindAnimatable.snapTo(prevFrac)
+                    rewindAnimatable.animateTo(
+                        targetValue = targetFrac,
+                        animationSpec = spring(
+                            dampingRatio = 0.85f,
+                            stiffness = 200f,
+                        ),
+                    )
+                    val settledFrac = (currentPositionProvider().toFloat() /
+                        currentDurationForRewind.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    lastRenderedFractionState.floatValue = settledFrac
+                } finally {
+                    isRewindingTrackState.value = false
+                }
+            } else {
+                isRewindingTrackState.value = false
+                lastRenderedFractionState.floatValue = targetFrac
+            }
         }
 
         LaunchedEffect(state.isPlaying, effectiveDurationMs, activeTrack.id) {
@@ -527,10 +556,18 @@ fun MorphingPlayerSheet(
                         val halfStroke = strokePx / 2f
                         val lineCenterY = size.height - halfStroke
                         val glowHeightPx = (size.height - strokePx).coerceAtLeast(0f)
-                        val clampedProgress = if (isScrubberDraggingState.value) {
-                            scrubberDragFractionState.floatValue.coerceIn(0f, 1f)
-                        } else {
-                            (framePosMsState.longValue.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
+                        val clampedProgress = when {
+                            isScrubberDraggingState.value -> {
+                                scrubberDragFractionState.floatValue.coerceIn(0f, 1f)
+                                    .also { lastRenderedFractionState.floatValue = it }
+                            }
+                            isRewindingTrackState.value -> {
+                                rewindFractionState.value.coerceIn(0f, 1f)
+                            }
+                            else -> {
+                                (framePosMsState.longValue.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
+                                    .also { lastRenderedFractionState.floatValue = it }
+                            }
                         }
                         val usableWidth = (size.width - strokePx).coerceAtLeast(0f)
                         val endX = halfStroke + usableWidth * clampedProgress
@@ -747,6 +784,9 @@ fun MorphingPlayerSheet(
                             framePosMsState = framePosMsState,
                             isDraggingState = isScrubberDraggingState,
                             dragFractionState = scrubberDragFractionState,
+                            isRewindingState = isRewindingTrackState,
+                            rewindFractionState = rewindFractionState,
+                            lastRenderedFractionState = lastRenderedFractionState,
                             onSeekTo = callbacks::onSeekTo,
                         )
 
@@ -1586,6 +1626,9 @@ private fun FrameSyncedScrubber(
     framePosMsState: MutableLongState,
     isDraggingState: MutableState<Boolean>,
     dragFractionState: MutableFloatState,
+    isRewindingState: MutableState<Boolean>,
+    rewindFractionState: State<Float>,
+    lastRenderedFractionState: MutableFloatState,
     onSeekTo: (Long) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -1629,8 +1672,10 @@ private fun FrameSyncedScrubber(
                     setProgress { targetFrac ->
                         val clamped = targetFrac.coerceIn(0f, 1f)
                         val targetMs = (clamped * currentDurationMs.coerceAtLeast(1L)).roundToLong()
+                        isRewindingState.value = false
                         framePosMsState.longValue = targetMs
                         dragFractionState.floatValue = clamped
+                        lastRenderedFractionState.floatValue = clamped
                         currentOnSeekTo(targetMs)
                         true
                     }
@@ -1645,8 +1690,10 @@ private fun FrameSyncedScrubber(
                         val dragStart = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
                             didCrossDragSlop = true
                             change.consume()
+                            isRewindingState.value = false
                             dragFraction = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
                             dragFractionState.floatValue = dragFraction
+                            lastRenderedFractionState.floatValue = dragFraction
                             isDraggingState.value = true
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
@@ -1656,10 +1703,13 @@ private fun FrameSyncedScrubber(
                                 change.consume()
                                 dragFraction = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
                                 dragFractionState.floatValue = dragFraction
+                                lastRenderedFractionState.floatValue = dragFraction
                             }
                             val targetMs = (dragFraction * currentDurationMs.coerceAtLeast(1L)).roundToLong()
+                            isRewindingState.value = false
                             framePosMsState.longValue = targetMs
                             dragFractionState.floatValue = dragFraction
+                            lastRenderedFractionState.floatValue = dragFraction
                             isDraggingState.value = false
                             currentOnSeekTo(targetMs)
                         } else if (!didCrossDragSlop) {
@@ -1669,8 +1719,10 @@ private fun FrameSyncedScrubber(
                                 val targetMs = (tapFraction * currentDurationMs.coerceAtLeast(1L)).roundToLong()
                                 upChange.consume()
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                isRewindingState.value = false
                                 framePosMsState.longValue = targetMs
                                 dragFractionState.floatValue = tapFraction
+                                lastRenderedFractionState.floatValue = tapFraction
                                 currentOnSeekTo(targetMs)
                             }
                         }
@@ -1684,10 +1736,18 @@ private fun FrameSyncedScrubber(
                     .height(barHeight),
             ) {
                 val safeDur = durationMs.coerceAtLeast(1L)
-                val progress = if (isDraggingState.value) {
-                    dragFractionState.floatValue.coerceIn(0f, 1f)
-                } else {
-                    (framePosMsState.longValue.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                val progress = when {
+                    isDraggingState.value -> {
+                        dragFractionState.floatValue.coerceIn(0f, 1f)
+                            .also { lastRenderedFractionState.floatValue = it }
+                    }
+                    isRewindingState.value -> {
+                        rewindFractionState.value.coerceIn(0f, 1f)
+                    }
+                    else -> {
+                        (framePosMsState.longValue.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                            .also { lastRenderedFractionState.floatValue = it }
+                    }
                 }
                 val strokePx = size.height
                 val halfStroke = strokePx / 2f

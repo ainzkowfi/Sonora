@@ -562,6 +562,14 @@ class PlaybackService : MediaSessionService() {
                 applyCombinedVolume()
             }
         }
+
+        override fun stop() {
+            playPauseFadeJob?.cancel()
+            isPausingWithFade = false
+            playPauseFadeMultiplier = 1.0f
+            applyCombinedVolume()
+            super.stop()
+        }
     }
 
     override fun onCreate() {
@@ -593,7 +601,7 @@ class PlaybackService : MediaSessionService() {
             ): AudioSink {
                 val smartGaplessProcessor = SmartGaplessProcessor(
                     enabledProvider = { skipSilenceEnabled && !directBypassEnabled && crossfadeDurationSec == 0 },
-                    isNearTrackEndProvider = { gaplessPlaybackEnabled && isNearTrackEndForSilenceSkip },
+                    isNearTrackEndProvider = { isNearTrackEndForSilenceSkip },
                     trackEpochProvider = { silenceTrackEpoch },
                     seekEpochProvider = { silenceSeekEpoch },
                     onTrailingSilenceDetected = { handleTrailingSilenceDetected() },
@@ -776,6 +784,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun applyAudioPipelineParameters() {
         val exoPlayer = player ?: return
+        exoPlayer.pauseAtEndOfMediaItems = false
         // Keep software PCM path active so vendor audio offload HALs cannot stall gapless or repeat-all transitions.
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
             .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
@@ -1028,6 +1037,12 @@ class PlaybackService : MediaSessionService() {
                 isNearTrackEndForSilenceSkip = false
                 silenceTrackEpoch++
                 p.seekTo(0L)
+                if (p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE) {
+                    p.prepare()
+                }
+                if (!p.playWhenReady) {
+                    p.play()
+                }
             } else {
                 val nextIdx = p.nextMediaItemIndex
                 if (nextIdx != C.INDEX_UNSET && nextIdx in 0 until p.mediaItemCount) {
@@ -1039,6 +1054,12 @@ class PlaybackService : MediaSessionService() {
                         silenceSkipTriggeredTransition = true
                         p.seekTo(nextIdx, 0L)
                     }
+                    if (p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE) {
+                        p.prepare()
+                    }
+                    if (!p.playWhenReady) {
+                        p.play()
+                    }
                 } else if (p.repeatMode == Player.REPEAT_MODE_ALL && p.mediaItemCount > 0) {
                     isNearTrackEndForSilenceSkip = false
                     if (p.currentMediaItemIndex == 0) {
@@ -1047,6 +1068,12 @@ class PlaybackService : MediaSessionService() {
                     } else {
                         silenceSkipTriggeredTransition = true
                         p.seekToDefaultPosition(0)
+                    }
+                    if (p.playbackState == Player.STATE_ENDED || p.playbackState == Player.STATE_IDLE) {
+                        p.prepare()
+                    }
+                    if (!p.playWhenReady) {
+                        p.play()
                     }
                 }
             }

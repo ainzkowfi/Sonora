@@ -778,7 +778,7 @@ private fun AudioPlaybackSettingsPage(
                         "Active track: %+.2f dB gain tag",
                         state.activeReplayGainDb,
                     )
-                    else -> "Automatically balances loudness from FLAC & ID3 tags"
+                    else -> "Automatically balances loudness from FLAC, MP3, OGG & M4A tags"
                 }
                 SettingsToggleRow(
                     icon = Icons.Rounded.Equalizer,

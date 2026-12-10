@@ -27,6 +27,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.AppDatabase
 import com.example.data.AudioTrack
 import com.example.data.EditableTrackMetadata
 import com.example.data.LyricsContent
@@ -38,8 +39,7 @@ import com.example.playback.SleepTimerOption
 import com.example.playback.SmartGaplessProcessor
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.components.MorphingPlayerSheet
-import com.example.ui.components.fillCenterSortedBands
-import com.example.ui.components.sampleMirroredSpectrum
+import com.example.ui.components.sampleMirroredTwinPeak
 import com.example.ui.state.AppTab
 import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
@@ -63,6 +63,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.sin
@@ -303,35 +304,45 @@ class SonoraPlaybackRegressionTest {
         val bands = FloatArray(VisualizerAudioTap.BAND_COUNT)
         VisualizerAudioTap.copyBands(bands)
         val peakBand = bands.maxOrNull() ?: 0f
-        assertTrue("Relaxed -20 dBFS audio must produce audible band activity, got $peakBand", peakBand > 0.10f)
-        assertTrue("Relaxed -20 dBFS audio must stay well below max clipping, got $peakBand", peakBand < 0.72f)
+        assertTrue("Relaxed -20 dBFS audio must produce moderate band activity (20%-65%), got $peakBand", peakBand in 0.20f..0.65f)
+
+        // Feed digital silence chunks and confirm snappy 0.65x downward gravity decay drops bars crisply
+        repeat(6) {
+            val silenceBuf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
+            silenceBuf.limit(frames * 4)
+            smart.queueInput(silenceBuf)
+        }
+        val decayedBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        VisualizerAudioTap.copyBands(decayedBands)
+        val decayedPeak = decayedBands.maxOrNull() ?: 0f
+        assertTrue("Expected crisp gravity decay on silence (< ${peakBand * 0.35f}), got $decayedPeak", decayedPeak < peakBand * 0.35f)
     }
 
     @Test
-    fun `visualizer puts high spikes in center and mirrors left and right identically`() {
+    fun `visualizer creates symmetrical twin-peak profile around low center sparkle valley`() {
         val raw = FloatArray(24) { idx ->
             when (idx) {
-                0 -> 0.15f
-                8 -> 0.85f // Midrange spike
-                14 -> 0.62f
-                else -> 0.08f
+                in 3..9 -> 0.78f   // Mid-bass & vocal punch -> twin flanking peaks
+                in 1..2 -> 0.65f   // Sub-bass support
+                in 22..23 -> 0.24f // High-frequency air -> calm dead-center sparkle valley
+                else -> 0.42f
             }
         }
-        val centered = FloatArray(24)
-        fillCenterSortedBands(raw, centered)
 
-        // Highest spike must sit at index 0 (dead center)
-        assertEquals(0.85f, centered[0], 1e-4f)
-        assertEquals(0.62f, centered[1], 1e-4f)
-
-        // Left & right positions at equal distances from center are identical
+        // Left & right positions at equal distances from center remain mathematically identical
         for (step in 1..12) {
             val dist = step / 12f
-            val leftAmp = sampleMirroredSpectrum(centered, dist)
-            val rightAmp = sampleMirroredSpectrum(centered, dist)
+            val leftAmp = sampleMirroredTwinPeak(raw, dist)
+            val rightAmp = sampleMirroredTwinPeak(raw, dist)
             assertEquals(leftAmp, rightAmp, 1e-6f)
         }
-        assertTrue(sampleMirroredSpectrum(centered, 0f) > sampleMirroredSpectrum(centered, 1f))
+
+        val centerValley = sampleMirroredTwinPeak(raw, 0f)
+        val flankingTwinPeak = sampleMirroredTwinPeak(raw, 4f / 12f)
+        val outerTaper = sampleMirroredTwinPeak(raw, 1f)
+
+        assertTrue("Expected flanking mid-bass twin peak ($flankingTwinPeak) > center valley ($centerValley)", flankingTwinPeak > centerValley)
+        assertTrue("Expected flanking mid-bass twin peak ($flankingTwinPeak) > outer edge taper ($outerTaper)", flankingTwinPeak > outerTaper)
     }
 
     @Test
@@ -404,7 +415,12 @@ class SonoraPlaybackRegressionTest {
             looper.idleFor(25, TimeUnit.MILLISECONDS)
         }
         vm.onSeekTo(6_000L)
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        looper.idleFor(150, TimeUnit.MILLISECONDS)
+        val savedSnapshot = runBlocking {
+            AppDatabase.getInstance(app).playbackSnapshotDao().getSnapshot()
+        }
+        assertEquals(6_000L, savedSnapshot?.lastPositionMs)
+
         vm.onTogglePlayPause()
         looper.idleFor(150, TimeUnit.MILLISECONDS)
         assertTrue("Expected play to start near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
@@ -427,7 +443,30 @@ class SonoraPlaybackRegressionTest {
         assertTrue("Expected stopped seek+play near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
         assertTrue(mc.isPlaying)
 
-        // 4. AudioEffectsManager persists DSP settings across state updates
+        // 4. Repeat All auto-advances across track end without pausing playback
+        val shortWav1 = createWavFile("short1.wav", durationMs = 500)
+        val shortWav2 = createWavFile("short2.wav", durationMs = 500)
+        mc.setMediaItems(
+            listOf(
+                MediaItem.Builder().setMediaId("3001").setUri(Uri.fromFile(shortWav1)).build(),
+                MediaItem.Builder().setMediaId("3002").setUri(Uri.fromFile(shortWav2)).build(),
+            ),
+            0,
+            250L,
+        )
+        mc.prepare()
+        mc.play()
+        val transitionDeadline = System.currentTimeMillis() + 2500L
+        while (mc.currentMediaItemIndex == 0 && System.currentTimeMillis() < transitionDeadline) {
+            looper.idleFor(50, TimeUnit.MILLISECONDS)
+        }
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        assertEquals("Expected REPEAT_MODE_ALL to advance from track 0 to track 1", 1, mc.currentMediaItemIndex)
+        assertTrue("Expected playWhenReady to stay true across track transition", mc.playWhenReady)
+        assertEquals(Player.REPEAT_MODE_ALL, exo.repeatMode)
+        assertEquals(false, exo.pauseAtEndOfMediaItems)
+
+        // 5. AudioEffectsManager persists DSP settings across state updates
         val fx = AudioEffectsManager.getInstance(app)
         fx.setPreampGainDb(-3.5f)
         fx.setBassToneDb(4.0f)
