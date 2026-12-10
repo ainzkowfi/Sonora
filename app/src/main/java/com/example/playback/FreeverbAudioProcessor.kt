@@ -40,6 +40,7 @@ class FreeverbAudioProcessor(
     private var channels: Int = 2
     private var pcmEncoding: Int = C.ENCODING_PCM_16BIT
     private var wasBypassedLastFrame: Boolean = true
+    private var isInputEnded: Boolean = false
 
     private val leftCombs = Array(COMB_COUNT) { CombFilter(16) }
     private val rightCombs = Array(COMB_COUNT) { CombFilter(16) }
@@ -59,6 +60,7 @@ class FreeverbAudioProcessor(
         sampleRateHz = inputAudioFormat.sampleRate
         channels = inputAudioFormat.channelCount
         pcmEncoding = inputAudioFormat.encoding
+        isInputEnded = false
         allocateDelayLines(sampleRateHz)
         return inputAudioFormat
     }
@@ -183,20 +185,21 @@ class FreeverbAudioProcessor(
     }
 
     override fun onQueueEndOfStream() {
-        clearDelayLines()
-        wasBypassedLastFrame = true
-        super.onQueueEndOfStream()
+        isInputEnded = true
     }
 
     override fun isEnded(): Boolean {
-        return super.isEnded() && !hasPendingOutput()
+        return isInputEnded && !hasPendingOutput()
     }
 
     override fun onFlush() {
+        isInputEnded = false
         clearDelayLines()
+        wasBypassedLastFrame = true
     }
 
     override fun onReset() {
+        isInputEnded = false
         clearDelayLines()
         wasBypassedLastFrame = true
     }

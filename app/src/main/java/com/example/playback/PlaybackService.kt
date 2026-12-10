@@ -77,6 +77,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
@@ -149,6 +150,7 @@ class PlaybackService : MediaSessionService() {
     private var isPausingWithFade: Boolean = false
     private var isCrossfadeHandoffActive: Boolean = false
     private var crossfadeTriggeredTransition: Boolean = false
+    private val isCrossfadingTrackId = AtomicReference<String?>(null)
     private var outgoingStartLinearGain: Float = 1.0f
     private var hasAudioFocus: Boolean = false
     private var wasPlayingBeforeFocusLoss: Boolean = false
@@ -372,36 +374,12 @@ class PlaybackService : MediaSessionService() {
                     return
                 }
 
-                if (p.mediaItemCount > 0 && p.playWhenReady) {
-                    when (p.repeatMode) {
-                        Player.REPEAT_MODE_ALL -> {
-                            val currentIdx = p.currentMediaItemIndex
-                            val timelineNext = p.nextMediaItemIndex
-                            val nextIdx = when {
-                                timelineNext != C.INDEX_UNSET && timelineNext in 0 until p.mediaItemCount -> timelineNext
-                                currentIdx in 0 until p.mediaItemCount - 1 -> currentIdx + 1
-                                else -> 0
-                            }
-                            p.seekTo(nextIdx, 0L)
-                            p.prepare()
-                            p.play()
-                        }
-                        Player.REPEAT_MODE_ONE -> {
-                            p.seekTo(0L)
-                            p.prepare()
-                            p.play()
-                        }
-                        else -> {
-                            p.playWhenReady = false
-                            VisualizerAudioTap.clear()
-                        }
-                    }
-                } else {
-                    if (p.repeatMode == Player.REPEAT_MODE_OFF) {
-                        p.playWhenReady = false
-                    }
-                    VisualizerAudioTap.clear()
+                // ExoPlayer natively handles REPEAT_MODE_ALL and REPEAT_MODE_ONE transitions
+                // before STATE_ENDED. Never call seekTo/seekToNextMediaItem here to prevent double-skips.
+                if (p.repeatMode == Player.REPEAT_MODE_OFF) {
+                    p.playWhenReady = false
                 }
+                VisualizerAudioTap.clear()
             }
         }
 
@@ -763,6 +741,8 @@ class PlaybackService : MediaSessionService() {
     private fun stopPlaybackAndDismissNotification() {
         playPauseFadeJob?.cancel()
         isPausingWithFade = false
+        crossfadeMonitorJob?.cancel()
+        crossfadeMonitorJob = null
         cancelActiveCrossfade()
         clearSleepTimerState()
         accumulateActiveListeningDelta()
@@ -1136,20 +1116,30 @@ class PlaybackService : MediaSessionService() {
                     isPlaying &&
                     p.playbackState == Player.STATE_READY &&
                     !isCrossfadeHandoffActive &&
+                    isCrossfadingTrackId.get() == null &&
                     !isPausingWithFade &&
                     p.repeatMode != Player.REPEAT_MODE_ONE
                 ) {
                     val nextIndex = p.nextMediaItemIndex
+                    val currentIndex = p.currentMediaItemIndex
+                    val outgoingTrackKey = p.currentMediaItem?.mediaId
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "idx:$currentIndex"
                     val duration = p.duration
                     val position = p.currentPosition.coerceAtLeast(0L)
                     if (nextIndex != C.INDEX_UNSET &&
+                        nextIndex in 0 until p.mediaItemCount &&
+                        nextIndex != currentIndex &&
                         duration != C.TIME_UNSET &&
                         duration > crossfadeMs + 1_500L
                     ) {
                         val remainingMs = (duration - position).coerceAtLeast(0L)
-                        if (remainingMs in 350L..crossfadeMs) {
+                        if (remainingMs in 600L..crossfadeMs &&
+                            isCrossfadingTrackId.compareAndSet(null, outgoingTrackKey)
+                        ) {
                             beginDualPlayerCrossfade(
                                 oldPrimary = p,
+                                outgoingTrackKey = outgoingTrackKey,
                                 nextIndex = nextIndex,
                                 remainingMs = remainingMs,
                             )
@@ -1171,11 +1161,25 @@ class PlaybackService : MediaSessionService() {
 
     private fun beginDualPlayerCrossfade(
         oldPrimary: ExoPlayer,
+        outgoingTrackKey: String,
         nextIndex: Int,
         remainingMs: Long,
     ) {
+        if (player !== oldPrimary) {
+            isCrossfadingTrackId.compareAndSet(outgoingTrackKey, null)
+            return
+        }
+        val activeOutgoingKey = oldPrimary.currentMediaItem?.mediaId
+            ?.takeIf { it.isNotBlank() }
+            ?: "idx:${oldPrimary.currentMediaItemIndex}"
         val queueCount = oldPrimary.mediaItemCount
-        if (nextIndex !in 0 until queueCount) return
+        if (activeOutgoingKey != outgoingTrackKey ||
+            nextIndex !in 0 until queueCount ||
+            oldPrimary.nextMediaItemIndex != nextIndex
+        ) {
+            isCrossfadingTrackId.compareAndSet(outgoingTrackKey, null)
+            return
+        }
 
         val queueItems = (0 until queueCount).map { oldPrimary.getMediaItemAt(it) }
         val outgoingIndex = oldPrimary.currentMediaItemIndex
@@ -1268,45 +1272,49 @@ class PlaybackService : MediaSessionService() {
 
         crossfadeRampJob?.cancel()
         crossfadeRampJob = mainScope.launch {
-            var waitElapsed = 0L
-            while (isActive &&
-                incomingPlayer.playbackState != Player.STATE_READY &&
-                waitElapsed < 180L
-            ) {
-                delay(15L)
-                waitElapsed += 15L
-            }
+            try {
+                var waitElapsed = 0L
+                while (isActive &&
+                    incomingPlayer.playbackState != Player.STATE_READY &&
+                    waitElapsed < 180L
+                ) {
+                    delay(15L)
+                    waitElapsed += 15L
+                }
 
-            val fadeDurationMs = (remainingMs - 60L).coerceIn(350L, crossfadeDurationSec * 1000L)
-            val steps = (fadeDurationMs / 20L).toInt().coerceIn(14, 600)
-            val stepDelay = (fadeDurationMs / steps).coerceAtLeast(16L)
+                val fadeDurationMs = (remainingMs - 60L).coerceIn(350L, crossfadeDurationSec * 1000L)
+                val steps = (fadeDurationMs / 20L).toInt().coerceIn(14, 600)
+                val stepDelay = (fadeDurationMs / steps).coerceAtLeast(16L)
 
-            for (i in 1..steps) {
-                if (!isActive) break
-                val t = (i / steps.toFloat()).coerceIn(0f, 1f)
-                val angle = t * (PI / 2.0)
-                val incomingCurve = sin(angle).toFloat()
-                val outgoingCurve = cos(angle).toFloat()
+                for (i in 1..steps) {
+                    if (!isActive) break
+                    val t = (i / steps.toFloat()).coerceIn(0f, 1f)
+                    val angle = t * (PI / 2.0)
+                    val incomingCurve = sin(angle).toFloat()
+                    val outgoingCurve = cos(angle).toFloat()
 
-                crossfadeIncomingGain = incomingCurve
+                    crossfadeIncomingGain = incomingCurve
+                    applyCombinedVolume()
+
+                    oldPrimary.volume = (outgoingStartLinearGain * outgoingCurve * sleepFadeMultiplier * playPauseFadeMultiplier)
+                        .coerceIn(0f, 1f)
+                    delay(stepDelay)
+                }
+
+                crossfadeIncomingGain = 1.0f
                 applyCombinedVolume()
-
-                oldPrimary.volume = (outgoingStartLinearGain * outgoingCurve * sleepFadeMultiplier * playPauseFadeMultiplier)
-                    .coerceIn(0f, 1f)
-                delay(stepDelay)
+                oldPrimary.volume = 0f
+                oldPrimary.pause()
+                oldPrimary.stop()
+                oldPrimary.clearMediaItems()
+                oldPrimary.release()
+                if (outgoingPlayer === oldPrimary) {
+                    outgoingPlayer = null
+                }
+            } finally {
+                isCrossfadeHandoffActive = false
+                isCrossfadingTrackId.compareAndSet(outgoingTrackKey, null)
             }
-
-            crossfadeIncomingGain = 1.0f
-            applyCombinedVolume()
-            oldPrimary.volume = 0f
-            oldPrimary.pause()
-            oldPrimary.stop()
-            oldPrimary.clearMediaItems()
-            oldPrimary.release()
-            if (outgoingPlayer === oldPrimary) {
-                outgoingPlayer = null
-            }
-            isCrossfadeHandoffActive = false
         }
     }
 
@@ -1315,6 +1323,7 @@ class PlaybackService : MediaSessionService() {
         crossfadeRampJob = null
         crossfadeTriggeredTransition = false
         isCrossfadeHandoffActive = false
+        isCrossfadingTrackId.set(null)
         crossfadeIncomingGain = 1.0f
         applyCombinedVolume()
         outgoingPlayer?.let { out ->
@@ -1598,6 +1607,7 @@ class PlaybackService : MediaSessionService() {
         audioFocusFadeJob?.cancel()
         crossfadeMonitorJob?.cancel()
         crossfadeRampJob?.cancel()
+        isCrossfadingTrackId.set(null)
         replayGainJob?.cancel()
         artworkJob?.cancel()
         periodicSnapshotJob?.cancel()

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.sonora.lslsmx"
     minSdk = 33
     targetSdk = 35
-    versionCode = 22
-    versionName = "1.21"
+    versionCode = 23
+    versionName = "1.22"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

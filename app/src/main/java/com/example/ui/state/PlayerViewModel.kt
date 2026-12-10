@@ -146,10 +146,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             ) {
                 return
             }
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+            ) {
+                userInteractedBeforeColdRestore = true
+            }
             pendingSeekPositionMs = null
             lastExplicitSeekElapsedMs = 0L
             lastExplicitSeekTargetMs = 0L
-            syncActiveTrackFromPlayer()
+            syncActiveTrackFromPlayer(reason = reason)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1409,7 +1414,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         )
     }
 
-    private fun syncActiveTrackFromPlayer() {
+    private fun syncActiveTrackFromPlayer(reason: Int? = null) {
         val player = mediaController ?: return
         syncAnchorFromPlayer()
         val index = player.currentMediaItemIndex
@@ -1430,9 +1435,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             ?: allScannedTracks.firstOrNull { it.id == mediaId }
 
         val oldIndex = state.currentQueueIndex
-        val userDirection = if (pendingSkipDirections.isNotEmpty()) pendingSkipDirections.removeFirst() else null
+        val isNaturalTimelineAdvance = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+            reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+        val userDirection = if (!isNaturalTimelineAdvance && pendingSkipDirections.isNotEmpty()) {
+            pendingSkipDirections.removeFirst()
+        } else {
+            null
+        }
         val resolvedDirection = when {
             userDirection != null -> userDirection
+            isNaturalTimelineAdvance -> 1
             oldIndex >= 0 && index in resolvedQueue.indices && index != oldIndex -> {
                 when {
                     oldIndex == resolvedQueue.lastIndex && index == 0 -> 1
@@ -1446,7 +1458,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         val nextTransition = if (matchedTrack != null) {
             val prevTransition = state.trackTransitionState
-            if (prevTransition == null || prevTransition.track.id != matchedTrack.id || userDirection != null) {
+            if (prevTransition == null || prevTransition.track.id != matchedTrack.id || userDirection != null || isNaturalTimelineAdvance) {
                 nextTransitionState(matchedTrack, resolvedDirection)
             } else {
                 prevTransition

@@ -46,9 +46,15 @@ import com.example.playback.SleepTimerOption
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.components.MorphingPlayerSheet
 import com.example.ui.components.sampleMirroredTwinPeak
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import com.example.ui.state.AppTab
 import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
@@ -366,124 +372,127 @@ class SonoraPlaybackRegressionTest {
         shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
 
         val svcController = Robolectric.buildService(PlaybackService::class.java).create()
-        val service = svcController.get()
-        looper.idleFor(200, TimeUnit.MILLISECONDS)
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
 
-        shadowOf(app).setComponentNameAndServiceForBindService(
-            svcComponent,
-            service.onBind(Intent("androidx.media3.session.MediaSessionService")),
-        )
+            shadowOf(app).setComponentNameAndServiceForBindService(
+                svcComponent,
+                service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+            )
 
-        val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
-        val exo = exoField.get(service) as ExoPlayer
+            val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+            val exo = exoField.get(service) as ExoPlayer
 
-        val vm = PlayerViewModel(app)
-        val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
-        val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
-        val waitDeadline = System.currentTimeMillis() + 3000L
-        while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
-            looper.idleFor(20, TimeUnit.MILLISECONDS)
-        }
-        looper.idleFor(150, TimeUnit.MILLISECONDS)
+            val vm = PlayerViewModel(app)
+            val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+            val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+            val waitDeadline = System.currentTimeMillis() + 3000L
+            while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
+                looper.idleFor(20, TimeUnit.MILLISECONDS)
+            }
+            looper.idleFor(150, TimeUnit.MILLISECONDS)
 
-        val wav1 = createWavFile("reg1.wav", durationMs = 12_000)
-        val wav2 = createWavFile("reg2.wav", durationMs = 12_000)
-        val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
-        val mc = mcField.get(vm) as MediaController
+            val wav1 = createWavFile("reg1.wav", durationMs = 12_000)
+            val wav2 = createWavFile("reg2.wav", durationMs = 12_000)
+            val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
+            val mc = mcField.get(vm) as MediaController
 
-        // 1. Repeat mode cycling updates ViewModel and ExoPlayer
-        val initialRepeat = vm.uiState.value.repeatMode
-        vm.onCycleRepeatMode()
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        assertNotEquals(initialRepeat, vm.uiState.value.repeatMode)
-        while (vm.uiState.value.repeatMode != RepeatModeState.ALL) {
+            // 1. Repeat mode cycling updates ViewModel and ExoPlayer
+            val initialRepeat = vm.uiState.value.repeatMode
             vm.onCycleRepeatMode()
             looper.idleFor(100, TimeUnit.MILLISECONDS)
-        }
-        assertEquals(Player.REPEAT_MODE_ALL, exo.repeatMode)
+            assertNotEquals(initialRepeat, vm.uiState.value.repeatMode)
+            while (vm.uiState.value.repeatMode != RepeatModeState.ALL) {
+                vm.onCycleRepeatMode()
+                looper.idleFor(100, TimeUnit.MILLISECONDS)
+            }
+            assertEquals(Player.REPEAT_MODE_ALL, exo.repeatMode)
 
-        // 2. Pre-play seek while paused (STATE_READY) followed by Play preserves center position
-        mc.setMediaItems(
-            listOf(
-                MediaItem.Builder().setMediaId("2001").setUri(Uri.fromFile(wav1)).build(),
-                MediaItem.Builder().setMediaId("2002").setUri(Uri.fromFile(wav2)).build(),
-            ),
-            0,
-            0L,
-        )
-        mc.prepare()
-        val prepDeadline = System.currentTimeMillis() + 3000L
-        while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < prepDeadline) {
-            looper.idleFor(25, TimeUnit.MILLISECONDS)
-        }
-        vm.onSeekTo(6_000L)
-        looper.idleFor(150, TimeUnit.MILLISECONDS)
-        val savedSnapshot = runBlocking {
-            AppDatabase.getInstance(app).playbackSnapshotDao().getSnapshot()
-        }
-        assertEquals(6_000L, savedSnapshot?.lastPositionMs)
+            // 2. Pre-play seek while paused (STATE_READY) followed by Play preserves center position
+            mc.setMediaItems(
+                listOf(
+                    MediaItem.Builder().setMediaId("2001").setUri(Uri.fromFile(wav1)).build(),
+                    MediaItem.Builder().setMediaId("2002").setUri(Uri.fromFile(wav2)).build(),
+                ),
+                0,
+                0L,
+            )
+            mc.prepare()
+            val prepDeadline = System.currentTimeMillis() + 3000L
+            while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < prepDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            vm.onSeekTo(6_000L)
+            looper.idleFor(150, TimeUnit.MILLISECONDS)
+            val savedSnapshot = runBlocking {
+                AppDatabase.getInstance(app).playbackSnapshotDao().getSnapshot()
+            }
+            assertEquals(6_000L, savedSnapshot?.lastPositionMs)
 
-        vm.onTogglePlayPause()
-        looper.idleFor(150, TimeUnit.MILLISECONDS)
-        assertTrue("Expected play to start near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
-        assertTrue(mc.isPlaying)
+            vm.onTogglePlayPause()
+            looper.idleFor(150, TimeUnit.MILLISECONDS)
+            assertTrue("Expected play to start near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
+            assertTrue(mc.isPlaying)
 
-        // 3. Pre-play seek after stop (STATE_IDLE) followed by Play preserves seek position
-        mc.pause()
-        looper.idleFor(400, TimeUnit.MILLISECONDS)
-        mc.stop()
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        assertEquals(Player.STATE_IDLE, mc.playbackState)
-        vm.onSeekTo(6_000L)
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        vm.onTogglePlayPause()
-        val idlePrepDeadline = System.currentTimeMillis() + 3000L
-        while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < idlePrepDeadline) {
-            looper.idleFor(25, TimeUnit.MILLISECONDS)
+            // 3. Pre-play seek after stop (STATE_IDLE) followed by Play preserves seek position
+            mc.pause()
+            looper.idleFor(400, TimeUnit.MILLISECONDS)
+            mc.stop()
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            assertEquals(Player.STATE_IDLE, mc.playbackState)
+            vm.onSeekTo(6_000L)
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            vm.onTogglePlayPause()
+            val idlePrepDeadline = System.currentTimeMillis() + 3000L
+            while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < idlePrepDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            assertTrue("Expected stopped seek+play near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
+            assertTrue(mc.isPlaying)
+
+            // 4. Repeat All auto-advances across track end without pausing playback
+            val shortWav1 = createWavFile("short1.wav", durationMs = 500)
+            val shortWav2 = createWavFile("short2.wav", durationMs = 500)
+            mc.setMediaItems(
+                listOf(
+                    MediaItem.Builder().setMediaId("3001").setUri(Uri.fromFile(shortWav1)).build(),
+                    MediaItem.Builder().setMediaId("3002").setUri(Uri.fromFile(shortWav2)).build(),
+                ),
+                0,
+                250L,
+            )
+            mc.prepare()
+            mc.play()
+            val transitionDeadline = System.currentTimeMillis() + 2500L
+            while (mc.currentMediaItemIndex == 0 && System.currentTimeMillis() < transitionDeadline) {
+                looper.idleFor(50, TimeUnit.MILLISECONDS)
+            }
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            assertEquals("Expected REPEAT_MODE_ALL to advance from track 0 to track 1", 1, mc.currentMediaItemIndex)
+            assertTrue("Expected playWhenReady to stay true across track transition", mc.playWhenReady)
+            assertEquals(Player.REPEAT_MODE_ALL, exo.repeatMode)
+            assertEquals(false, exo.pauseAtEndOfMediaItems)
+
+            // 5. AudioEffectsManager persists DSP settings across state updates
+            val fx = AudioEffectsManager.getInstance(app)
+            fx.setPreampGainDb(-3.5f)
+            fx.setBassToneDb(4.0f)
+            fx.setTrebleToneDb(2.5f)
+            assertEquals(-3.5f, fx.state.value.preampGainDb, 0.01f)
+            assertEquals(4.0f, fx.state.value.bassToneDb, 0.01f)
+            assertEquals(2.5f, fx.state.value.trebleToneDb, 0.01f)
+
+            ViewModelStore().apply {
+                val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                    .apply { isAccessible = true }
+                putMethod.invoke(this, "reg_vm", vm)
+                clear()
+            }
+        } finally {
+            svcController.destroy()
         }
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        assertTrue("Expected stopped seek+play near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
-        assertTrue(mc.isPlaying)
-
-        // 4. Repeat All auto-advances across track end without pausing playback
-        val shortWav1 = createWavFile("short1.wav", durationMs = 500)
-        val shortWav2 = createWavFile("short2.wav", durationMs = 500)
-        mc.setMediaItems(
-            listOf(
-                MediaItem.Builder().setMediaId("3001").setUri(Uri.fromFile(shortWav1)).build(),
-                MediaItem.Builder().setMediaId("3002").setUri(Uri.fromFile(shortWav2)).build(),
-            ),
-            0,
-            250L,
-        )
-        mc.prepare()
-        mc.play()
-        val transitionDeadline = System.currentTimeMillis() + 2500L
-        while (mc.currentMediaItemIndex == 0 && System.currentTimeMillis() < transitionDeadline) {
-            looper.idleFor(50, TimeUnit.MILLISECONDS)
-        }
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        assertEquals("Expected REPEAT_MODE_ALL to advance from track 0 to track 1", 1, mc.currentMediaItemIndex)
-        assertTrue("Expected playWhenReady to stay true across track transition", mc.playWhenReady)
-        assertEquals(Player.REPEAT_MODE_ALL, exo.repeatMode)
-        assertEquals(false, exo.pauseAtEndOfMediaItems)
-
-        // 5. AudioEffectsManager persists DSP settings across state updates
-        val fx = AudioEffectsManager.getInstance(app)
-        fx.setPreampGainDb(-3.5f)
-        fx.setBassToneDb(4.0f)
-        fx.setTrebleToneDb(2.5f)
-        assertEquals(-3.5f, fx.state.value.preampGainDb, 0.01f)
-        assertEquals(4.0f, fx.state.value.bassToneDb, 0.01f)
-        assertEquals(2.5f, fx.state.value.trebleToneDb, 0.01f)
-
-        ViewModelStore().apply {
-            val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
-                .apply { isAccessible = true }
-            putMethod.invoke(this, "reg_vm", vm)
-            clear()
-        }
-        svcController.destroy()
     }
 
     @Test
@@ -569,64 +578,67 @@ class SonoraPlaybackRegressionTest {
         shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
 
         val svcController = Robolectric.buildService(PlaybackService::class.java).create()
-        val service = svcController.get()
-        looper.idleFor(200, TimeUnit.MILLISECONDS)
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
 
-        shadowOf(app).setComponentNameAndServiceForBindService(
-            svcComponent,
-            service.onBind(Intent("androidx.media3.session.MediaSessionService")),
-        )
+            shadowOf(app).setComponentNameAndServiceForBindService(
+                svcComponent,
+                service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+            )
 
-        val vm = PlayerViewModel(app)
-        val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
-        val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
-        val waitDeadline = System.currentTimeMillis() + 3000L
-        while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
-            looper.idleFor(20, TimeUnit.MILLISECONDS)
-        }
-        looper.idleFor(150, TimeUnit.MILLISECONDS)
+            val vm = PlayerViewModel(app)
+            val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+            val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+            val waitDeadline = System.currentTimeMillis() + 3000L
+            while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
+                looper.idleFor(20, TimeUnit.MILLISECONDS)
+            }
+            looper.idleFor(150, TimeUnit.MILLISECONDS)
 
-        // Default is ALL -> ONE -> OFF -> ALL
-        while (vm.uiState.value.repeatMode != RepeatModeState.OFF) {
+            // Default is ALL -> ONE -> OFF -> ALL
+            while (vm.uiState.value.repeatMode != RepeatModeState.OFF) {
+                vm.onCycleRepeatMode()
+                looper.idleFor(80, TimeUnit.MILLISECONDS)
+            }
+            assertEquals(RepeatModeState.OFF, vm.uiState.value.repeatMode)
             vm.onCycleRepeatMode()
             looper.idleFor(80, TimeUnit.MILLISECONDS)
-        }
-        assertEquals(RepeatModeState.OFF, vm.uiState.value.repeatMode)
-        vm.onCycleRepeatMode()
-        looper.idleFor(80, TimeUnit.MILLISECONDS)
-        assertEquals(RepeatModeState.ALL, vm.uiState.value.repeatMode)
-        vm.onCycleRepeatMode()
-        looper.idleFor(80, TimeUnit.MILLISECONDS)
-        assertEquals(RepeatModeState.ONE, vm.uiState.value.repeatMode)
-        vm.onCycleRepeatMode()
-        looper.idleFor(80, TimeUnit.MILLISECONDS)
-        assertEquals(RepeatModeState.OFF, vm.uiState.value.repeatMode)
+            assertEquals(RepeatModeState.ALL, vm.uiState.value.repeatMode)
+            vm.onCycleRepeatMode()
+            looper.idleFor(80, TimeUnit.MILLISECONDS)
+            assertEquals(RepeatModeState.ONE, vm.uiState.value.repeatMode)
+            vm.onCycleRepeatMode()
+            looper.idleFor(80, TimeUnit.MILLISECONDS)
+            assertEquals(RepeatModeState.OFF, vm.uiState.value.repeatMode)
 
-        val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
-        val mc = mcField.get(vm) as MediaController
-        val shortWav = createWavFile("end_off.wav", durationMs = 400)
-        mc.setMediaItems(
-            listOf(MediaItem.Builder().setMediaId("9001").setUri(Uri.fromFile(shortWav)).build()),
-            0,
-            200L,
-        )
-        mc.prepare()
-        mc.play()
-        val endDeadline = System.currentTimeMillis() + 2500L
-        while (mc.playbackState != Player.STATE_ENDED && System.currentTimeMillis() < endDeadline) {
-            looper.idleFor(40, TimeUnit.MILLISECONDS)
-        }
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        assertEquals(Player.STATE_ENDED, mc.playbackState)
-        assertEquals("Expected REPEAT_MODE_OFF to stop cleanly with playWhenReady=false", false, mc.playWhenReady)
+            val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
+            val mc = mcField.get(vm) as MediaController
+            val shortWav = createWavFile("end_off.wav", durationMs = 400)
+            mc.setMediaItems(
+                listOf(MediaItem.Builder().setMediaId("9001").setUri(Uri.fromFile(shortWav)).build()),
+                0,
+                200L,
+            )
+            mc.prepare()
+            mc.play()
+            val endDeadline = System.currentTimeMillis() + 2500L
+            while (mc.playbackState != Player.STATE_ENDED && System.currentTimeMillis() < endDeadline) {
+                looper.idleFor(40, TimeUnit.MILLISECONDS)
+            }
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            assertEquals(Player.STATE_ENDED, mc.playbackState)
+            assertEquals("Expected REPEAT_MODE_OFF to stop cleanly with playWhenReady=false", false, mc.playWhenReady)
 
-        ViewModelStore().apply {
-            val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
-                .apply { isAccessible = true }
-            putMethod.invoke(this, "reg_vm_repeat", vm)
-            clear()
+            ViewModelStore().apply {
+                val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                    .apply { isAccessible = true }
+                putMethod.invoke(this, "reg_vm_repeat", vm)
+                clear()
+            }
+        } finally {
+            svcController.destroy()
         }
-        svcController.destroy()
     }
 
     @Test
@@ -648,42 +660,66 @@ class SonoraPlaybackRegressionTest {
         shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
 
         val svcController = Robolectric.buildService(PlaybackService::class.java).create()
-        val service = svcController.get()
-        looper.idleFor(200, TimeUnit.MILLISECONDS)
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
 
-        val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
-        val exo = exoField.get(service) as ExoPlayer
-        exo.repeatMode = Player.REPEAT_MODE_ALL
+            val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+            val exo = exoField.get(service) as ExoPlayer
+            val crossfadeJobField = PlaybackService::class.java.getDeclaredField("crossfadeMonitorJob")
+                .apply { isAccessible = true }
+            val transitions = mutableListOf<Pair<Int, Int>>()
+            exo.addListener(object : Player.Listener {
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                        transitions.add(exo.currentMediaItemIndex to reason)
+                    }
+                }
+            })
+            exo.repeatMode = Player.REPEAT_MODE_ALL
 
-        val wav1 = createWavFile("seq1.wav", durationMs = 450)
-        val wav2 = createWavFile("seq2.wav", durationMs = 4000)
-        val wav3 = createWavFile("seq3.wav", durationMs = 4000)
-        exo.setMediaItems(
-            listOf(
-                MediaItem.Builder().setMediaId("5001").setUri(Uri.fromFile(wav1)).build(),
-                MediaItem.Builder().setMediaId("5002").setUri(Uri.fromFile(wav2)).build(),
-                MediaItem.Builder().setMediaId("5003").setUri(Uri.fromFile(wav3)).build(),
-            ),
-            0,
-            200L,
-        )
-        exo.prepare()
-        exo.play()
+            val wav1 = createWavFile("seq1.wav", durationMs = 450)
+            val wav2 = createWavFile("seq2.wav", durationMs = 450)
+            val wav3 = createWavFile("seq3.wav", durationMs = 4000)
+            exo.setMediaItems(
+                listOf(
+                    MediaItem.Builder().setMediaId("5001").setUri(Uri.fromFile(wav1)).build(),
+                    MediaItem.Builder().setMediaId("5002").setUri(Uri.fromFile(wav2)).build(),
+                    MediaItem.Builder().setMediaId("5003").setUri(Uri.fromFile(wav3)).build(),
+                ),
+                0,
+                200L,
+            )
+            exo.prepare()
+            exo.play()
 
-        val advanceDeadline = System.currentTimeMillis() + 2500L
-        while (exo.currentMediaItemIndex == 0 && System.currentTimeMillis() < advanceDeadline) {
-            looper.idleFor(35, TimeUnit.MILLISECONDS)
+            val advanceDeadline = System.currentTimeMillis() + 3000L
+            while (transitions.size < 2 && System.currentTimeMillis() < advanceDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            assertNull("Expected zero crossfade monitor when crossfadeDurationSec == 0", crossfadeJobField.get(service))
+            assertTrue("Expected at least 2 natural transitions (0->1->2), got $transitions", transitions.size >= 2)
+            assertEquals(
+                "Expected strict 0 -> 1 -> 2 sequential advance without Song 1 -> Song 3 skip: $transitions",
+                listOf(1, 2),
+                transitions.take(2).map { it.first },
+            )
+            assertTrue(
+                "Expected natural AUTO transitions, got $transitions",
+                transitions.take(2).all { it.second == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO },
+            )
+            assertTrue(exo.playWhenReady)
+        } finally {
+            svcController.destroy()
         }
-        looper.idleFor(250, TimeUnit.MILLISECONDS)
-        assertEquals("Expected sequential advance from index 0 to index 1 (never skipping to 2)", 1, exo.currentMediaItemIndex)
-        assertTrue(exo.playWhenReady)
-
-        svcController.destroy()
     }
 
     @Test
     fun `audio focus loss ducks or smoothly fades out and fades back in on gain`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        runBlocking(Dispatchers.IO) {
+            AppDatabase.getInstance(app).clearAllTables()
+        }
         val looper = shadowOf(Looper.getMainLooper())
         val svcComponent = ComponentName(app, PlaybackService::class.java)
         val shadowPm = shadowOf(app.packageManager)
@@ -700,47 +736,50 @@ class SonoraPlaybackRegressionTest {
         shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
 
         val svcController = Robolectric.buildService(PlaybackService::class.java).create()
-        val service = svcController.get()
-        looper.idleFor(200, TimeUnit.MILLISECONDS)
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
 
-        val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
-        val exo = exoField.get(service) as ExoPlayer
+            val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+            val exo = exoField.get(service) as ExoPlayer
+            exo.repeatMode = Player.REPEAT_MODE_ALL
 
-        val wav = createWavFile("focus.wav", durationMs = 8000)
-        exo.setMediaItem(MediaItem.Builder().setMediaId("6001").setUri(Uri.fromFile(wav)).build())
-        exo.prepare()
-        exo.play()
-        val readyDeadline = System.currentTimeMillis() + 2000L
-        while (exo.playbackState != Player.STATE_READY && System.currentTimeMillis() < readyDeadline) {
-            looper.idleFor(25, TimeUnit.MILLISECONDS)
+            val wav = createWavFile("focus.wav", durationMs = 25_000)
+            exo.setMediaItem(MediaItem.Builder().setMediaId("6001").setUri(Uri.fromFile(wav)).build())
+            exo.prepare()
+            exo.play()
+            val readyDeadline = System.currentTimeMillis() + 2000L
+            while (exo.playbackState != Player.STATE_READY && System.currentTimeMillis() < readyDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            assertTrue(exo.isPlaying)
+
+            // 1. Ducking ramps volume to ~0.25 while keeping playback active
+            service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+            looper.idleFor(250, TimeUnit.MILLISECONDS)
+            assertTrue("Expected ducked volume <= 0.30, got ${exo.volume}", exo.volume <= 0.30f)
+            assertTrue(exo.playWhenReady)
+
+            // Gain restores full volume
+            service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+            looper.idleFor(250, TimeUnit.MILLISECONDS)
+            assertTrue("Expected restored volume >= 0.95, got ${exo.volume}", exo.volume >= 0.95f)
+
+            // 2. Transient focus loss fades volume down and pauses while remembering playback state
+            service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            looper.idleFor(450, TimeUnit.MILLISECONDS)
+            assertFalse("Expected player paused after focus loss fade-out", exo.playWhenReady)
+            assertEquals(0f, exo.volume, 0.05f)
+
+            // 3. Regaining focus resumes playback and fades volume cleanly back up
+            service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            assertTrue("Expected playback to resume on AUDIOFOCUS_GAIN", exo.playWhenReady)
+            looper.idleFor(450, TimeUnit.MILLISECONDS)
+            assertTrue("Expected volume to fade back near 1.0, got ${exo.volume}", exo.volume >= 0.90f)
+        } finally {
+            svcController.destroy()
         }
-        assertTrue(exo.isPlaying)
-
-        // 1. Ducking ramps volume to ~0.25 while keeping playback active
-        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
-        looper.idleFor(250, TimeUnit.MILLISECONDS)
-        assertTrue("Expected ducked volume <= 0.30, got ${exo.volume}", exo.volume <= 0.30f)
-        assertTrue(exo.playWhenReady)
-
-        // Gain restores full volume
-        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
-        looper.idleFor(250, TimeUnit.MILLISECONDS)
-        assertTrue("Expected restored volume >= 0.95, got ${exo.volume}", exo.volume >= 0.95f)
-
-        // 2. Transient focus loss fades volume down and pauses while remembering playback state
-        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
-        looper.idleFor(450, TimeUnit.MILLISECONDS)
-        assertFalse("Expected player paused after focus loss fade-out", exo.playWhenReady)
-        assertEquals(0f, exo.volume, 0.05f)
-
-        // 3. Regaining focus resumes playback and fades volume cleanly back up
-        service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
-        looper.idleFor(100, TimeUnit.MILLISECONDS)
-        assertTrue("Expected playback to resume on AUDIOFOCUS_GAIN", exo.playWhenReady)
-        looper.idleFor(450, TimeUnit.MILLISECONDS)
-        assertTrue("Expected volume to fade back near 1.0, got ${exo.volume}", exo.volume >= 0.90f)
-
-        svcController.destroy()
     }
 
     @Test
@@ -799,5 +838,182 @@ class SonoraPlaybackRegressionTest {
         val loaded = LyricsLoader.loadLyrics(app, track)
         assertTrue(loaded != null && loaded.isSynced && loaded.lines.size == 2)
         assertEquals("First synced line", loaded?.lines?.first()?.text)
+    }
+
+    @Test
+    fun `freeverbAudioProcessor isEnded waits for pending output and flushes without dropping gapless frames`() {
+        val reverb = FreeverbAudioProcessor { FreeverbParams(wetMix = 0.5f) }
+        val fmt = AudioFormat(44_100, 2, C.ENCODING_PCM_16BIT)
+        assertEquals(fmt, reverb.configure(fmt))
+        reverb.flush()
+
+        val frames = 256
+        val byteCount = frames * 4
+        val track1Buf = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+        for (i in 0 until frames) {
+            track1Buf.putShort(6000)
+            track1Buf.putShort(6000)
+        }
+        track1Buf.flip()
+
+        reverb.queueInput(track1Buf)
+        reverb.queueEndOfStream()
+        assertFalse("isEnded must remain false while output buffer still has pending samples", reverb.isEnded)
+
+        val drained = reverb.output
+        assertEquals(byteCount, drained.remaining())
+        drained.position(drained.limit())
+        assertTrue("isEnded must become true after queueEndOfStream and draining output", reverb.isEnded)
+
+        // Gapless flush for incoming track must reset isEnded and preserve 100% of first frame bytes
+        reverb.flush()
+        assertFalse("isEnded must reset to false after flush()", reverb.isEnded)
+
+        val track2Buf = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+        for (i in 0 until frames) {
+            track2Buf.putShort(9000)
+            track2Buf.putShort((-9000).toShort())
+        }
+        track2Buf.flip()
+        reverb.queueInput(track2Buf)
+
+        val track2Out = reverb.output
+        assertEquals("Expected zero dropped bytes on first buffer of incoming gapless track", byteCount, track2Out.remaining())
+    }
+
+    @Test
+    fun `viewModel connected to PlaybackService advances 3 tracks sequentially without Song1 to Song3 jump`() {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            runBlocking(Dispatchers.IO) {
+                AppDatabase.getInstance(app).clearAllTables()
+            }
+            val looper = shadowOf(Looper.getMainLooper())
+            val svcComponent = ComponentName(app, PlaybackService::class.java)
+            val shadowPm = shadowOf(app.packageManager)
+            val serviceInfo = ServiceInfo().apply {
+                packageName = app.packageName
+                name = PlaybackService::class.java.name
+                exported = true
+            }
+            val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+            shadowPm.addResolveInfoForIntent(
+                Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+                resolveInfo,
+            )
+            shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+            val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+            try {
+                val service = svcController.get()
+                looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+                shadowOf(app).setComponentNameAndServiceForBindService(
+                    svcComponent,
+                    service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+                )
+
+                val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+                val exo = exoField.get(service) as ExoPlayer
+                val observedIndices = mutableListOf<Int>()
+                exo.addListener(object : Player.Listener {
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                            observedIndices.add(exo.currentMediaItemIndex)
+                        }
+                    }
+                })
+
+                val vm = PlayerViewModel(app)
+                val observedVmTrackIds = mutableListOf<Long>()
+                val collectScope = CoroutineScope(Dispatchers.Main.immediate + Job())
+                val collectJob = collectScope.launch {
+                    vm.uiState
+                        .mapNotNull { it.currentTrack?.id }
+                        .distinctUntilChanged()
+                        .collect { observedVmTrackIds.add(it) }
+                }
+
+                val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+                val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+                val waitDeadline = System.currentTimeMillis() + 3000L
+                while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
+                    looper.idleFor(20, TimeUnit.MILLISECONDS)
+                }
+                looper.idleFor(150, TimeUnit.MILLISECONDS)
+
+                val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
+                val mc = mcField.get(vm) as? MediaController
+                val mcTransitions = mutableListOf<Int>()
+                mc?.addListener(object : Player.Listener {
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+                            mcTransitions.add(mc.currentMediaItemIndex)
+                        }
+                    }
+                })
+
+                val wav1 = createWavFile("vm_seq1.wav", durationMs = 450)
+                val wav2 = createWavFile("vm_seq2.wav", durationMs = 450)
+                val wav3 = createWavFile("vm_seq3.wav", durationMs = 20_000)
+
+                fun buildTrack(id: Long, file: File, durMs: Long) = AudioTrack(
+                    id = id,
+                    title = "Track $id",
+                    artist = "Artist",
+                    album = "Album",
+                    albumId = id,
+                    durationMs = durMs,
+                    contentUri = Uri.fromFile(file),
+                    artworkUri = Uri.EMPTY,
+                    folderPath = file.parent.orEmpty(),
+                    folderName = "temp",
+                    fileName = file.name,
+                    dateAddedSec = 100L,
+                )
+
+                val tracks = listOf(
+                    buildTrack(8001L, wav1, 450L),
+                    buildTrack(8002L, wav2, 450L),
+                    buildTrack(8003L, wav3, 20_000L),
+                )
+
+                exo.repeatMode = Player.REPEAT_MODE_ALL
+                vm.onPlayTrack(tracks[0], tracks)
+                looper.idleFor(100, TimeUnit.MILLISECONDS)
+                assertTrue("Expected ViewModel to start on track 8001L, got $observedVmTrackIds", observedVmTrackIds.contains(8001L))
+
+                val advanceDeadline = System.currentTimeMillis() + 3000L
+                while ((observedIndices.size < 2 || vm.uiState.value.currentTrack?.id != 8003L) &&
+                    System.currentTimeMillis() < advanceDeadline
+                ) {
+                    looper.idleFor(25, TimeUnit.MILLISECONDS)
+                }
+                looper.idleFor(50, TimeUnit.MILLISECONDS)
+                collectJob.cancel()
+
+                assertTrue(
+                    "Expected at least 2 auto transitions, got exo=$observedIndices mc=$mcTransitions vm=$observedVmTrackIds mcNull=${mc == null}",
+                    observedIndices.size >= 2,
+                )
+                assertEquals(
+                    "Expected Song 1 -> Song 2 -> Song 3 without skipping Song 2: exo=$observedIndices mc=$mcTransitions",
+                    listOf(1, 2),
+                    observedIndices.take(2),
+                )
+                assertEquals(
+                    "Expected ViewModel currentTrack to reach 8003L after advancing through 8001->8002->8003 (mc=$mcTransitions, vm=$observedVmTrackIds)",
+                    8003L,
+                    vm.uiState.value.currentTrack?.id,
+                )
+
+                ViewModelStore().apply {
+                    val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                        .apply { isAccessible = true }
+                    putMethod.invoke(this, "reg_vm_seq", vm)
+                    clear()
+                }
+            } finally {
+                svcController.destroy()
+            }
     }
 }
