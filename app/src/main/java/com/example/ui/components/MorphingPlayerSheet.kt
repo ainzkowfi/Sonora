@@ -1,6 +1,10 @@
 package com.example.ui.components
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -87,6 +91,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
@@ -142,10 +147,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp as lerpFloat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
 import com.example.playback.AudioSpec
+import com.example.playback.PostMixVisualizerEngine
 import com.example.playback.SleepTimerOption
 import com.example.ui.state.AppTab
 import com.example.ui.state.LibrarySubTab
@@ -364,59 +374,92 @@ fun MorphingPlayerSheet(
         // so 120Hz frame ticks never cancel pointerInput gestures on repeat/shuffle/utility buttons).
         val currentPositionProvider by rememberUpdatedState(positionProvider)
         val effectiveDurationMs = state.durationMs.takeIf { it > 0L } ?: activeTrack.durationMs.coerceAtLeast(1L)
-        val currentDurationForRewind by rememberUpdatedState(effectiveDurationMs)
+        val currentDurationForProgress by rememberUpdatedState(effectiveDurationMs)
         val isScrubberDraggingState = remember { mutableStateOf(false) }
         val scrubberDragFractionState = remember { mutableFloatStateOf(0f) }
         val framePosMsState = remember { mutableLongStateOf(positionProvider()) }
-        val rewindAnimatable = remember { Animatable(0f) }
-        val rewindFractionState: State<Float> = rewindAnimatable.asState()
-        val isRewindingTrackState = remember { mutableStateOf(false) }
-        val lastRenderedFractionState = remember { mutableFloatStateOf(0f) }
+        val displayedFraction = remember { Animatable(0f) }
+        val morphJobState = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+        fun launchFractionMorph(targetFrac: Float) {
+            val clamped = targetFrac.coerceIn(0f, 1f)
+            morphJobState.value?.cancel()
+            morphJobState.value = scope.launch {
+                displayedFraction.animateTo(
+                    targetValue = clamped,
+                    animationSpec = spring(
+                        dampingRatio = 0.85f,
+                        stiffness = 210f,
+                    ),
+                )
+            }
+        }
 
         LaunchedEffect(activeTrack.id) {
             isScrubberDraggingState.value = false
             scrubberDragFractionState.floatValue = 0f
             val initialPos = currentPositionProvider()
             framePosMsState.longValue = initialPos
-            val prevFrac = lastRenderedFractionState.floatValue.coerceIn(0f, 1f)
-            val targetFrac = (initialPos.toFloat() / currentDurationForRewind.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-            if (prevFrac > 0.005f && abs(prevFrac - targetFrac) > 0.01f) {
-                isRewindingTrackState.value = true
-                try {
-                    rewindAnimatable.snapTo(prevFrac)
-                    rewindAnimatable.animateTo(
-                        targetValue = targetFrac,
-                        animationSpec = spring(
-                            dampingRatio = 0.85f,
-                            stiffness = 200f,
-                        ),
-                    )
-                    val settledFrac = (currentPositionProvider().toFloat() /
-                        currentDurationForRewind.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                    lastRenderedFractionState.floatValue = settledFrac
-                } finally {
-                    isRewindingTrackState.value = false
-                }
+            val dur = currentDurationForProgress.coerceAtLeast(1L).toFloat()
+            val targetFrac = (initialPos.toFloat() / dur).coerceIn(0f, 1f)
+            val startFrac = displayedFraction.value.coerceIn(0f, 1f)
+            if (abs(startFrac - targetFrac) > 0.01f) {
+                launchFractionMorph(targetFrac)
             } else {
-                isRewindingTrackState.value = false
-                lastRenderedFractionState.floatValue = targetFrac
+                morphJobState.value?.cancel()
+                displayedFraction.snapTo(targetFrac)
             }
         }
 
         LaunchedEffect(state.isPlaying, effectiveDurationMs, activeTrack.id) {
+            val safeDur = effectiveDurationMs.coerceAtLeast(1L).toFloat()
             if (!isScrubberDraggingState.value) {
-                framePosMsState.longValue = currentPositionProvider()
+                val initialPos = currentPositionProvider()
+                framePosMsState.longValue = initialPos
+                val initialFrac = (initialPos.toFloat() / safeDur).coerceIn(0f, 1f)
+                if (morphJobState.value?.isActive != true && abs(displayedFraction.value - initialFrac) > 0.045f) {
+                    launchFractionMorph(initialFrac)
+                } else if (morphJobState.value?.isActive != true) {
+                    displayedFraction.snapTo(initialFrac)
+                }
             }
+            var prevPolledFrac = (framePosMsState.longValue.toFloat() / safeDur).coerceIn(0f, 1f)
             while (isActive) {
                 if (state.isPlaying) {
-                    withFrameNanos {
-                        if (!isScrubberDraggingState.value) {
-                            framePosMsState.longValue = currentPositionProvider()
+                    val liveFrac = withFrameNanos {
+                        if (isScrubberDraggingState.value) {
+                            null
+                        } else {
+                            val livePos = currentPositionProvider()
+                            framePosMsState.longValue = livePos
+                            (livePos.toFloat() / safeDur).coerceIn(0f, 1f)
+                        }
+                    }
+                    if (liveFrac != null && !isScrubberDraggingState.value) {
+                        val deltaFromPrev = abs(liveFrac - prevPolledFrac)
+                        prevPolledFrac = liveFrac
+                        if (morphJobState.value?.isActive != true) {
+                            if (deltaFromPrev > 0.045f) {
+                                launchFractionMorph(liveFrac)
+                            } else {
+                                displayedFraction.snapTo(liveFrac)
+                            }
                         }
                     }
                 } else {
                     if (!isScrubberDraggingState.value) {
-                        framePosMsState.longValue = currentPositionProvider()
+                        val pausedPos = currentPositionProvider()
+                        framePosMsState.longValue = pausedPos
+                        val pausedFrac = (pausedPos.toFloat() / safeDur).coerceIn(0f, 1f)
+                        val deltaFromPrev = abs(pausedFrac - prevPolledFrac)
+                        prevPolledFrac = pausedFrac
+                        if (morphJobState.value?.isActive != true) {
+                            if (deltaFromPrev > 0.045f) {
+                                launchFractionMorph(pausedFrac)
+                            } else {
+                                displayedFraction.snapTo(pausedFrac)
+                            }
+                        }
                     }
                     delay(250L)
                 }
@@ -556,18 +599,10 @@ fun MorphingPlayerSheet(
                         val halfStroke = strokePx / 2f
                         val lineCenterY = size.height - halfStroke
                         val glowHeightPx = (size.height - strokePx).coerceAtLeast(0f)
-                        val clampedProgress = when {
-                            isScrubberDraggingState.value -> {
-                                scrubberDragFractionState.floatValue.coerceIn(0f, 1f)
-                                    .also { lastRenderedFractionState.floatValue = it }
-                            }
-                            isRewindingTrackState.value -> {
-                                rewindFractionState.value.coerceIn(0f, 1f)
-                            }
-                            else -> {
-                                (framePosMsState.longValue.toFloat() / effectiveDurationMs.toFloat()).coerceIn(0f, 1f)
-                                    .also { lastRenderedFractionState.floatValue = it }
-                            }
+                        val clampedProgress = if (isScrubberDraggingState.value) {
+                            scrubberDragFractionState.floatValue.coerceIn(0f, 1f)
+                        } else {
+                            displayedFraction.value.coerceIn(0f, 1f)
                         }
                         val usableWidth = (size.width - strokePx).coerceAtLeast(0f)
                         val endX = halfStroke + usableWidth * clampedProgress
@@ -579,27 +614,29 @@ fun MorphingPlayerSheet(
                             strokeWidth = strokePx,
                             cap = StrokeCap.Round,
                         )
-                        if (glowHeightPx > 0.5f && clampedProgress > 0.002f) {
-                            drawRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        ThemeTokens.CrimsonAccent.copy(alpha = 0.35f),
+                        if (clampedProgress > 0.002f) {
+                            if (glowHeightPx > 0.5f) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            ThemeTokens.CrimsonAccent.copy(alpha = 0.35f),
+                                        ),
+                                        startY = 0f,
+                                        endY = lineCenterY - halfStroke,
                                     ),
-                                    startY = 0f,
-                                    endY = lineCenterY - halfStroke,
-                                ),
-                                topLeft = Offset(0f, 0f),
-                                size = Size((endX + halfStroke).coerceIn(0f, size.width), glowHeightPx),
+                                    topLeft = Offset(0f, 0f),
+                                    size = Size((endX + halfStroke).coerceIn(0f, size.width), glowHeightPx),
+                                )
+                            }
+                            drawLine(
+                                color = ThemeTokens.CrimsonAccent,
+                                start = Offset(halfStroke, lineCenterY),
+                                end = Offset(endX, lineCenterY),
+                                strokeWidth = strokePx,
+                                cap = StrokeCap.Round,
                             )
                         }
-                        drawLine(
-                            color = ThemeTokens.CrimsonAccent,
-                            start = Offset(halfStroke, lineCenterY),
-                            end = Offset(endX, lineCenterY),
-                            strokeWidth = strokePx,
-                            cap = StrokeCap.Round,
-                        )
                     }
                 }
             }
@@ -724,7 +761,13 @@ fun MorphingPlayerSheet(
                             isLoading = state.isLoadingLyrics,
                             isPlaying = state.isPlaying,
                             positionProvider = { activeDragPosMs ?: currentPositionProvider() },
-                            onSeekToLine = { ts -> callbacks.onSeekTo(ts) },
+                            onSeekToLine = { ts ->
+                                val safeDur = effectiveDurationMs.coerceAtLeast(1L).toFloat()
+                                val targetFrac = (ts.toFloat() / safeDur).coerceIn(0f, 1f)
+                                framePosMsState.longValue = ts
+                                launchFractionMorph(targetFrac)
+                                callbacks.onSeekTo(ts)
+                            },
                             dragPositionMs = activeDragPosMs,
                             track = activeTrack,
                             lyricOffsetMs = state.activeLyricOffsetMs,
@@ -784,9 +827,9 @@ fun MorphingPlayerSheet(
                             framePosMsState = framePosMsState,
                             isDraggingState = isScrubberDraggingState,
                             dragFractionState = scrubberDragFractionState,
-                            isRewindingState = isRewindingTrackState,
-                            rewindFractionState = rewindFractionState,
-                            lastRenderedFractionState = lastRenderedFractionState,
+                            displayedFraction = displayedFraction,
+                            onCancelMorph = { morphJobState.value?.cancel() },
+                            onMorphToFraction = ::launchFractionMorph,
                             onSeekTo = callbacks::onSeekTo,
                         )
 
@@ -921,8 +964,12 @@ fun MorphingPlayerSheet(
                                     } else {
                                         Icons.Rounded.Repeat
                                     },
-                                    contentDescription = "Repeat mode",
-                                    tint = if (repeatActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.8f),
+                                    contentDescription = when (state.repeatMode) {
+                                        RepeatModeState.OFF -> "Repeat off"
+                                        RepeatModeState.ALL -> "Repeat all"
+                                        RepeatModeState.ONE -> "Repeat one"
+                                    },
+                                    tint = if (repeatActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextSecondary,
                                     modifier = Modifier.size(23.dp),
                                 )
                             }
@@ -1041,6 +1088,64 @@ fun MorphingPlayerSheet(
                 state.isPlaying &&
                 !visualizerUserHidden &&
                 isHeroDoubleTapEnabled
+
+            val visualizerContext = LocalContext.current
+            val visualizerLifecycleOwner = LocalLifecycleOwner.current
+            var hasRecordAudioPermission by remember {
+                mutableStateOf(
+                    ContextCompat.checkSelfPermission(
+                        visualizerContext,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                )
+            }
+            var hasPromptedRecordAudio by remember { mutableStateOf(false) }
+            val recordAudioLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                hasRecordAudioPermission = granted
+            }
+
+            DisposableEffect(visualizerLifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        hasRecordAudioPermission = ContextCompat.checkSelfPermission(
+                            visualizerContext,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                    }
+                }
+                visualizerLifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { visualizerLifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            LaunchedEffect(showCoverVisualizer, hasRecordAudioPermission) {
+                if (showCoverVisualizer && !hasRecordAudioPermission && !hasPromptedRecordAudio) {
+                    hasPromptedRecordAudio = true
+                    if (visualizerContext is android.app.Activity) {
+                        runCatching { recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                    }
+                }
+            }
+
+            DisposableEffect(
+                showCoverVisualizer,
+                hasRecordAudioPermission,
+                state.eqState.audioSessionId,
+            ) {
+                PostMixVisualizerEngine.updateBinding(
+                    context = visualizerContext,
+                    audioSessionId = state.eqState.audioSessionId,
+                    active = showCoverVisualizer && hasRecordAudioPermission,
+                )
+                onDispose {
+                    PostMixVisualizerEngine.updateBinding(
+                        context = visualizerContext,
+                        audioSessionId = 0,
+                        active = false,
+                    )
+                }
+            }
 
             val visualizerOverlayAlpha by animateFloatAsState(
                 targetValue = if (showCoverVisualizer) 1f else 0f,
@@ -1626,15 +1731,18 @@ private fun FrameSyncedScrubber(
     framePosMsState: MutableLongState,
     isDraggingState: MutableState<Boolean>,
     dragFractionState: MutableFloatState,
-    isRewindingState: MutableState<Boolean>,
-    rewindFractionState: State<Float>,
-    lastRenderedFractionState: MutableFloatState,
+    displayedFraction: Animatable<Float, *>,
+    onCancelMorph: () -> Unit,
+    onMorphToFraction: (Float) -> Unit,
     onSeekTo: (Long) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     var trackWidthPx by remember { mutableFloatStateOf(1f) }
     val currentDurationMs by rememberUpdatedState(durationMs.coerceAtLeast(1L))
     val currentOnSeekTo by rememberUpdatedState(onSeekTo)
+    val currentOnCancelMorph by rememberUpdatedState(onCancelMorph)
+    val currentOnMorphToFraction by rememberUpdatedState(onMorphToFraction)
     val isDragging = isDraggingState.value
 
     val barHeight by animateDpAsState(
@@ -1662,7 +1770,7 @@ private fun FrameSyncedScrubber(
                     val semFrac = if (isDraggingState.value) {
                         dragFractionState.floatValue.coerceIn(0f, 1f)
                     } else {
-                        (semPos.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                        displayedFraction.value.coerceIn(0f, 1f)
                     }
                     progressBarRangeInfo = ProgressBarRangeInfo(
                         current = semFrac,
@@ -1672,10 +1780,9 @@ private fun FrameSyncedScrubber(
                     setProgress { targetFrac ->
                         val clamped = targetFrac.coerceIn(0f, 1f)
                         val targetMs = (clamped * currentDurationMs.coerceAtLeast(1L)).roundToLong()
-                        isRewindingState.value = false
                         framePosMsState.longValue = targetMs
                         dragFractionState.floatValue = clamped
-                        lastRenderedFractionState.floatValue = clamped
+                        currentOnMorphToFraction(clamped)
                         currentOnSeekTo(targetMs)
                         true
                     }
@@ -1690,11 +1797,11 @@ private fun FrameSyncedScrubber(
                         val dragStart = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
                             didCrossDragSlop = true
                             change.consume()
-                            isRewindingState.value = false
+                            currentOnCancelMorph()
                             dragFraction = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
                             dragFractionState.floatValue = dragFraction
-                            lastRenderedFractionState.floatValue = dragFraction
                             isDraggingState.value = true
+                            scope.launch { displayedFraction.snapTo(dragFraction) }
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
 
@@ -1703,13 +1810,12 @@ private fun FrameSyncedScrubber(
                                 change.consume()
                                 dragFraction = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
                                 dragFractionState.floatValue = dragFraction
-                                lastRenderedFractionState.floatValue = dragFraction
+                                scope.launch { displayedFraction.snapTo(dragFraction) }
                             }
                             val targetMs = (dragFraction * currentDurationMs.coerceAtLeast(1L)).roundToLong()
-                            isRewindingState.value = false
                             framePosMsState.longValue = targetMs
                             dragFractionState.floatValue = dragFraction
-                            lastRenderedFractionState.floatValue = dragFraction
+                            scope.launch { displayedFraction.snapTo(dragFraction) }
                             isDraggingState.value = false
                             currentOnSeekTo(targetMs)
                         } else if (!didCrossDragSlop) {
@@ -1719,10 +1825,9 @@ private fun FrameSyncedScrubber(
                                 val targetMs = (tapFraction * currentDurationMs.coerceAtLeast(1L)).roundToLong()
                                 upChange.consume()
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                isRewindingState.value = false
                                 framePosMsState.longValue = targetMs
                                 dragFractionState.floatValue = tapFraction
-                                lastRenderedFractionState.floatValue = tapFraction
+                                currentOnMorphToFraction(tapFraction)
                                 currentOnSeekTo(targetMs)
                             }
                         }
@@ -1735,19 +1840,10 @@ private fun FrameSyncedScrubber(
                     .fillMaxWidth()
                     .height(barHeight),
             ) {
-                val safeDur = durationMs.coerceAtLeast(1L)
-                val progress = when {
-                    isDraggingState.value -> {
-                        dragFractionState.floatValue.coerceIn(0f, 1f)
-                            .also { lastRenderedFractionState.floatValue = it }
-                    }
-                    isRewindingState.value -> {
-                        rewindFractionState.value.coerceIn(0f, 1f)
-                    }
-                    else -> {
-                        (framePosMsState.longValue.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
-                            .also { lastRenderedFractionState.floatValue = it }
-                    }
+                val progress = if (isDraggingState.value) {
+                    dragFractionState.floatValue.coerceIn(0f, 1f)
+                } else {
+                    displayedFraction.value.coerceIn(0f, 1f)
                 }
                 val strokePx = size.height
                 val halfStroke = strokePx / 2f
@@ -1762,13 +1858,15 @@ private fun FrameSyncedScrubber(
                     strokeWidth = strokePx,
                     cap = StrokeCap.Round,
                 )
-                drawLine(
-                    color = Color.White,
-                    start = Offset(halfStroke, centerY),
-                    end = Offset(endX, centerY),
-                    strokeWidth = strokePx,
-                    cap = StrokeCap.Round,
-                )
+                if (progress > 0.002f) {
+                    drawLine(
+                        color = Color.White,
+                        start = Offset(halfStroke, centerY),
+                        end = Offset(endX, centerY),
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round,
+                    )
+                }
             }
         }
 

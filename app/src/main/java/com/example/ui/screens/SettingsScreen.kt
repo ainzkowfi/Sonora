@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -93,6 +95,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -319,16 +322,25 @@ fun SettingsScreen(
                         onDownloadUpdate = { release ->
                             scope.launch {
                                 isDownloadingUpdate = true
-                                downloadProgress = 0f
-                                val dlResult = AppUpdater.downloadApk(
+                                downloadProgress = 0.01f
+                                updateStatusText = "Downloading v${release.versionName}..."
+                                val dlResult = AppUpdater.downloadAndInstallApk(
                                     context = context,
-                                    downloadUrl = release.downloadUrl,
+                                    apkUrl = release.downloadUrl,
+                                    expectedSizeBytes = release.apkSizeBytes,
                                     onProgress = { p -> downloadProgress = p },
                                 )
                                 isDownloadingUpdate = false
                                 dlResult.onSuccess { file ->
                                     downloadedApkFile = file
                                     updateStatusText = "Ready to install v${release.versionName}"
+                                    if (!AppUpdater.canRequestPackageInstalls(context)) {
+                                        unknownSourcesLauncher.launch(AppUpdater.createUnknownSourcesIntent(context))
+                                    } else {
+                                        AppUpdater.installApk(context, file).onFailure { err ->
+                                            updateStatusText = err.message ?: "Unable to launch installer."
+                                        }
+                                    }
                                 }.onFailure { err ->
                                     updateStatusText = err.message ?: "APK download failed."
                                 }
@@ -609,14 +621,17 @@ private fun AudioPlaybackSettingsPage(
                     .clip(RoundedCornerShape(18.dp))
                     .background(ThemeTokens.ElevatedSurface),
             ) {
+                val directBypassActive = state.eqState.directBypassEnabled
+                val crossfadeActive = crossfadeSliderSec.roundToInt() > 0
+
                 SettingsToggleRow(
                     icon = Icons.Rounded.LinearScale,
                     iconActive = state.gaplessPlaybackEnabled,
                     title = "Gapless Playback",
-                    subtitle = if (state.gaplessPlaybackEnabled) {
-                        "Seamless zero-gap transitions across album tracks"
-                    } else {
-                        "Standard decoder handoff between tracks"
+                    subtitle = when {
+                        crossfadeActive -> "Blended by ${crossfadeSliderSec.roundToInt()}s Crossfade"
+                        state.gaplessPlaybackEnabled -> "Zero-gap PCM handoff between consecutive tracks"
+                        else -> "Standard decoder handoff between tracks"
                     },
                     checked = state.gaplessPlaybackEnabled,
                     onCheckedChange = callbacks::setGaplessPlaybackEnabled,
@@ -627,12 +642,13 @@ private fun AudioPlaybackSettingsPage(
 
                 SettingsToggleRow(
                     icon = Icons.Rounded.SkipNext,
-                    iconActive = state.skipSilenceEnabled,
+                    iconActive = state.skipSilenceEnabled && !directBypassActive && !crossfadeActive,
                     title = "Skip Track Silence (Start & End)",
-                    subtitle = if (state.skipSilenceEnabled) {
-                        "Automatically trims leading and trailing dead air (< -55 dBFS)"
-                    } else {
-                        "Play tracks with original leading and trailing silence"
+                    subtitle = when {
+                        !state.skipSilenceEnabled -> "Play tracks with original leading and trailing silence"
+                        directBypassActive -> "Paused while Direct / Bit-Perfect Bypass is enabled"
+                        crossfadeActive -> "Paused while Crossfade is active"
+                        else -> "Media3 silence compression + 8s start / 4.5s end trim (< -55 dBFS)"
                     },
                     checked = state.skipSilenceEnabled,
                     onCheckedChange = callbacks::setSkipSilenceEnabled,
@@ -805,6 +821,21 @@ private fun AudioPlaybackSettingsPage(
         }
 
         item(key = "visualizer_card") {
+            val visContext = LocalContext.current
+            var hasRecordPermission by remember {
+                mutableStateOf(
+                    ContextCompat.checkSelfPermission(
+                        visContext,
+                        Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                )
+            }
+            val recordPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                hasRecordPermission = granted
+            }
+
             Spacer(modifier = Modifier.height(14.dp))
             Column(
                 modifier = Modifier
@@ -817,13 +848,18 @@ private fun AudioPlaybackSettingsPage(
                     icon = Icons.Rounded.GraphicEq,
                     iconActive = state.coverVisualizerEnabled,
                     title = "Cover Art Audio Visualizer",
-                    subtitle = if (state.coverVisualizerEnabled) {
-                        "Dims cover art after 3.5s & overlays ${state.visualizerStyle.label}"
-                    } else {
-                        "Disabled • Cover art stays at full brightness"
+                    subtitle = when {
+                        !state.coverVisualizerEnabled -> "Disabled • Cover art stays at full brightness"
+                        hasRecordPermission -> "Zero-latency speaker visualizer • ${state.visualizerStyle.label}"
+                        else -> "PCM spectrum mode • ${state.visualizerStyle.label}"
                     },
                     checked = state.coverVisualizerEnabled,
-                    onCheckedChange = callbacks::setCoverVisualizerEnabled,
+                    onCheckedChange = { enabled ->
+                        callbacks.setCoverVisualizerEnabled(enabled)
+                        if (enabled && !hasRecordPermission && visContext is android.app.Activity) {
+                            runCatching { recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                        }
+                    },
                     testTag = "settings_cover_visualizer_switch",
                 )
 

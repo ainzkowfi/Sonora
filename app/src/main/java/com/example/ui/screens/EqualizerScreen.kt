@@ -9,8 +9,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -235,13 +238,17 @@ fun EqualizerScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Equalizer",
+                            text = "10-Band Equalizer",
                             color = ThemeTokens.TextPrimary,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = if (eq.isEnabled) "Active with auto headroom compensation" else "Flat response",
+                            text = if (eq.isEnabled) {
+                                "31Hz–16kHz • Auto headroom compensation"
+                            } else {
+                                "31Hz–16kHz • Flat response"
+                            },
                             color = ThemeTokens.TextSecondary,
                             fontSize = 12.sp,
                         )
@@ -277,9 +284,18 @@ fun EqualizerScreen(
 
                 if (eq.presets.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
+                    val presetListState = rememberLazyListState()
+                    androidx.compose.runtime.LaunchedEffect(eq.selectedPresetIndex) {
+                        val idx = eq.selectedPresetIndex ?: return@LaunchedEffect
+                        if (idx in eq.presets.indices) {
+                            presetListState.animateScrollToItem(idx)
+                        }
+                    }
                     LazyRow(
+                        state = presetListState,
                         contentPadding = PaddingValues(vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.testTag("eq_presets_row"),
                     ) {
                         itemsIndexed(eq.presets) { index, name ->
                             val isSelected = eq.selectedPresetIndex == index
@@ -291,7 +307,8 @@ fun EqualizerScreen(
                                         else ThemeTokens.ElevatedSurfaceSecondary
                                     )
                                     .tactilePress(enabled = dspInteractive) { callbacks.onApplyEqPreset(index) }
-                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                    .padding(horizontal = 13.dp, vertical = 7.dp)
+                                    .testTag("eq_preset_chip_$index"),
                             ) {
                                 Text(
                                     text = name,
@@ -308,28 +325,42 @@ fun EqualizerScreen(
 
                 if (eq.bands.isEmpty()) {
                     Text(
-                        text = "Play any track to initialize the hardware equalizer bands.",
+                        text = "Loading 10-band equalizer...",
                         color = ThemeTokens.TextSecondary,
                         fontSize = 14.sp,
                         modifier = Modifier.padding(vertical = 20.dp),
                     )
                 } else {
-                    Row(
+                    BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(205.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .height(210.dp),
                     ) {
-                        eq.bands.forEach { band ->
-                            VerticalEqFader(
-                                band = band,
-                                minMb = eq.minBandLevelMb,
-                                maxMb = eq.maxBandLevelMb,
-                                enabled = dspInteractive && eq.isEnabled,
-                                onLevelChanged = { level -> callbacks.onSetEqBandLevel(band.index, level) },
-                                modifier = Modifier.weight(1f),
-                            )
+                        val minPerBandWidth = 52.dp
+                        val totalNeeded = minPerBandWidth * eq.bands.size
+                        val useEvenFill = maxWidth >= totalNeeded
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(210.dp)
+                                .then(
+                                    if (!useEvenFill) Modifier.horizontalScroll(rememberScrollState())
+                                    else Modifier
+                                ),
+                            horizontalArrangement = if (useEvenFill) Arrangement.SpaceEvenly else Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            eq.bands.forEach { band ->
+                                VerticalEqFader(
+                                    band = band,
+                                    minMb = eq.minBandLevelMb,
+                                    maxMb = eq.maxBandLevelMb,
+                                    enabled = dspInteractive && eq.isEnabled,
+                                    onLevelChanged = { level -> callbacks.onSetEqBandLevel(band.index, level) },
+                                    modifier = (if (useEvenFill) Modifier.weight(1f) else Modifier.width(minPerBandWidth))
+                                        .testTag("eq_band_fader_${band.index}"),
+                                )
+                            }
                         }
                     }
                 }

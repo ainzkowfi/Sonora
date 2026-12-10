@@ -20,6 +20,13 @@ data class ReleaseInfo(
     val tagName: String,
     val downloadUrl: String,
     val releaseNotes: String,
+    val apkSizeBytes: Long = 0L,
+)
+
+private data class ReleaseApiInfo(
+    val notes: String,
+    val apkUrl: String?,
+    val apkSizeBytes: Long,
 )
 
 sealed interface UpdateCheckResult {
@@ -32,6 +39,9 @@ object AppUpdater {
 
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 20_000
+    private const val DOWNLOAD_READ_TIMEOUT_MS = 60_000
+    private const val MAX_REDIRECT_HOPS = 8
+    private const val PROGRESS_EMIT_STEP_BYTES = 32L * 1024L
 
     private fun normalizedRepoPath(): String {
         val raw = BuildConfig.GITHUB_REPO.trim()
@@ -44,13 +54,14 @@ object AppUpdater {
         val currentVersion = BuildConfig.VERSION_NAME.trim().removePrefix("v")
 
         runCatching {
-            val conn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "Sonora-Android/${BuildConfig.VERSION_NAME}")
-            }
+            val conn = openConnectionWithRedirects(
+                initialUrl = latestUrl,
+                readTimeoutMs = READ_TIMEOUT_MS,
+                headers = mapOf(
+                    "Accept" to "application/json",
+                    "User-Agent" to "Sonora-Android/${BuildConfig.VERSION_NAME}",
+                ),
+            )
 
             try {
                 val code = conn.responseCode
@@ -97,14 +108,14 @@ object AppUpdater {
                 }
 
                 val apiInfo = fetchReleaseApiInfo(repoPath, resolvedTag)
-                val finalNotes = apiInfo?.first?.ifBlank { releaseNotes } ?: releaseNotes
+                val finalNotes = apiInfo?.notes?.ifBlank { releaseNotes } ?: releaseNotes
                 val apkMatch = Regex("""href="([^"]*\.apk)"""", RegexOption.IGNORE_CASE).find(body)
                 if (apkMatch != null) {
                     val path = apkMatch.groupValues[1]
                     htmlApkUrl = if (path.startsWith("http")) path else "https://github.com$path"
                 }
 
-                val downloadUrl = apiInfo?.second
+                val downloadUrl = apiInfo?.apkUrl
                     ?: htmlApkUrl
                     ?: "https://github.com$repoPath/releases/download/$resolvedTag/app-release.apk"
 
@@ -114,6 +125,7 @@ object AppUpdater {
                         tagName = resolvedTag,
                         downloadUrl = downloadUrl,
                         releaseNotes = finalNotes,
+                        apkSizeBytes = apiInfo?.apkSizeBytes ?: 0L,
                     )
                 )
             } finally {
@@ -124,42 +136,102 @@ object AppUpdater {
         }
     }
 
-    private fun fetchReleaseApiInfo(repoPath: String, tagName: String): Pair<String, String?>? {
+    internal fun parseReleaseInfoFromApiJson(
+        jsonText: String,
+        fallbackTagName: String = "",
+    ): ReleaseInfo? {
+        return runCatching {
+            val json = JSONObject(jsonText)
+            val parsed = parseReleaseApiJsonObject(json)
+            val tag = json.optString("tag_name").ifBlank { fallbackTagName }
+            val version = tag.removePrefix("v").trim()
+            val apkUrl = parsed.apkUrl ?: return@runCatching null
+            ReleaseInfo(
+                versionName = version,
+                tagName = tag,
+                downloadUrl = apkUrl,
+                releaseNotes = parsed.notes,
+                apkSizeBytes = parsed.apkSizeBytes,
+            )
+        }.getOrNull()
+    }
+
+    private fun parseReleaseApiJsonObject(json: JSONObject): ReleaseApiInfo {
+        val notes = json.optString("body", "")
+        val assets = json.optJSONArray("assets")
+        var apkUrl: String? = null
+        var apkSize = 0L
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name")
+                if (name.endsWith(".apk", ignoreCase = true)) {
+                    apkUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
+                    apkSize = asset.optLong("size", 0L).coerceAtLeast(0L)
+                    if (apkUrl != null) break
+                }
+            }
+        }
+        return ReleaseApiInfo(
+            notes = notes,
+            apkUrl = apkUrl,
+            apkSizeBytes = apkSize,
+        )
+    }
+
+    private fun fetchReleaseApiInfo(repoPath: String, tagName: String): ReleaseApiInfo? {
         return runCatching {
             val apiUrl = "https://api.github.com/repos$repoPath/releases/tags/$tagName"
-            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "Sonora-Android/${BuildConfig.VERSION_NAME}")
-            }
+            val conn = openConnectionWithRedirects(
+                initialUrl = apiUrl,
+                readTimeoutMs = READ_TIMEOUT_MS,
+                headers = mapOf(
+                    "Accept" to "application/vnd.github+json",
+                    "User-Agent" to "Sonora-Android/${BuildConfig.VERSION_NAME}",
+                ),
+            )
             try {
                 if (conn.responseCode !in 200..299) return@runCatching null
                 val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-                val notes = json.optString("body", "")
-                val assets = json.optJSONArray("assets")
-                var apkUrl: String? = null
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.optJSONObject(i) ?: continue
-                        val name = asset.optString("name")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
-                            if (apkUrl != null) break
-                        }
-                    }
-                }
-                notes to apkUrl
+                parseReleaseApiJsonObject(json)
             } finally {
                 conn.disconnect()
             }
         }.getOrNull()
     }
 
-    suspend fun downloadApk(
+    private fun openConnectionWithRedirects(
+        initialUrl: String,
+        readTimeoutMs: Int,
+        headers: Map<String, String>,
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        repeat(MAX_REDIRECT_HOPS + 1) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = readTimeoutMs
+                headers.forEach { (key, value) -> setRequestProperty(key, value) }
+            }
+            val code = conn.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                conn.disconnect()
+                if (location.isBlank()) {
+                    error("Redirect (HTTP $code) missing Location header")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+            } else {
+                return conn
+            }
+        }
+        error("Too many redirects while contacting update server")
+    }
+
+    suspend fun downloadAndInstallApk(
         context: Context,
-        downloadUrl: String,
+        apkUrl: String,
+        expectedSizeBytes: Long = 0L,
         onProgress: (Float) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -167,21 +239,34 @@ object AppUpdater {
             val outFile = File(updatesDir, "release.apk")
             if (outFile.exists()) outFile.delete()
 
-            val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = 60_000
-                setRequestProperty("User-Agent", "Sonora-Android/${BuildConfig.VERSION_NAME}")
-            }
+            val conn = openConnectionWithRedirects(
+                initialUrl = apkUrl,
+                readTimeoutMs = DOWNLOAD_READ_TIMEOUT_MS,
+                headers = mapOf(
+                    "User-Agent" to "Sonora-Android/${BuildConfig.VERSION_NAME}",
+                    "Accept-Encoding" to "identity",
+                    "Accept" to "application/vnd.android.package-archive, application/octet-stream, */*",
+                ),
+            )
 
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     error("Download failed (HTTP $code)")
                 }
-                val totalBytes = conn.contentLengthLong
+                val contentLen = conn.contentLengthLong
+                val totalBytes = when {
+                    contentLen > 0L -> contentLen
+                    expectedSizeBytes > 0L -> expectedSizeBytes
+                    else -> 0L
+                }
                 var downloadedBytes = 0L
-                val buffer = ByteArray(8 * 1024)
+                var lastReportedBytes = 0L
+                val buffer = ByteArray(16 * 1024)
+
+                withContext(Dispatchers.Main.immediate) {
+                    onProgress(0.01f)
+                }
 
                 conn.inputStream.use { input ->
                     outFile.outputStream().use { output ->
@@ -190,14 +275,29 @@ object AppUpdater {
                             if (read == -1) break
                             output.write(buffer, 0, read)
                             downloadedBytes += read
-                            if (totalBytes > 0L) {
-                                onProgress((downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+
+                            if (downloadedBytes - lastReportedBytes >= PROGRESS_EMIT_STEP_BYTES) {
+                                lastReportedBytes = downloadedBytes
+                                val fraction = if (totalBytes > 0L) {
+                                    (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0.01f, 0.99f)
+                                } else {
+                                    (1f - kotlin.math.exp(-downloadedBytes / (14f * 1024f * 1024f)))
+                                        .coerceIn(0.02f, 0.95f)
+                                }
+                                withContext(Dispatchers.Main.immediate) {
+                                    onProgress(fraction)
+                                }
                             }
                         }
                         output.flush()
                     }
                 }
-                onProgress(1f)
+                if (downloadedBytes <= 0L || !outFile.exists() || outFile.length() <= 0L) {
+                    error("Downloaded APK is empty.")
+                }
+                withContext(Dispatchers.Main.immediate) {
+                    onProgress(1f)
+                }
                 outFile
             } finally {
                 conn.disconnect()

@@ -117,7 +117,7 @@ fun CoverArtVisualizer(
                     val target = rawBands[i]
                     val current = renderBands[i]
                     renderBands[i] = if (target > current) {
-                        current + (target - current) * 0.72f
+                        current + (target - current) * 0.78f
                     } else {
                         maxOf(target, current * 0.65f)
                     }

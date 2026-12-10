@@ -28,6 +28,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDatabase
+import com.example.data.AppUpdater
 import com.example.data.AudioTrack
 import com.example.data.EditableTrackMetadata
 import com.example.data.LyricsContent
@@ -479,6 +480,149 @@ class SonoraPlaybackRegressionTest {
             val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
                 .apply { isAccessible = true }
             putMethod.invoke(this, "reg_vm", vm)
+            clear()
+        }
+        svcController.destroy()
+    }
+
+    @Test
+    fun `equalizer provides 10 ISO bands 20 presets and switches to Custom on manual drag`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val fx = AudioEffectsManager.getInstance(app)
+        fx.resetFlat()
+
+        val initial = fx.state.value
+        assertEquals(10, initial.bands.size)
+        assertEquals(20, initial.presets.size)
+        assertEquals("Flat", initial.presets.first())
+        assertEquals("Custom", initial.presets[AudioEffectsManager.CUSTOM_PRESET_INDEX])
+        assertEquals((-1200).toShort(), initial.minBandLevelMb)
+        assertEquals(1200.toShort(), initial.maxBandLevelMb)
+        assertEquals(listOf(31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000), initial.bands.map { it.centerFreqHz })
+        assertEquals(0, initial.selectedPresetIndex)
+
+        // Apply "Rock" preset (index 15) and verify bands match preset definition
+        val rockIndex = initial.presets.indexOf("Rock")
+        assertTrue(rockIndex in 1 until AudioEffectsManager.CUSTOM_PRESET_INDEX)
+        fx.applyPreset(rockIndex)
+        assertEquals(rockIndex, fx.state.value.selectedPresetIndex)
+        assertEquals(AudioEffectsManager.EQ_PRESETS[rockIndex].levelsMb[0], fx.state.value.bands[0].levelMb)
+
+        // Manual band adjustment automatically selects "Custom" (index 19)
+        fx.setBandLevel(2, 750)
+        assertEquals(AudioEffectsManager.CUSTOM_PRESET_INDEX, fx.state.value.selectedPresetIndex)
+        assertEquals(750.toShort(), fx.state.value.bands[2].levelMb)
+
+        // Switching to Flat and back to Custom preserves the user's custom band curve
+        fx.applyPreset(0)
+        assertEquals(0, fx.state.value.selectedPresetIndex)
+        assertEquals(0.toShort(), fx.state.value.bands[2].levelMb)
+        fx.applyPreset(AudioEffectsManager.CUSTOM_PRESET_INDEX)
+        assertEquals(AudioEffectsManager.CUSTOM_PRESET_INDEX, fx.state.value.selectedPresetIndex)
+        assertEquals(750.toShort(), fx.state.value.bands[2].levelMb)
+    }
+
+    @Test
+    fun `appUpdater parses GitHub release API json with apkSizeBytes fallback`() {
+        val sampleJson = """
+            {
+              "tag_name": "v1.20",
+              "body": "Bug fixes and 10-band EQ.",
+              "assets": [
+                {
+                  "name": "Sonora-v1.20-release.apk",
+                  "size": 18432000,
+                  "browser_download_url": "https://github.com/chassxenpai/Sonora/releases/download/v1.20/Sonora-v1.20-release.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = AppUpdater.parseReleaseInfoFromApiJson(sampleJson)
+        assertTrue(parsed != null)
+        assertEquals("1.20", parsed?.versionName)
+        assertEquals("v1.20", parsed?.tagName)
+        assertEquals(18432000L, parsed?.apkSizeBytes)
+        assertEquals(
+            "https://github.com/chassxenpai/Sonora/releases/download/v1.20/Sonora-v1.20-release.apk",
+            parsed?.downloadUrl,
+        )
+    }
+
+    @Test
+    fun `repeat mode cycles OFF ALL ONE OFF and stops cleanly after queue ends on OFF`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        val service = svcController.get()
+        looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+        shadowOf(app).setComponentNameAndServiceForBindService(
+            svcComponent,
+            service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+        )
+
+        val vm = PlayerViewModel(app)
+        val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+        val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+        val waitDeadline = System.currentTimeMillis() + 3000L
+        while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
+            looper.idleFor(20, TimeUnit.MILLISECONDS)
+        }
+        looper.idleFor(150, TimeUnit.MILLISECONDS)
+
+        // Default is ALL -> ONE -> OFF -> ALL
+        while (vm.uiState.value.repeatMode != RepeatModeState.OFF) {
+            vm.onCycleRepeatMode()
+            looper.idleFor(80, TimeUnit.MILLISECONDS)
+        }
+        assertEquals(RepeatModeState.OFF, vm.uiState.value.repeatMode)
+        vm.onCycleRepeatMode()
+        looper.idleFor(80, TimeUnit.MILLISECONDS)
+        assertEquals(RepeatModeState.ALL, vm.uiState.value.repeatMode)
+        vm.onCycleRepeatMode()
+        looper.idleFor(80, TimeUnit.MILLISECONDS)
+        assertEquals(RepeatModeState.ONE, vm.uiState.value.repeatMode)
+        vm.onCycleRepeatMode()
+        looper.idleFor(80, TimeUnit.MILLISECONDS)
+        assertEquals(RepeatModeState.OFF, vm.uiState.value.repeatMode)
+
+        val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
+        val mc = mcField.get(vm) as MediaController
+        val shortWav = createWavFile("end_off.wav", durationMs = 400)
+        mc.setMediaItems(
+            listOf(MediaItem.Builder().setMediaId("9001").setUri(Uri.fromFile(shortWav)).build()),
+            0,
+            200L,
+        )
+        mc.prepare()
+        mc.play()
+        val endDeadline = System.currentTimeMillis() + 2500L
+        while (mc.playbackState != Player.STATE_ENDED && System.currentTimeMillis() < endDeadline) {
+            looper.idleFor(40, TimeUnit.MILLISECONDS)
+        }
+        looper.idleFor(100, TimeUnit.MILLISECONDS)
+        assertEquals(Player.STATE_ENDED, mc.playbackState)
+        assertEquals("Expected REPEAT_MODE_OFF to stop cleanly with playWhenReady=false", false, mc.playWhenReady)
+
+        ViewModelStore().apply {
+            val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                .apply { isAccessible = true }
+            putMethod.invoke(this, "reg_vm_repeat", vm)
             clear()
         }
         svcController.destroy()

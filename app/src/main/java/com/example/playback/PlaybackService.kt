@@ -43,8 +43,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -408,9 +410,15 @@ class PlaybackService : MediaSessionService() {
                             p.prepare()
                             p.play()
                         }
-                        else -> VisualizerAudioTap.clear()
+                        else -> {
+                            p.playWhenReady = false
+                            VisualizerAudioTap.clear()
+                        }
                     }
                 } else {
+                    if (p.repeatMode == Player.REPEAT_MODE_OFF) {
+                        p.playWhenReady = false
+                    }
                     VisualizerAudioTap.clear()
                 }
             }
@@ -472,7 +480,15 @@ class PlaybackService : MediaSessionService() {
 
         override fun play() {
             if (super.getPlaybackState() == Player.STATE_ENDED && super.getMediaItemCount() > 0) {
-                super.seekTo(0L)
+                val restartIdx = if (super.getRepeatMode() == Player.REPEAT_MODE_OFF &&
+                    super.getMediaItemCount() > 1 &&
+                    super.getCurrentMediaItemIndex() == super.getMediaItemCount() - 1
+                ) {
+                    0
+                } else {
+                    super.getCurrentMediaItemIndex()
+                }
+                super.seekTo(restartIdx, 0L)
             }
             if (super.getPlaybackState() == Player.STATE_IDLE && super.getMediaItemCount() > 0) {
                 super.prepare()
@@ -607,10 +623,23 @@ class PlaybackService : MediaSessionService() {
                     onTrailingSilenceDetected = { handleTrailingSilenceDetected() },
                 )
                 val freeverbProcessor = FreeverbAudioProcessor { effectsManager.currentFreeverbParams() }
+                val silenceSkippingProcessor = SilenceSkippingAudioProcessor(
+                    /* minimumSilenceDurationUs = */ 1_000_000L,
+                    /* silenceRetentionRatio = */ 0.08f,
+                    /* maxSilenceToKeepDurationUs = */ 120_000L,
+                    /* minVolumeToKeepPercentageWhenMuting = */ 0,
+                    /* silenceThresholdLevel = */ 58.toShort(), // -55 dBFS on 16-bit PCM
+                )
                 return DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(arrayOf(smartGaplessProcessor, freeverbProcessor))
+                    .setAudioProcessorChain(
+                        DefaultAudioSink.DefaultAudioProcessorChain(
+                            arrayOf(smartGaplessProcessor, freeverbProcessor),
+                            silenceSkippingProcessor,
+                            SonicAudioProcessor(),
+                        )
+                    )
                     .build()
             }
         }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
@@ -785,6 +814,7 @@ class PlaybackService : MediaSessionService() {
     private fun applyAudioPipelineParameters() {
         val exoPlayer = player ?: return
         exoPlayer.pauseAtEndOfMediaItems = false
+        exoPlayer.skipSilenceEnabled = skipSilenceEnabled && !directBypassEnabled && crossfadeDurationSec == 0
         // Keep software PCM path active so vendor audio offload HALs cannot stall gapless or repeat-all transitions.
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
             .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
@@ -1005,8 +1035,8 @@ class PlaybackService : MediaSessionService() {
                     val position = p.currentPosition.coerceAtLeast(0L)
                     if (duration != C.TIME_UNSET && duration > 10_000L && position > 10_000L) {
                         val remaining = (duration - position).coerceAtLeast(0L)
-                        isNearTrackEndForSilenceSkip = remaining in 120L..5_000L
-                        delay(if (remaining <= 6_500L) 150L else 400L)
+                        isNearTrackEndForSilenceSkip = remaining in 120L..4_500L
+                        delay(if (remaining <= 6_000L) 150L else 400L)
                     } else {
                         isNearTrackEndForSilenceSkip = false
                         delay(400L)
@@ -1031,7 +1061,7 @@ class PlaybackService : MediaSessionService() {
             if (duration == C.TIME_UNSET || duration <= 10_000L || position <= 10_000L) return@post
 
             val remaining = duration - position
-            if (remaining !in 120L..5_000L) return@post
+            if (remaining !in 120L..4_500L) return@post
 
             if (p.repeatMode == Player.REPEAT_MODE_ONE) {
                 isNearTrackEndForSilenceSkip = false
@@ -1562,6 +1592,7 @@ class PlaybackService : MediaSessionService() {
         replayGainJob?.cancel()
         artworkJob?.cancel()
         periodicSnapshotJob?.cancel()
+        PostMixVisualizerEngine.release()
         VisualizerAudioTap.clear()
         effectsManager.setVolumeDuckCallback(null)
         outgoingPlayer?.release()

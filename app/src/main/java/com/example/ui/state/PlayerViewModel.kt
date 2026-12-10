@@ -945,7 +945,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         controller.seekTo(requestedSeek)
                     }
                     controller.playbackState == Player.STATE_ENDED -> {
-                        controller.seekTo(0L)
+                        val restartIdx = if (controller.repeatMode == Player.REPEAT_MODE_OFF &&
+                            controller.mediaItemCount > 1 &&
+                            controller.currentMediaItemIndex == controller.mediaItemCount - 1
+                        ) {
+                            0
+                        } else {
+                            controller.currentMediaItemIndex.coerceAtLeast(0)
+                        }
+                        controller.seekTo(restartIdx, 0L)
                     }
                     controller.playbackState == Player.STATE_IDLE -> {
                         controller.prepare()

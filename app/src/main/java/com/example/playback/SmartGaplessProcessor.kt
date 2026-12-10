@@ -23,9 +23,32 @@ object VisualizerAudioTap {
 
     private val lock = Any()
     private val frontBands = FloatArray(BAND_COUNT)
+    @Volatile
+    private var postMixCaptureActive: Boolean = false
+
+    fun setPostMixCaptureActive(active: Boolean) {
+        synchronized(lock) {
+            postMixCaptureActive = active
+        }
+    }
 
     fun publish(source: FloatArray) {
+        publishPcm(source)
+    }
+
+    fun publishPcm(source: FloatArray) {
         synchronized(lock) {
+            if (postMixCaptureActive) return
+            val count = minOf(source.size, BAND_COUNT)
+            for (i in 0 until count) {
+                frontBands[i] = source[i].coerceIn(0f, 1f)
+            }
+        }
+    }
+
+    fun publishPostMix(source: FloatArray) {
+        synchronized(lock) {
+            if (!postMixCaptureActive) return
             val count = minOf(source.size, BAND_COUNT)
             for (i in 0 until count) {
                 frontBands[i] = source[i].coerceIn(0f, 1f)
@@ -56,11 +79,12 @@ object VisualizerAudioTap {
  * Responsibilities:
  * 1. **Leading silence skip**: Drops initial digital dead-air frames below `-55 dBFS` at the start
  *    of a track (up to a safety cap of 8 seconds) so playback starts cleanly on the first transient.
- * 2. **Trailing silence skip**: When playback is within the final 5 seconds of a track and RMS
+ * 2. **Trailing silence skip**: When playback is within the final 4.5 seconds of a track and RMS
  *    remains continuously below `-55 dBFS` for 350 ms, invokes [onTrailingSilenceDetected] once
  *    so the service can advance gaplessly to the next item.
  * 3. **PCM frequency analysis**: Computes 24 log-spaced frequency band magnitudes from outgoing
- *    PCM audio buffers and publishes them to [VisualizerAudioTap] regardless of skip-silence state.
+ *    PCM audio buffers and publishes them to [VisualizerAudioTap] as a fallback when post-mix
+ *    Visualizer capture is inactive.
  */
 @UnstableApi
 class SmartGaplessProcessor(
