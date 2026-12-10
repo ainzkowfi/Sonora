@@ -28,6 +28,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.compose.runtime.Immutable
 import androidx.media3.common.AudioAttributes
@@ -38,6 +39,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
@@ -46,6 +48,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -127,6 +130,12 @@ class PlaybackService : MediaSessionService() {
     private var isApplyingRestoredRepeatMode: Boolean = false
     private var desiredRepeatMode: Int = Player.REPEAT_MODE_ALL
     private var consecutivePlaybackErrors: Int = 0
+    private var lastMediaItemTransitionElapsedMs: Long = 0L
+    private var lastMediaItemTransitionReason: Int = Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+    private var lastErroredTrackMediaId: String? = null
+    private var currentTrackErrorAttempts: Int = 0
+    private var lastErrorAdvanceFromMediaId: String? = null
+    private var lastArtworkAttemptedMediaId: String? = null
     private var activeReplayGainDb: Float? = null
     private var replayGainTargetLinear: Float = 1.0f
     private var currentNormalizedVolume: Float = 1.0f
@@ -233,6 +242,9 @@ class PlaybackService : MediaSessionService() {
             val p = player
             if (isPlaying) {
                 consecutivePlaybackErrors = 0
+                currentTrackErrorAttempts = 0
+                lastErroredTrackMediaId = null
+                lastErrorAdvanceFromMediaId = null
                 if (playPauseFadeJob?.isActive != true && !isPausingWithFade && playPauseFadeMultiplier < 0.99f) {
                     playPauseFadeMultiplier = 1.0f
                     applyCombinedVolume()
@@ -314,8 +326,19 @@ class PlaybackService : MediaSessionService() {
                 flushListeningDurationOnly()
             }
 
+            val incomingMediaId = mediaItem?.mediaId
+            if (incomingMediaId != lastErroredTrackMediaId) {
+                currentTrackErrorAttempts = 0
+                lastErroredTrackMediaId = null
+            }
+            if (incomingMediaId != lastArtworkAttemptedMediaId) {
+                lastArtworkAttemptedMediaId = null
+            }
+            lastMediaItemTransitionElapsedMs = SystemClock.elapsedRealtime()
+            lastMediaItemTransitionReason = reason
+
             // Reset session counters for the newly active track
-            activeStatsTrackId = mediaItem?.mediaId?.toLongOrNull()
+            activeStatsTrackId = incomingMediaId?.toLongOrNull()
             activeStatsTrackDurationMs = resolveTrackDurationMs(p, mediaItem)
             activeTrackAccumulatedPlayMs = 0L
             activeUnflushedListeningMs = 0L
@@ -385,31 +408,10 @@ class PlaybackService : MediaSessionService() {
 
         override fun onPlayerError(error: PlaybackException) {
             val p = player ?: return
-            cancelActiveCrossfade()
-            VisualizerAudioTap.clear()
-            if (p.mediaItemCount == 0 || !p.playWhenReady) return
-
-            val errorIdx = consecutivePlaybackErrors
-            consecutivePlaybackErrors++
-            val currentIdx = p.currentMediaItemIndex
-            val nextIdx = p.nextMediaItemIndex
-            when {
-                nextIdx != C.INDEX_UNSET && nextIdx != currentIdx && errorIdx < 2 -> {
-                    p.seekTo(nextIdx, 0L)
-                    p.prepare()
-                    p.play()
-                }
-                errorIdx == 0 && p.mediaItemCount > 0 -> {
-                    p.prepare()
-                    p.play()
-                }
-                else -> {
-                    p.pause()
-                }
-            }
+            handlePlayerError(p, error)
         }
 
-        override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
             if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
                 val p = player
                 if (p != null) {
@@ -424,10 +426,84 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
                 val current = p?.currentMediaItem
-                if (current != null && current.mediaMetadata.artworkData == null) {
+                if (current != null &&
+                    current.mediaMetadata.artworkData == null &&
+                    current.mediaId != lastArtworkAttemptedMediaId
+                ) {
                     updateActiveTrackVinylArtwork(current)
                 }
                 persistCurrentPlaybackSnapshot()
+            }
+        }
+    }
+
+    internal fun handlePlayerError(p: ExoPlayer, error: PlaybackException) {
+        val currentIdx = p.currentMediaItemIndex
+        val nextIdx = p.nextMediaItemIndex
+        val activeMediaId = p.currentMediaItem?.mediaId?.takeIf { it.isNotBlank() } ?: "idx:$currentIdx"
+        val posMs = p.currentPosition.coerceAtLeast(0L)
+        val durMs = p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val msSinceTransition = if (lastMediaItemTransitionElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - lastMediaItemTransitionElapsedMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+
+        Log.e(
+            TAG,
+            "Playback error [${error.errorCodeName}/${error.errorCode}] mediaId=$activeMediaId " +
+                "idx=$currentIdx nextIdx=$nextIdx posMs=$posMs durMs=$durMs " +
+                "transitionReason=$lastMediaItemTransitionReason msSinceTransition=$msSinceTransition " +
+                "consecutiveErrors=$consecutivePlaybackErrors playWhenReady=${p.playWhenReady}",
+            error,
+        )
+
+        cancelActiveCrossfade()
+        VisualizerAudioTap.clear()
+        if (p.mediaItemCount == 0 || !p.playWhenReady) return
+
+        if (lastErroredTrackMediaId != activeMediaId) {
+            lastErroredTrackMediaId = activeMediaId
+            currentTrackErrorAttempts = 0
+        }
+        val attemptForTrack = currentTrackErrorAttempts
+        currentTrackErrorAttempts++
+        val errorIdx = consecutivePlaybackErrors
+        consecutivePlaybackErrors++
+
+        val nearTransitionOrStart = (
+            (lastMediaItemTransitionReason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                lastMediaItemTransitionReason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) &&
+                msSinceTransition in 0L..2_500L
+            ) || (posMs in 0L..1_500L && lastMediaItemTransitionReason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
+        val nearTrackEnd = durMs > 2_000L && posMs >= (durMs - 1_500L)
+
+        when {
+            // If ExoPlayer already transitioned into the incoming track (or hit a transient sink/decoder
+            // error mid-track), recover the current track once instead of skipping ahead to nextIdx.
+            attemptForTrack == 0 && !nearTrackEnd && (nearTransitionOrStart || errorIdx == 0) -> {
+                val retryPos = if (nearTransitionOrStart || posMs < 1_500L) 0L else posMs
+                if (currentIdx in 0 until p.mediaItemCount) {
+                    p.seekTo(currentIdx, retryPos)
+                }
+                p.prepare()
+                p.play()
+            }
+            nextIdx != C.INDEX_UNSET &&
+                nextIdx != currentIdx &&
+                errorIdx < 2 &&
+                lastErrorAdvanceFromMediaId != activeMediaId -> {
+                lastErrorAdvanceFromMediaId = activeMediaId
+                p.seekTo(nextIdx, 0L)
+                p.prepare()
+                p.play()
+            }
+            attemptForTrack == 0 && p.mediaItemCount > 0 -> {
+                p.prepare()
+                p.play()
+            }
+            else -> {
+                p.pause()
             }
         }
     }
@@ -1120,6 +1196,11 @@ class PlaybackService : MediaSessionService() {
                     !isPausingWithFade &&
                     p.repeatMode != Player.REPEAT_MODE_ONE
                 ) {
+                    val msSinceTransition = if (lastMediaItemTransitionElapsedMs > 0L) {
+                        (SystemClock.elapsedRealtime() - lastMediaItemTransitionElapsedMs).coerceAtLeast(0L)
+                    } else {
+                        Long.MAX_VALUE
+                    }
                     val nextIndex = p.nextMediaItemIndex
                     val currentIndex = p.currentMediaItemIndex
                     val outgoingTrackKey = p.currentMediaItem?.mediaId
@@ -1127,7 +1208,9 @@ class PlaybackService : MediaSessionService() {
                         ?: "idx:$currentIndex"
                     val duration = p.duration
                     val position = p.currentPosition.coerceAtLeast(0L)
-                    if (nextIndex != C.INDEX_UNSET &&
+                    if (msSinceTransition >= 600L &&
+                        position > 0L &&
+                        nextIndex != C.INDEX_UNSET &&
                         nextIndex in 0 until p.mediaItemCount &&
                         nextIndex != currentIndex &&
                         duration != C.TIME_UNSET &&
@@ -1140,6 +1223,7 @@ class PlaybackService : MediaSessionService() {
                             beginDualPlayerCrossfade(
                                 oldPrimary = p,
                                 outgoingTrackKey = outgoingTrackKey,
+                                expectedOutgoingIndex = currentIndex,
                                 nextIndex = nextIndex,
                                 remainingMs = remainingMs,
                             )
@@ -1159,32 +1243,51 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun beginDualPlayerCrossfade(
+    internal fun beginDualPlayerCrossfade(
         oldPrimary: ExoPlayer,
         outgoingTrackKey: String,
+        expectedOutgoingIndex: Int,
         nextIndex: Int,
         remainingMs: Long,
     ) {
-        if (player !== oldPrimary) {
+        if (player !== oldPrimary || isCrossfadeHandoffActive) {
             isCrossfadingTrackId.compareAndSet(outgoingTrackKey, null)
             return
         }
+        val outgoingIndex = oldPrimary.currentMediaItemIndex
         val activeOutgoingKey = oldPrimary.currentMediaItem?.mediaId
             ?.takeIf { it.isNotBlank() }
-            ?: "idx:${oldPrimary.currentMediaItemIndex}"
+            ?: "idx:$outgoingIndex"
         val queueCount = oldPrimary.mediaItemCount
-        if (activeOutgoingKey != outgoingTrackKey ||
+        val freshDuration = oldPrimary.duration
+        val freshPosition = oldPrimary.currentPosition.coerceAtLeast(0L)
+        val freshRemainingMs = if (freshDuration != C.TIME_UNSET && freshDuration > 0L) {
+            (freshDuration - freshPosition).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        // Abort cleanly if oldPrimary already pre-transitioned index/track or crossed below safe EOF handoff window
+        if (!oldPrimary.playWhenReady ||
+            oldPrimary.playbackState != Player.STATE_READY ||
+            outgoingIndex != expectedOutgoingIndex ||
+            activeOutgoingKey != outgoingTrackKey ||
             nextIndex !in 0 until queueCount ||
-            oldPrimary.nextMediaItemIndex != nextIndex
+            nextIndex == outgoingIndex ||
+            oldPrimary.nextMediaItemIndex != nextIndex ||
+            freshRemainingMs < 550L
         ) {
             isCrossfadingTrackId.compareAndSet(outgoingTrackKey, null)
             return
         }
 
         val queueItems = (0 until queueCount).map { oldPrimary.getMediaItemAt(it) }
-        val outgoingIndex = oldPrimary.currentMediaItemIndex
         val currentShuffle = oldPrimary.shuffleModeEnabled
         val currentRepeat = oldPrimary.repeatMode
+        val preservedShuffleIndices = if (currentShuffle && queueCount > 1) {
+            extractShuffleOrderIndices(oldPrimary.currentTimeline, queueCount)
+        } else {
+            null
+        }
 
         // Finalize stats on outgoing track cleanly before detaching its listener
         accumulateActiveListeningDelta()
@@ -1254,7 +1357,6 @@ class PlaybackService : MediaSessionService() {
         incomingPlayer.pauseAtEndOfMediaItems = false
         incomingPlayer.volume = 0f
         incomingPlayer.repeatMode = currentRepeat
-        incomingPlayer.shuffleModeEnabled = currentShuffle
         incomingPlayer.playbackParameters = PlaybackParameters(playbackSpeed.coerceIn(0.50f, 1.50f), 1.0f)
         incomingPlayer.addListener(playerListener)
 
@@ -1263,6 +1365,12 @@ class PlaybackService : MediaSessionService() {
         applyAudioPipelineParameters()
 
         incomingPlayer.setMediaItems(queueItems, nextIndex, 0L)
+        if (preservedShuffleIndices != null) {
+            incomingPlayer.setShuffleOrder(
+                ShuffleOrder.DefaultShuffleOrder(preservedShuffleIndices, System.nanoTime())
+            )
+        }
+        incomingPlayer.shuffleModeEnabled = currentShuffle
         incomingPlayer.prepare()
         incomingPlayer.play()
 
@@ -1354,18 +1462,40 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun updateActiveTrackVinylArtwork(mediaItem: MediaItem?) {
+    private fun extractShuffleOrderIndices(timeline: Timeline, count: Int): IntArray? {
+        if (timeline.isEmpty || timeline.windowCount != count || count <= 0) return null
+        val indices = ArrayList<Int>(count)
+        val seen = BooleanArray(count)
+        var idx = timeline.getFirstWindowIndex(/* shuffleModeEnabled = */ true)
+        while (idx != C.INDEX_UNSET && idx in 0 until count && !seen[idx]) {
+            seen[idx] = true
+            indices.add(idx)
+            idx = timeline.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, /* shuffleModeEnabled = */ true)
+        }
+        return if (indices.size == count) indices.toIntArray() else null
+    }
+
+    internal fun updateActiveTrackVinylArtwork(mediaItem: MediaItem?) {
         artworkJob?.cancel()
         if (mediaItem == null || mediaItem.mediaMetadata.artworkData != null) return
         val targetMediaId = mediaItem.mediaId
         val artworkUri = mediaItem.mediaMetadata.artworkUri
         val audioUri = mediaItem.localConfiguration?.uri
 
+        // DownscalingBitmapLoader already loads and renders vinyl notification artwork when artworkUri is present,
+        // so mutating ExoPlayer's active playlist via replaceMediaItem is unnecessary and could race gapless handoffs.
+        if (artworkUri != null && artworkUri != Uri.EMPTY) {
+            return
+        }
+        if (audioUri == null || targetMediaId == lastArtworkAttemptedMediaId) return
+        lastArtworkAttemptedMediaId = targetMediaId
+
         artworkJob = mainScope.launch {
             val vinylBytes = withContext(Dispatchers.IO) {
-                val rawCover = loadCoverBitmap(applicationContext, artworkUri, audioUri, MAX_ARTWORK_DIM_PX)
+                val rawCover = loadCoverBitmap(applicationContext, null, audioUri, MAX_ARTWORK_DIM_PX)
+                    ?: return@withContext null
                 val vinylBitmap = createVinylNotificationBitmap(rawCover)
-                if (rawCover != null && rawCover !== vinylBitmap && !rawCover.isRecycled) {
+                if (rawCover !== vinylBitmap && !rawCover.isRecycled) {
                     rawCover.recycle()
                 }
                 ByteArrayOutputStream().use { out ->
@@ -1375,13 +1505,26 @@ class PlaybackService : MediaSessionService() {
                     }
                     out.toByteArray()
                 }
-            }
+            } ?: return@launch
 
             val currentPlayer = player ?: return@launch
+            if (isCrossfadeHandoffActive || isCrossfadingTrackId.get() != null) return@launch
+            if (currentPlayer.playbackState == Player.STATE_ENDED ||
+                currentPlayer.playbackState == Player.STATE_IDLE
+            ) {
+                return@launch
+            }
             val currentIdx = currentPlayer.currentMediaItemIndex
+            if (currentIdx !in 0 until currentPlayer.mediaItemCount) return@launch
+            val itemAtIdx = currentPlayer.getMediaItemAt(currentIdx)
             val activeItem = currentPlayer.currentMediaItem ?: return@launch
+            val dur = currentPlayer.duration
+            val pos = currentPlayer.currentPosition.coerceAtLeast(0L)
+            if (dur != C.TIME_UNSET && dur > 0L && (dur - pos) <= 2_000L) {
+                return@launch
+            }
             if (activeItem.mediaId == targetMediaId &&
-                currentIdx in 0 until currentPlayer.mediaItemCount &&
+                itemAtIdx.mediaId == targetMediaId &&
                 activeItem.mediaMetadata.artworkData == null
             ) {
                 val updatedMeta = activeItem.mediaMetadata.buildUpon()
@@ -1661,6 +1804,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     companion object {
+        private const val TAG = "SonoraPlaybackService"
         const val MAX_ARTWORK_DIM_PX = 512
         const val CMD_SET_SLEEP_TIMER = "com.example.playback.SET_SLEEP_TIMER"
         const val CMD_TOGGLE_FAVORITE = "com.example.playback.TOGGLE_FAVORITE"

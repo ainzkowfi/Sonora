@@ -106,10 +106,10 @@ class FreeverbAudioProcessor(
                 val dryL: Float
                 val dryR: Float
                 if (channels == 2) {
-                    dryL = inputBuffer.getShort().toFloat() * INV_INT16_SCALE
-                    dryR = inputBuffer.getShort().toFloat() * INV_INT16_SCALE
+                    dryL = sanitizeSample(inputBuffer.getShort().toFloat() * INV_INT16_SCALE)
+                    dryR = sanitizeSample(inputBuffer.getShort().toFloat() * INV_INT16_SCALE)
                 } else {
-                    val mono = inputBuffer.getShort().toFloat() * INV_INT16_SCALE
+                    val mono = sanitizeSample(inputBuffer.getShort().toFloat() * INV_INT16_SCALE)
                     dryL = mono
                     dryR = mono
                 }
@@ -126,8 +126,8 @@ class FreeverbAudioProcessor(
                     wetR = rightAllpasses[a].process(wetR)
                 }
 
-                val outL = tanh((dryL * dryGain + wetL * wet1 + wetR * wet2).toDouble()).toFloat()
-                val outR = tanh((dryR * dryGain + wetR * wet1 + wetL * wet2).toDouble()).toFloat()
+                val outL = tanh(sanitizeSample(dryL * dryGain + wetL * wet1 + wetR * wet2).toDouble()).toFloat()
+                val outR = tanh(sanitizeSample(dryR * dryGain + wetR * wet1 + wetL * wet2).toDouble()).toFloat()
 
                 if (channels == 2) {
                     outBuffer.putShort(floatToPcm16(outL))
@@ -146,10 +146,10 @@ class FreeverbAudioProcessor(
                 val dryL: Float
                 val dryR: Float
                 if (channels == 2) {
-                    dryL = inputBuffer.getFloat()
-                    dryR = inputBuffer.getFloat()
+                    dryL = sanitizeSample(inputBuffer.getFloat())
+                    dryR = sanitizeSample(inputBuffer.getFloat())
                 } else {
-                    val mono = inputBuffer.getFloat()
+                    val mono = sanitizeSample(inputBuffer.getFloat())
                     dryL = mono
                     dryR = mono
                 }
@@ -166,8 +166,8 @@ class FreeverbAudioProcessor(
                     wetR = rightAllpasses[a].process(wetR)
                 }
 
-                val outL = tanh((dryL * dryGain + wetL * wet1 + wetR * wet2).toDouble()).toFloat()
-                val outR = tanh((dryR * dryGain + wetR * wet1 + wetL * wet2).toDouble()).toFloat()
+                val outL = tanh(sanitizeSample(dryL * dryGain + wetL * wet1 + wetR * wet2).toDouble()).toFloat()
+                val outR = tanh(sanitizeSample(dryR * dryGain + wetR * wet1 + wetL * wet2).toDouble()).toFloat()
 
                 if (channels == 2) {
                     outBuffer.putFloat(outL)
@@ -301,7 +301,12 @@ class FreeverbAudioProcessor(
         // 3 series Schroeder allpass diffuser delay times
         private val ALLPASS_DELAY_MS = doubleArrayOf(5.5, 8.2, 11.7)
 
+        private fun sanitizeSample(sample: Float): Float {
+            return if (sample.isFinite()) sample else 0f
+        }
+
         private fun floatToPcm16(sample: Float): Short {
+            if (!sample.isFinite()) return 0
             val clamped = sample.coerceIn(-1.0f, 1.0f)
             return (clamped * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
         }

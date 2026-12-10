@@ -21,12 +21,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
+import java.util.concurrent.atomic.AtomicReference
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDatabase
 import com.example.data.AppUpdater
@@ -393,8 +398,8 @@ class SonoraPlaybackRegressionTest {
             }
             looper.idleFor(150, TimeUnit.MILLISECONDS)
 
-            val wav1 = createWavFile("reg1.wav", durationMs = 12_000)
-            val wav2 = createWavFile("reg2.wav", durationMs = 12_000)
+            val wav1 = createWavFile("reg1.wav", durationMs = 30_000)
+            val wav2 = createWavFile("reg2.wav", durationMs = 30_000)
             val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
             val mc = mcField.get(vm) as MediaController
 
@@ -1015,5 +1020,223 @@ class SonoraPlaybackRegressionTest {
             } finally {
                 svcController.destroy()
             }
+    }
+
+    @Test
+    fun `crossfade guards pre-transitioned index preserves shuffle order and artwork skips unnecessary replaceMediaItem`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        runBlocking(Dispatchers.IO) {
+            AppDatabase.getInstance(app).clearAllTables()
+        }
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+            val playerField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+            val crossfadeLockField = PlaybackService::class.java.getDeclaredField("isCrossfadingTrackId")
+                .apply { isAccessible = true }
+            val crossfadeSecField = PlaybackService::class.java.getDeclaredField("crossfadeDurationSec")
+                .apply { isAccessible = true }
+            crossfadeSecField.setInt(service, 2)
+
+            val exo = playerField.get(service) as ExoPlayer
+            val wavs = (1..4).map { createWavFile("cf_shuf_$it.wav", durationMs = 30_000) }
+            val items = wavs.mapIndexed { idx, file ->
+                val artUri = Uri.parse("content://media/external/audio/albumart/${7100 + idx}")
+                MediaItem.Builder()
+                    .setMediaId("${7001 + idx}")
+                    .setUri(Uri.fromFile(file))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle("CF Track ${idx + 1}")
+                            .setArtworkUri(artUri)
+                            .build()
+                    )
+                    .build()
+            }
+            exo.repeatMode = Player.REPEAT_MODE_ALL
+            exo.setMediaItems(items, 0, 0L)
+            exo.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(intArrayOf(0, 2, 1, 3), 42L))
+            exo.shuffleModeEnabled = true
+            exo.prepare()
+
+            val readyDeadline = System.currentTimeMillis() + 2500L
+            while (exo.playbackState != Player.STATE_READY && System.currentTimeMillis() < readyDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            assertEquals(Player.STATE_READY, exo.playbackState)
+            assertEquals(0, exo.currentMediaItemIndex)
+            assertEquals(2, exo.nextMediaItemIndex)
+            exo.play()
+            looper.idleFor(15, TimeUnit.MILLISECONDS)
+
+            // Artwork update with non-empty artworkUri must NOT mutate ExoPlayer playlist via replaceMediaItem
+            var playlistChangedCount = 0
+            exo.addListener(object : Player.Listener {
+                override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                    if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                        playlistChangedCount++
+                    }
+                }
+            })
+            service.updateActiveTrackVinylArtwork(exo.currentMediaItem)
+            looper.idleFor(20, TimeUnit.MILLISECONDS)
+            assertEquals("Expected artworkUri tracks to skip replaceMediaItem", 0, playlistChangedCount)
+
+            val activeOutIdx = exo.currentMediaItemIndex
+            val activeNextIdx = exo.nextMediaItemIndex
+            val activeOutId = exo.currentMediaItem?.mediaId ?: "7001"
+            val staleWrongIdx = (0..3).first { it != activeOutIdx }
+
+            // 1. Pre-transitioned mismatch must abort cleanly and release lock
+            @Suppress("UNCHECKED_CAST")
+            val lockRef = crossfadeLockField.get(service) as AtomicReference<String?>
+            assertTrue(lockRef.compareAndSet(null, activeOutId))
+            service.beginDualPlayerCrossfade(
+                oldPrimary = exo,
+                outgoingTrackKey = activeOutId,
+                expectedOutgoingIndex = staleWrongIdx,
+                nextIndex = activeNextIdx,
+                remainingMs = 1_500L,
+            )
+            assertEquals("Expected crossfade lock cleared on stale index abort", null, lockRef.get())
+            assertTrue("Expected player unchanged on aborted crossfade", playerField.get(service) === exo)
+
+            // 2. Valid handoff switches cleanly to activeNextIdx and preserves exact shuffle order [0, 2, 1, 3]
+            val expectedAfterNext = exo.currentTimeline.getNextWindowIndex(activeNextIdx, Player.REPEAT_MODE_ALL, true)
+            val expectedSecondAfter = exo.currentTimeline.getNextWindowIndex(expectedAfterNext, Player.REPEAT_MODE_ALL, true)
+            assertTrue(lockRef.compareAndSet(null, activeOutId))
+            service.beginDualPlayerCrossfade(
+                oldPrimary = exo,
+                outgoingTrackKey = activeOutId,
+                expectedOutgoingIndex = activeOutIdx,
+                nextIndex = activeNextIdx,
+                remainingMs = 1_500L,
+            )
+            looper.idleFor(40, TimeUnit.MILLISECONDS)
+            val incoming = playerField.get(service) as ExoPlayer
+            assertTrue("Expected incomingPlayer to replace oldPrimary", incoming !== exo)
+            assertEquals("Expected crossfade to land on activeNextIdx", activeNextIdx, incoming.currentMediaItemIndex)
+            assertTrue(incoming.shuffleModeEnabled)
+            assertEquals(
+                "Expected incomingPlayer to preserve exact pre-crossfade shuffle order",
+                expectedAfterNext,
+                incoming.nextMediaItemIndex,
+            )
+            assertEquals(
+                "Expected shuffle chain preserved on incomingPlayer",
+                expectedSecondAfter,
+                incoming.currentTimeline.getNextWindowIndex(expectedAfterNext, Player.REPEAT_MODE_ALL, true),
+            )
+        } finally {
+            svcController.destroy()
+        }
+    }
+
+    @Test
+    fun `onPlayerError recovers current track on natural transition hiccup and freeverb handles non-finite floats`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        runBlocking(Dispatchers.IO) {
+            AppDatabase.getInstance(app).clearAllTables()
+        }
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+            val playerField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
+            val exo = playerField.get(service) as ExoPlayer
+            val wav1 = createWavFile("err_seq1.wav", durationMs = 30_000)
+            val wav2 = createWavFile("err_seq2.wav", durationMs = 30_000)
+            val wav3 = createWavFile("err_seq3.wav", durationMs = 30_000)
+            exo.repeatMode = Player.REPEAT_MODE_ALL
+            exo.setMediaItems(
+                listOf(
+                    MediaItem.Builder().setMediaId("9101").setUri(Uri.fromFile(wav1)).build(),
+                    MediaItem.Builder().setMediaId("9102").setUri(Uri.fromFile(wav2)).build(),
+                    MediaItem.Builder().setMediaId("9103").setUri(Uri.fromFile(wav3)).build(),
+                ),
+                1,
+                0L,
+            )
+            exo.prepare()
+            val readyDeadline = System.currentTimeMillis() + 2500L
+            while (exo.playbackState != Player.STATE_READY && System.currentTimeMillis() < readyDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            exo.play()
+
+            // Simulate natural AUTO transition landing on Song 2 (idx=1) followed immediately by a sink error
+            val reasonField = PlaybackService::class.java.getDeclaredField("lastMediaItemTransitionReason")
+                .apply { isAccessible = true }
+            reasonField.setInt(service, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            service.handlePlayerError(
+                exo,
+                PlaybackException(
+                    "Transient sink switch failure",
+                    IllegalStateException("AudioSink config"),
+                    PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+                ),
+            )
+            looper.idleFor(15, TimeUnit.MILLISECONDS)
+            assertEquals(
+                "Expected first transition error on Song 2 to retry idx=1 instead of double-skipping to Song 3",
+                1,
+                exo.currentMediaItemIndex,
+            )
+            assertTrue(exo.playWhenReady)
+
+            // Verify FreeverbAudioProcessor handles NaN/Infinity float PCM without throwing
+            val reverb = FreeverbAudioProcessor { FreeverbParams(wetMix = 0.6f) }
+            val floatFmt = AudioFormat(44_100, 2, C.ENCODING_PCM_FLOAT)
+            assertEquals(floatFmt, reverb.configure(floatFmt))
+            reverb.flush()
+            val badInput = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()).apply {
+                putFloat(Float.NaN)
+                putFloat(Float.POSITIVE_INFINITY)
+                putFloat(0.25f)
+                putFloat(-0.25f)
+                flip()
+            }
+            reverb.queueInput(badInput)
+            val out = reverb.output.order(ByteOrder.nativeOrder())
+            assertEquals(16, out.remaining())
+            while (out.hasRemaining()) {
+                assertTrue("Expected finite output sample from Freeverb", out.getFloat().isFinite())
+            }
+        } finally {
+            svcController.destroy()
+        }
     }
 }
