@@ -1,85 +1,117 @@
 package com.example.playback
 
 import androidx.media3.common.C
-import androidx.media3.common.audio.AudioProcessor.AudioFormat
-import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.Format
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 /**
- * Lock-protected, zero-allocation PCM spectrum bus feeding the UI visualizer strictly inside
- * Compose Canvas draw frames without invoking RECORD_AUDIO or triggering UI recompositions.
+ * Timestamp-synchronized, zero-allocation PCM spectrum ring bus.
+ * [SyncingVisualizerAudioSink] pushes FFT band snapshots tagged with `presentationTimeUs`
+ * and updates `latestHeardPositionUs` from `AudioSink.getCurrentPositionUs(...)`.
+ * UI reads the newest snapshot whose `presentationTimeUs <= latestHeardPositionUs` inside
+ * Compose Canvas draw frames without invoking RECORD_AUDIO or triggering recompositions.
  */
 object VisualizerAudioTap {
     const val BAND_COUNT = 24
+    private const val SNAPSHOT_RING_CAPACITY = 256
 
     private val lock = Any()
-    private val frontBands = FloatArray(BAND_COUNT)
-    @Volatile
-    private var postMixCaptureActive: Boolean = false
+    private val snapshotTimesUs = LongArray(SNAPSHOT_RING_CAPACITY) { Long.MIN_VALUE }
+    private val snapshotBands = Array(SNAPSHOT_RING_CAPACITY) { FloatArray(BAND_COUNT) }
+    private var writeCursor = 0
+    private var snapshotCount = 0
+    private var latestHeardPositionUs: Long = AudioSink.CURRENT_POSITION_NOT_SET
 
-    fun setPostMixCaptureActive(active: Boolean) {
+    fun pushSnapshot(presentationTimeUs: Long, source: FloatArray) {
         synchronized(lock) {
-            postMixCaptureActive = active
-        }
-    }
-
-    fun publish(source: FloatArray) {
-        publishPcm(source)
-    }
-
-    fun publishPcm(source: FloatArray) {
-        synchronized(lock) {
-            if (postMixCaptureActive) return
+            if (snapshotCount > 0) {
+                val newestIdx = (writeCursor - 1 + SNAPSHOT_RING_CAPACITY) % SNAPSHOT_RING_CAPACITY
+                if (presentationTimeUs < snapshotTimesUs[newestIdx] - 50_000L) {
+                    // Backward jump/seek without explicit clear: reset ring so future reads stay monotonic.
+                    snapshotCount = 0
+                    writeCursor = 0
+                }
+            }
+            snapshotTimesUs[writeCursor] = presentationTimeUs
+            val slot = snapshotBands[writeCursor]
             val count = minOf(source.size, BAND_COUNT)
             for (i in 0 until count) {
-                frontBands[i] = source[i].coerceIn(0f, 1f)
+                slot[i] = source[i].coerceIn(0f, 1f)
+            }
+            for (i in count until BAND_COUNT) {
+                slot[i] = 0f
+            }
+            writeCursor = (writeCursor + 1) % SNAPSHOT_RING_CAPACITY
+            if (snapshotCount < SNAPSHOT_RING_CAPACITY) {
+                snapshotCount++
             }
         }
     }
 
-    fun publishPostMix(source: FloatArray) {
+    fun updateHeardPositionUs(positionUs: Long) {
+        if (positionUs == AudioSink.CURRENT_POSITION_NOT_SET || positionUs < 0L) return
         synchronized(lock) {
-            if (!postMixCaptureActive) return
-            val count = minOf(source.size, BAND_COUNT)
-            for (i in 0 until count) {
-                frontBands[i] = source[i].coerceIn(0f, 1f)
-            }
+            latestHeardPositionUs = positionUs
         }
     }
 
-    fun copyBands(dest: FloatArray) {
+    fun copyBands(dest: FloatArray): Boolean {
+        val count = minOf(dest.size, BAND_COUNT)
         synchronized(lock) {
-            val count = minOf(dest.size, BAND_COUNT)
-            for (i in 0 until count) {
-                dest[i] = frontBands[i]
+            val heardUs = latestHeardPositionUs
+            if (snapshotCount == 0 || heardUs == AudioSink.CURRENT_POSITION_NOT_SET || heardUs < 0L) {
+                for (i in 0 until count) dest[i] = 0f
+                return false
             }
+
+            for (offset in 1..snapshotCount) {
+                val idx = (writeCursor - offset + SNAPSHOT_RING_CAPACITY) % SNAPSHOT_RING_CAPACITY
+                if (snapshotTimesUs[idx] <= heardUs) {
+                    val slot = snapshotBands[idx]
+                    for (i in 0 until count) {
+                        dest[i] = slot[i]
+                    }
+                    return true
+                }
+            }
+
+            for (i in 0 until count) dest[i] = 0f
+            return false
         }
     }
 
     fun clear() {
         synchronized(lock) {
-            frontBands.fill(0f)
+            snapshotCount = 0
+            writeCursor = 0
+            snapshotTimesUs.fill(Long.MIN_VALUE)
+            for (slot in snapshotBands) {
+                slot.fill(0f)
+            }
+            latestHeardPositionUs = AudioSink.CURRENT_POSITION_NOT_SET
         }
     }
 }
 
 /**
- * Pure passthrough PCM observer chained before [FreeverbAudioProcessor] in Media3's
- * [androidx.media3.exoplayer.audio.DefaultAudioSink]. It forwards every byte untouched for
- * native gapless playback while computing 24 log-spaced FFT bands for [VisualizerAudioTap]
- * as a zero-latency fallback when post-mix Visualizer capture is unavailable.
+ * 4096-point Hann-windowed FFT analyzer with 1024-frame hop, processing every incoming PCM frame
+ * via a continuous ring buffer, accumulating bin power (`re^2 + im^2`) across 24 log-spaced bands
+ * from 40 Hz to 16 kHz (each >= 1 bin wide), converting to dB with a -70 dB floor and clean global
+ * peak envelope. Performs zero temporal smoothing so UI ballistics stay in one place.
  */
-@UnstableApi
-class PcmVisualizerTapProcessor : BaseAudioProcessor() {
+class AudioSpectrumAnalyzer {
 
     private var sampleRateHz: Int = 44_100
     private var channels: Int = 2
@@ -87,13 +119,16 @@ class PcmVisualizerTapProcessor : BaseAudioProcessor() {
 
     private val pcmRing = FloatArray(FFT_SIZE)
     private var pcmRingIndex = 0
+    private var framesSinceLastHop = 0
+
     private val fftRe = FloatArray(FFT_SIZE)
     private val fftIm = FloatArray(FFT_SIZE)
-    private val smoothedBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
-    private val rawBandValues = FloatArray(VisualizerAudioTap.BAND_COUNT)
+    private val outputBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
+    private val bandDb = FloatArray(VisualizerAudioTap.BAND_COUNT)
     private val bandBinStart = IntArray(VisualizerAudioTap.BAND_COUNT)
     private val bandBinEnd = IntArray(VisualizerAudioTap.BAND_COUNT)
-    private var globalPeakEnvelope: Float = MIN_GLOBAL_PEAK_FLOOR
+
+    private var peakEnvelopeDb: Float = DEFAULT_PEAK_DB
 
     private val hannWindow = FloatArray(FFT_SIZE) { i ->
         (0.5 - 0.5 * cos((2.0 * PI * i) / (FFT_SIZE - 1))).toFloat()
@@ -118,112 +153,166 @@ class PcmVisualizerTapProcessor : BaseAudioProcessor() {
         recomputeBandBinMappings(sampleRateHz)
     }
 
-    override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-        if (inputAudioFormat.sampleRate <= 0 || inputAudioFormat.channelCount !in 1..2) {
-            return AudioFormat.NOT_SET
-        }
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
-            inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT
+    fun configure(sampleRateHz: Int, channels: Int, pcmEncoding: Int): Boolean {
+        if (sampleRateHz <= 0 || channels <= 0) return false
+        if (pcmEncoding != C.ENCODING_PCM_16BIT &&
+            pcmEncoding != C.ENCODING_PCM_FLOAT &&
+            pcmEncoding != C.ENCODING_PCM_24BIT &&
+            pcmEncoding != C.ENCODING_PCM_32BIT &&
+            pcmEncoding != C.ENCODING_PCM_8BIT
         ) {
-            return AudioFormat.NOT_SET
+            return false
         }
-
-        sampleRateHz = inputAudioFormat.sampleRate
-        channels = inputAudioFormat.channelCount
-        pcmEncoding = inputAudioFormat.encoding
+        this.sampleRateHz = sampleRateHz
+        this.channels = channels
+        this.pcmEncoding = pcmEncoding
         recomputeBandBinMappings(sampleRateHz)
-        return inputAudioFormat
+        return true
     }
 
-    override fun queueInput(inputBuffer: ByteBuffer) {
-        val remaining = inputBuffer.remaining()
-        if (remaining <= 0) return
-
-        inputBuffer.order(ByteOrder.nativeOrder())
-        analyzeSpectrumForVisualizer(inputBuffer, inputBuffer.position(), remaining)
-
-        val outBuffer = replaceOutputBuffer(remaining)
-        outBuffer.put(inputBuffer)
-        outBuffer.flip()
+    fun frameSizeBytes(): Int {
+        val bytesPerSample = when (pcmEncoding) {
+            C.ENCODING_PCM_8BIT -> 1
+            C.ENCODING_PCM_16BIT -> 2
+            C.ENCODING_PCM_24BIT -> 3
+            C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
+            else -> 2
+        }
+        return channels.coerceAtLeast(1) * bytesPerSample
     }
 
-    override fun isEnded(): Boolean {
-        return super.isEnded() && !hasPendingOutput()
+    fun bytesToDurationUs(byteCount: Int): Long {
+        val frameBytes = frameSizeBytes()
+        if (frameBytes <= 0 || byteCount <= 0 || sampleRateHz <= 0) return 0L
+        val frames = (byteCount / frameBytes).toLong()
+        return (frames * 1_000_000L) / sampleRateHz.toLong()
     }
 
-    override fun onFlush() {
+    fun reset() {
         pcmRing.fill(0f)
         pcmRingIndex = 0
+        framesSinceLastHop = 0
+        bandDb.fill(DB_FLOOR)
+        outputBands.fill(0f)
+        peakEnvelopeDb = DEFAULT_PEAK_DB
     }
 
-    override fun onReset() {
-        pcmRing.fill(0f)
-        pcmRingIndex = 0
-        smoothedBands.fill(0f)
-        rawBandValues.fill(0f)
-        globalPeakEnvelope = MIN_GLOBAL_PEAK_FLOOR
-        VisualizerAudioTap.clear()
+    fun getBandBinRange(bandIndex: Int): IntRange {
+        val idx = bandIndex.coerceIn(0, VisualizerAudioTap.BAND_COUNT - 1)
+        return bandBinStart[idx]..bandBinEnd[idx]
+    }
+
+    fun analyzePcmSlice(
+        buffer: ByteBuffer,
+        startOffset: Int,
+        byteCount: Int,
+        sliceStartPresentationTimeUs: Long,
+        onSnapshot: (presentationTimeUs: Long, bands: FloatArray) -> Unit,
+    ) {
+        val frameBytes = frameSizeBytes()
+        if (frameBytes <= 0 || byteCount < frameBytes) return
+        val totalFrames = byteCount / frameBytes
+        if (totalFrames <= 0) return
+
+        val littleEndian = buffer.order() == ByteOrder.LITTLE_ENDIAN
+        val bytesPerSample = frameBytes / channels.coerceAtLeast(1)
+        val invChannels = 1.0f / channels.coerceAtLeast(1).toFloat()
+        var offset = startOffset
+        var hopStartFrameInSlice = 0
+
+        for (f in 0 until totalFrames) {
+            var monoSum = 0f
+            for (ch in 0 until channels) {
+                val sampleOffset = offset + ch * bytesPerSample
+                val sample = when (pcmEncoding) {
+                    C.ENCODING_PCM_16BIT -> readShortSample(buffer, sampleOffset, littleEndian) * INV_INT16_SCALE_F
+                    C.ENCODING_PCM_FLOAT -> readFloatSample(buffer, sampleOffset, littleEndian)
+                    C.ENCODING_PCM_24BIT -> readInt24Sample(buffer, sampleOffset, littleEndian) * INV_INT24_SCALE_F
+                    C.ENCODING_PCM_32BIT -> readInt32Sample(buffer, sampleOffset, littleEndian) * INV_INT32_SCALE_F
+                    C.ENCODING_PCM_8BIT -> ((buffer.get(sampleOffset).toInt() and 0xFF) - 128) * INV_INT8_SCALE_F
+                    else -> 0f
+                }
+                monoSum += if (sample.isFinite()) sample else 0f
+            }
+            pcmRing[pcmRingIndex] = (monoSum * invChannels).coerceIn(-4f, 4f)
+            pcmRingIndex = (pcmRingIndex + 1) and FFT_MASK
+            offset += frameBytes
+            framesSinceLastHop++
+
+            if (framesSinceLastHop >= HOP_SIZE) {
+                framesSinceLastHop -= HOP_SIZE
+                val hopPtsUs = sliceStartPresentationTimeUs +
+                    (hopStartFrameInSlice.toLong() * 1_000_000L) / sampleRateHz.coerceAtLeast(8_000).toLong()
+                computeFftFrame()
+                onSnapshot(hopPtsUs, outputBands)
+                hopStartFrameInSlice = f + 1
+            }
+        }
+    }
+
+    private fun readShortSample(buffer: ByteBuffer, offset: Int, littleEndian: Boolean): Float {
+        val b0 = buffer.get(offset).toInt() and 0xFF
+        val b1 = buffer.get(offset + 1).toInt() and 0xFF
+        val raw = if (littleEndian) (b0 or (b1 shl 8)).toShort() else ((b0 shl 8) or b1).toShort()
+        return raw.toFloat()
+    }
+
+    private fun readInt24Sample(buffer: ByteBuffer, offset: Int, littleEndian: Boolean): Float {
+        val b0 = buffer.get(offset).toInt() and 0xFF
+        val b1 = buffer.get(offset + 1).toInt() and 0xFF
+        val b2 = buffer.get(offset + 2).toInt() and 0xFF
+        val raw24 = if (littleEndian) {
+            b0 or (b1 shl 8) or (b2 shl 16)
+        } else {
+            (b0 shl 16) or (b1 shl 8) or b2
+        }
+        val signed = (raw24 shl 8) shr 8
+        return signed.toFloat()
+    }
+
+    private fun readInt32Sample(buffer: ByteBuffer, offset: Int, littleEndian: Boolean): Float {
+        val b0 = buffer.get(offset).toInt() and 0xFF
+        val b1 = buffer.get(offset + 1).toInt() and 0xFF
+        val b2 = buffer.get(offset + 2).toInt() and 0xFF
+        val b3 = buffer.get(offset + 3).toInt() and 0xFF
+        val raw = if (littleEndian) {
+            b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+        } else {
+            (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+        }
+        return raw.toFloat()
+    }
+
+    private fun readFloatSample(buffer: ByteBuffer, offset: Int, littleEndian: Boolean): Float {
+        val b0 = buffer.get(offset).toInt() and 0xFF
+        val b1 = buffer.get(offset + 1).toInt() and 0xFF
+        val b2 = buffer.get(offset + 2).toInt() and 0xFF
+        val b3 = buffer.get(offset + 3).toInt() and 0xFF
+        val bits = if (littleEndian) {
+            b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+        } else {
+            (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+        }
+        return Float.fromBits(bits)
     }
 
     private fun recomputeBandBinMappings(rateHz: Int) {
         val safeRate = rateHz.coerceAtLeast(8_000).toDouble()
-        val fMin = 55.0
-        val fMax = minOf(15_000.0, safeRate * 0.45)
+        val fMin = MIN_FREQ_HZ
+        val fMax = minOf(MAX_FREQ_HZ, safeRate * 0.45)
         val ratio = (fMax / fMin).coerceAtLeast(2.0)
 
         for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
             val fStart = fMin * ratio.pow(b.toDouble() / VisualizerAudioTap.BAND_COUNT)
             val fEnd = fMin * ratio.pow((b + 1).toDouble() / VisualizerAudioTap.BAND_COUNT)
-            val binStart = ((fStart * FFT_SIZE) / safeRate).toInt().coerceIn(1, HALF_FFT - 1)
-            val binEnd = ((fEnd * FFT_SIZE) / safeRate).toInt().coerceIn(binStart, HALF_FFT - 1)
+            val binStart = ceil((fStart * FFT_SIZE) / safeRate).toInt().coerceIn(1, HALF_FFT - 1)
+            val binEnd = (ceil((fEnd * FFT_SIZE) / safeRate).toInt() - 1).coerceIn(binStart, HALF_FFT - 1)
             bandBinStart[b] = binStart
             bandBinEnd[b] = binEnd
         }
     }
 
-    private fun analyzeSpectrumForVisualizer(
-        buffer: ByteBuffer,
-        startPos: Int,
-        byteCount: Int,
-    ) {
-        val bytesPerSample = if (pcmEncoding == C.ENCODING_PCM_16BIT) 2 else 4
-        val frameBytes = channels * bytesPerSample
-        if (frameBytes <= 0) return
-        val totalFrames = byteCount / frameBytes
-        if (totalFrames <= 0) return
-
-        val framesToRead = minOf(totalFrames, FFT_SIZE)
-        val firstFrame = totalFrames - framesToRead
-        var offset = startPos + firstFrame * frameBytes
-
-        if (pcmEncoding == C.ENCODING_PCM_16BIT) {
-            for (f in 0 until framesToRead) {
-                val mono = if (channels == 2) {
-                    val l = buffer.getShort(offset).toFloat() * INV_INT16_SCALE_F
-                    val r = buffer.getShort(offset + 2).toFloat() * INV_INT16_SCALE_F
-                    (l + r) * 0.5f
-                } else {
-                    buffer.getShort(offset).toFloat() * INV_INT16_SCALE_F
-                }
-                pcmRing[pcmRingIndex] = mono
-                pcmRingIndex = (pcmRingIndex + 1) and FFT_MASK
-                offset += frameBytes
-            }
-        } else {
-            for (f in 0 until framesToRead) {
-                val mono = if (channels == 2) {
-                    val l = buffer.getFloat(offset)
-                    val r = buffer.getFloat(offset + 4)
-                    (l + r) * 0.5f
-                } else {
-                    buffer.getFloat(offset)
-                }
-                pcmRing[pcmRingIndex] = mono
-                pcmRingIndex = (pcmRingIndex + 1) and FFT_MASK
-                offset += frameBytes
-            }
-        }
-
+    private fun computeFftFrame() {
         for (i in 0 until FFT_SIZE) {
             val ringSample = pcmRing[(pcmRingIndex + i) and FFT_MASK]
             val dst = bitReversedIndex[i]
@@ -256,66 +345,191 @@ class PcmVisualizerTapProcessor : BaseAudioProcessor() {
             halfSize = step
         }
 
-        val coherentFullScaleMag = FFT_SIZE * 0.25f
-        var framePeak = 0f
+        var framePeakDb = DB_FLOOR
         for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
             val bStart = bandBinStart[b]
             val bEnd = bandBinEnd[b]
-            var peakMag = 0f
-            var sumMag = 0f
-            var count = 0
+            var totalPower = 0.0
             for (bin in bStart..bEnd) {
-                val re = fftRe[bin]
-                val im = fftIm[bin]
-                val mag = sqrt(re * re + im * im)
-                if (mag > peakMag) peakMag = mag
-                sumMag += mag
-                count++
+                val re = fftRe[bin].toDouble()
+                val im = fftIm[bin].toDouble()
+                totalPower += re * re + im * im
             }
-            val avgMag = if (count > 0) sumMag / count.toFloat() else 0f
-            val combinedMag = peakMag * 0.50f + avgMag * 0.50f
-            val highFreqTilt = 1.0f + (b.toFloat() / VisualizerAudioTap.BAND_COUNT) * 0.45f
-            val normalizedMag = ((combinedMag * highFreqTilt) / coherentFullScaleMag).coerceAtLeast(0f)
-            val bandVal = sqrt(normalizedMag)
-            rawBandValues[b] = bandVal
-            if (bandVal > framePeak) framePeak = bandVal
+            val relPower = (totalPower / FULL_SCALE_COHERENT_POWER).coerceAtLeast(1e-12)
+            val db = (10.0 * log10(relPower)).toFloat().coerceAtLeast(DB_FLOOR)
+            bandDb[b] = db
+            if (db > framePeakDb) {
+                framePeakDb = db
+            }
         }
 
-        val dtSec = (totalFrames.toFloat() / sampleRateHz.coerceAtLeast(8_000).toFloat())
-            .coerceIn(0.002f, 0.2f)
-        if (framePeak > globalPeakEnvelope) {
-            val attackCoeff = 1f - exp(-dtSec / 0.06f)
-            globalPeakEnvelope += (framePeak - globalPeakEnvelope) * attackCoeff
+        val hopDtSec = (HOP_SIZE.toFloat() / sampleRateHz.coerceAtLeast(8_000).toFloat())
+            .coerceIn(0.005f, 0.15f)
+        if (framePeakDb > peakEnvelopeDb) {
+            val attackCoeff = 1f - exp(-hopDtSec / PEAK_ATTACK_TAU_SEC)
+            peakEnvelopeDb += (framePeakDb - peakEnvelopeDb) * attackCoeff
         } else {
-            globalPeakEnvelope = max(
-                MIN_GLOBAL_PEAK_FLOOR,
-                globalPeakEnvelope * exp(-dtSec / 3.0f),
-            )
+            val releaseFactor = exp(-hopDtSec / PEAK_RELEASE_TAU_SEC)
+            peakEnvelopeDb = MIN_PEAK_CEILING_DB + (peakEnvelopeDb - MIN_PEAK_CEILING_DB) * releaseFactor
         }
-        val effectiveRef = max(globalPeakEnvelope, MIN_GLOBAL_PEAK_FLOOR) * 1.22f
+
+        val ceilingDb = max(peakEnvelopeDb + HEADROOM_DB, MIN_PEAK_CEILING_DB)
+        val spanDb = (ceilingDb - DB_FLOOR).coerceAtLeast(24f)
 
         for (b in 0 until VisualizerAudioTap.BAND_COUNT) {
-            val target = (rawBandValues[b] / effectiveRef)
-                .coerceIn(0f, 1f)
-                .pow(1.30f)
-                .coerceIn(0f, 0.96f)
-            val prev = smoothedBands[b]
-            smoothedBands[b] = if (target > prev) {
-                prev + (target - prev) * 0.82f
+            val db = bandDb[b]
+            outputBands[b] = if (db <= DB_FLOOR + 0.05f) {
+                0f
             } else {
-                maxOf(target, prev * 0.65f)
+                ((db - DB_FLOOR) / spanDb).coerceIn(0f, 1f)
             }
         }
-
-        VisualizerAudioTap.publish(smoothedBands)
     }
 
     companion object {
-        private const val FFT_SIZE = 512
-        private const val LOG2_FFT_SIZE = 9
+        const val FFT_SIZE = 4096
+        const val HOP_SIZE = 1024
+        private const val LOG2_FFT_SIZE = 12
         private const val HALF_FFT = FFT_SIZE / 2
         private const val FFT_MASK = FFT_SIZE - 1
-        private const val MIN_GLOBAL_PEAK_FLOOR = 0.42f
+
+        private const val MIN_FREQ_HZ = 40.0
+        private const val MAX_FREQ_HZ = 16_000.0
+        private const val DB_FLOOR = -70f
+        private const val DEFAULT_PEAK_DB = -10f
+        private const val MIN_PEAK_CEILING_DB = -12f
+        private const val HEADROOM_DB = 2.0f
+        private const val PEAK_ATTACK_TAU_SEC = 0.05f
+        private const val PEAK_RELEASE_TAU_SEC = 3.0f
+
+        private const val FULL_SCALE_COHERENT_POWER = 0.09375 * FFT_SIZE * FFT_SIZE
+        private const val INV_INT8_SCALE_F = 1.0f / 128.0f
         private const val INV_INT16_SCALE_F = 1.0f / 32768.0f
+        private const val INV_INT24_SCALE_F = 1.0f / 8388608.0f
+        private const val INV_INT32_SCALE_F = 1.0f / 2147483648.0f
+    }
+}
+
+/**
+ * [ForwardingAudioSink] wrapping [androidx.media3.exoplayer.audio.DefaultAudioSink] to analyze
+ * newly written PCM buffers exactly once per byte range and tag each 1024-frame hop snapshot with
+ * its presentation timestamp. Recording [AudioSink.getCurrentPositionUs] keeps the visual spectrum
+ * frame-locked to what the listener actually hears from AudioTrack.
+ */
+@UnstableApi
+class SyncingVisualizerAudioSink(
+    delegate: AudioSink,
+    private val isPrimarySink: () -> Boolean,
+) : ForwardingAudioSink(delegate) {
+
+    private val analyzer = AudioSpectrumAnalyzer()
+    private var lastBufferRef: ByteBuffer? = null
+    private var lastAnalyzedPos: Int = 0
+    private var bufferInitialStartPos: Int = 0
+
+    override fun configure(
+        inputFormat: Format,
+        specifiedBufferSize: Int,
+        outputChannels: IntArray?,
+    ) {
+        super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        val encoding = if (inputFormat.pcmEncoding != Format.NO_VALUE) {
+            inputFormat.pcmEncoding
+        } else {
+            C.ENCODING_PCM_16BIT
+        }
+        analyzer.configure(
+            sampleRateHz = inputFormat.sampleRate,
+            channels = inputFormat.channelCount,
+            pcmEncoding = encoding,
+        )
+        resetBufferTracking()
+    }
+
+    override fun handleBuffer(
+        buffer: ByteBuffer,
+        presentationTimeUs: Long,
+        encodedAccessUnitCount: Int,
+    ): Boolean {
+        val posBefore = buffer.position()
+        val limit = buffer.limit()
+        val fullyHandled = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val posAfter = buffer.position()
+
+        val isSameBuffer = buffer === lastBufferRef
+        if (!isSameBuffer) {
+            bufferInitialStartPos = posBefore
+        }
+
+        val analyzeStart: Int
+        val analyzeEnd: Int
+        when {
+            posAfter > posBefore -> {
+                analyzeStart = if (isSameBuffer) maxOf(posBefore, lastAnalyzedPos) else posBefore
+                analyzeEnd = posAfter
+            }
+            fullyHandled && posBefore < limit && (!isSameBuffer || posBefore >= lastAnalyzedPos) -> {
+                analyzeStart = posBefore
+                analyzeEnd = limit
+            }
+            else -> {
+                analyzeStart = posBefore
+                analyzeEnd = posBefore
+            }
+        }
+
+        if (analyzeEnd > analyzeStart && isPrimarySink()) {
+            val consumedOffsetBytes = (analyzeStart - bufferInitialStartPos).coerceAtLeast(0)
+            val slicePtsUs = presentationTimeUs + analyzer.bytesToDurationUs(consumedOffsetBytes)
+            analyzer.analyzePcmSlice(
+                buffer = buffer,
+                startOffset = analyzeStart,
+                byteCount = analyzeEnd - analyzeStart,
+                sliceStartPresentationTimeUs = slicePtsUs,
+            ) { hopPtsUs, bands ->
+                VisualizerAudioTap.pushSnapshot(hopPtsUs, bands)
+            }
+        }
+
+        if (fullyHandled) {
+            resetBufferTracking()
+        } else {
+            lastBufferRef = buffer
+            lastAnalyzedPos = maxOf(posBefore, analyzeEnd)
+        }
+
+        return fullyHandled
+    }
+
+    override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+        val posUs = super.getCurrentPositionUs(sourceEnded)
+        if (posUs != AudioSink.CURRENT_POSITION_NOT_SET && posUs >= 0L && isPrimarySink()) {
+            VisualizerAudioTap.updateHeardPositionUs(posUs)
+        }
+        return posUs
+    }
+
+    override fun flush() {
+        super.flush()
+        resetBufferTracking()
+        analyzer.reset()
+        if (isPrimarySink()) {
+            VisualizerAudioTap.clear()
+        }
+    }
+
+    override fun reset() {
+        super.reset()
+        resetBufferTracking()
+        analyzer.reset()
+        if (isPrimarySink()) {
+            VisualizerAudioTap.clear()
+        }
+    }
+
+    private fun resetBufferTracking() {
+        lastBufferRef = null
+        lastAnalyzedPos = 0
+        bufferInitialStartPos = 0
     }
 }

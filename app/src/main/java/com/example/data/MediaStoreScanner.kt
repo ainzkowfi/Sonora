@@ -125,14 +125,13 @@ object MediaStoreScanner {
                 val filePath = cursor.getString(dataCol).orEmpty()
                 val file = File(filePath)
                 val folderPath = normalizeFolderPath(file.parent.orEmpty())
+                val fileName = cursor.getString(displayNameCol) ?: file.name
 
-                if (autoIgnoreSystemAudio) {
-                    if (isAutoIgnoredPath(filePath)) continue
-                    if (isInNoMediaDirectory(folderPath, noMediaFolderCache)) continue
-                }
+                if (isInNoMediaDirectory(folderPath, noMediaFolderCache)) continue
+                if (hasDisallowedAudioExtension(filePath, fileName)) continue
+                if (autoIgnoreSystemAudio && isAutoIgnoredPath(filePath)) continue
 
                 val folderName = file.parentFile?.name?.takeIf { it.isNotBlank() } ?: "Music"
-                val fileName = cursor.getString(displayNameCol) ?: file.name
 
                 val rawTitle = cursor.getString(titleCol).orEmpty().trim()
                 val title = rawTitle.ifEmpty { fileName.substringBeforeLast('.') }.ifEmpty { "Unknown Track" }
@@ -175,7 +174,7 @@ object MediaStoreScanner {
         val visibleTracks = if (normalizedExcluded.isEmpty()) {
             sortedAll
         } else {
-            sortedAll.filterNot { normalizeFolderPath(it.folderPath) in normalizedExcluded }
+            sortedAll.filterNot { isFolderExcluded(it.folderPath, normalizedExcluded) }
         }
 
         val allDeviceFolders = buildFoldersFromTracks(sortedAll)
@@ -554,6 +553,24 @@ object MediaStoreScanner {
     }
 
     fun normalizeFolderPath(path: String): String = path.trimEnd('/')
+
+    fun isFolderExcluded(folderPath: String, normalizedExcluded: Set<String>): Boolean {
+        if (normalizedExcluded.isEmpty()) return false
+        val normalized = normalizeFolderPath(folderPath).lowercase()
+        if (normalized.isEmpty()) return false
+        return normalizedExcluded.any { excluded ->
+            val ex = normalizeFolderPath(excluded).lowercase()
+            ex.isNotEmpty() && (normalized == ex || normalized.startsWith("$ex/"))
+        }
+    }
+
+    private val DISALLOWED_AUDIO_EXTENSIONS = setOf("amr", "3gp", "awb")
+
+    private fun hasDisallowedAudioExtension(filePath: String, fileName: String): Boolean {
+        val extFromPath = filePath.substringAfterLast('.', "").lowercase()
+        val extFromName = fileName.substringAfterLast('.', "").lowercase()
+        return extFromPath in DISALLOWED_AUDIO_EXTENSIONS || extFromName in DISALLOWED_AUDIO_EXTENSIONS
+    }
 
     private fun isInNoMediaDirectory(
         folderPath: String,

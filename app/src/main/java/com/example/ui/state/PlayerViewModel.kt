@@ -213,6 +213,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     mediaController = controller
                     controller.addListener(playerListener)
                     syncFullControllerState(controller)
+                    purgeDisallowedFromPlayer()
                     maybeRestoreLastPlaybackSnapshot()
                     if (pendingControllerActions.isNotEmpty()) {
                         val queued = pendingControllerActions.toList()
@@ -324,6 +325,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     MediaStoreScanner.normalizeFolderPath(it.folderPath)
                 }.toSet()
                 val excludedChanged = newExcludedSet != excludedFolderPaths
+                val hiddenChanged = bundle.hiddenTracks != hiddenTrackIdsSet
                 val autoIgnoreChanged = hasReceivedInitialSettings &&
                     bundle.settings.autoIgnoreSystemAudioEnabled != autoIgnoreSystemAudio
                 hasReceivedInitialSettings = true
@@ -351,7 +353,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     }
                     val visibleTracks = sourceTracks.filterNot {
                         it.id in bundle.hiddenTracks ||
-                            MediaStoreScanner.normalizeFolderPath(it.folderPath) in newExcludedSet
+                            MediaStoreScanner.isFolderExcluded(it.folderPath, newExcludedSet)
                     }
                     val updatedQueue = state.queue.map { track ->
                         MediaStoreScanner.applyTrackOverride(track, bundle.trackOverrides[track.id])
@@ -431,6 +433,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     )
                 }
 
+                if (excludedChanged || hiddenChanged) {
+                    purgeDisallowedFromPlayer()
+                }
                 if (_uiState.value.hasAudioPermission &&
                     (autoIgnoreChanged || (excludedChanged && allScannedTracks.isEmpty()))
                 ) {
@@ -547,6 +552,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     )
                 )
             }
+            purgeDisallowedFromPlayer()
             maybeRestoreLastPlaybackSnapshot()
         }
     }
@@ -698,7 +704,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
         viewModelScope.launch {
             repository.excludeFolder(normalized, resolvedName)
-            if (_uiState.value.selectedFolderPath == normalized) {
+            val openFolder = _uiState.value.selectedFolderPath
+            if (openFolder != null && MediaStoreScanner.isFolderExcluded(openFolder, setOf(normalized))) {
                 onOpenFolder(null, "")
             }
         }
@@ -1414,6 +1421,72 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         )
     }
 
+    private fun isTrackDisallowed(
+        track: AudioTrack,
+        hiddenIds: Set<Long> = hiddenTrackIdsSet,
+        excludedPaths: Set<String> = excludedFolderPaths,
+    ): Boolean {
+        return track.id in hiddenIds ||
+            MediaStoreScanner.isFolderExcluded(track.folderPath, excludedPaths)
+    }
+
+    internal fun purgeDisallowedFromPlayer() {
+        if (allScannedTracks.isEmpty()) return
+        val scannedById = allScannedTracks.associateBy { it.id }
+        val visibleById = scannedById.filterValues { !isTrackDisallowed(it) }
+        val controller = mediaController?.takeIf { it.isConnected }
+        if (controller != null) {
+            var removedAny = false
+            for (idx in (controller.mediaItemCount - 1) downTo 0) {
+                val trackId = controller.getMediaItemAt(idx).mediaId.toLongOrNull()
+                val scannedTrack = trackId?.let { scannedById[it] }
+                if (scannedTrack == null || isTrackDisallowed(scannedTrack)) {
+                    controller.removeMediaItem(idx)
+                    removedAny = true
+                }
+            }
+            if (controller.mediaItemCount == 0) {
+                if (removedAny) {
+                    controller.pause()
+                    controller.stop()
+                }
+                _uiState.update {
+                    it.copy(
+                        queue = emptyList(),
+                        currentQueueIndex = -1,
+                        currentTrack = null,
+                        isPlaying = false,
+                        positionMs = 0L,
+                        durationMs = 0L,
+                    )
+                }
+                return
+            }
+            val rebuiltQueue = (0 until controller.mediaItemCount).mapNotNull { idx ->
+                controller.getMediaItemAt(idx).mediaId.toLongOrNull()?.let { visibleById[it] }
+            }
+            _uiState.update { it.copy(queue = rebuiltQueue) }
+            syncActiveTrackFromPlayer()
+        } else {
+            val currentQueue = _uiState.value.queue
+            if (currentQueue.isNotEmpty()) {
+                val filteredQueue = currentQueue.filter { visibleById.containsKey(it.id) }
+                if (filteredQueue.size != currentQueue.size) {
+                    val activeId = _uiState.value.currentTrack?.id
+                    val nextIdx = activeId?.let { id -> filteredQueue.indexOfFirst { it.id == id } } ?: -1
+                    _uiState.update {
+                        it.copy(
+                            queue = filteredQueue,
+                            currentQueueIndex = nextIdx,
+                            currentTrack = filteredQueue.getOrNull(nextIdx),
+                            isPlaying = if (nextIdx >= 0) it.isPlaying else false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun syncActiveTrackFromPlayer(reason: Int? = null) {
         val player = mediaController ?: return
         syncAnchorFromPlayer()
@@ -1421,10 +1494,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val mediaId = player.currentMediaItem?.mediaId?.toLongOrNull()
 
         val state = _uiState.value
-        val knownTracksById = allScannedTracks.ifEmpty { state.tracks }.associateBy { it.id }
-        val resolvedQueue = if (state.queue.isEmpty() && player.mediaItemCount > 0 && knownTracksById.isNotEmpty()) {
+        val visibleTracksById = if (allScannedTracks.isEmpty()) {
+            state.tracks.associateBy { it.id }
+        } else {
+            allScannedTracks.filterNot { isTrackDisallowed(it) }.associateBy { it.id }
+        }
+        val resolvedQueue = if (player.mediaItemCount > 0 &&
+            visibleTracksById.isNotEmpty() &&
+            (state.queue.isEmpty() || state.queue.size != player.mediaItemCount)
+        ) {
             (0 until player.mediaItemCount).mapNotNull { i ->
-                player.getMediaItemAt(i).mediaId.toLongOrNull()?.let { knownTracksById[it] }
+                player.getMediaItemAt(i).mediaId.toLongOrNull()?.let { visibleTracksById[it] }
             }
         } else {
             state.queue
@@ -1432,7 +1512,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         val matchedTrack = resolvedQueue.getOrNull(index)
             ?: state.tracks.firstOrNull { it.id == mediaId }
-            ?: allScannedTracks.firstOrNull { it.id == mediaId }
+            ?: visibleTracksById[mediaId]
 
         val oldIndex = state.currentQueueIndex
         val isNaturalTimelineAdvance = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
@@ -1499,7 +1579,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private fun maybeRestoreLastPlaybackSnapshot() {
         if (attemptedColdRestore || userInteractedBeforeColdRestore) return
         val controller = mediaController ?: return
-        val availableTracks = allScannedTracks.ifEmpty { _uiState.value.tracks }
+        val availableTracks = if (allScannedTracks.isEmpty()) {
+            _uiState.value.tracks.filterNot { isTrackDisallowed(it) }
+        } else {
+            allScannedTracks.filterNot { isTrackDisallowed(it) }
+        }
         if (availableTracks.isEmpty()) return
 
         attemptedColdRestore = true
@@ -1742,8 +1826,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         favoriteTrackIds: Set<Long>,
     ): HomeStats {
         val trackById = tracks.associateBy { it.id }
-        val totalListeningMs = statsById.values.sumOf { it.totalListeningDurationMs }
         val likedSongsCount = tracks.count { it.id in favoriteTrackIds }
+        val losslessTracksCount = tracks.count { track ->
+            val ext = track.fileName.substringAfterLast('.', "").lowercase()
+            ext in LOSSLESS_EXTENSIONS
+        }
 
         val trackSummaries = statsById.values.mapNotNull { stat ->
             val track = trackById[stat.trackId] ?: return@mapNotNull null
@@ -1754,6 +1841,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 totalListeningDurationMs = stat.totalListeningDurationMs,
             )
         }
+        val totalListeningMs = trackSummaries.sumOf { it.totalListeningDurationMs }
 
         val mostPlayed = trackSummaries
             .filter { it.playCount > 0 }
@@ -1763,6 +1851,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     .thenByDescending { it.lastPlayedTimestamp }
             )
             .take(5)
+
+        val nowMs = System.currentTimeMillis()
+        val cutoff30Days = nowMs - 30L * 86_400_000L
+        val cutoff7Days = nowMs - 7L * 86_400_000L
+
+        fun buildPeriodStats(cutoffMs: Long): HomePeriodStats {
+            val inPeriod = trackSummaries.filter { it.lastPlayedTimestamp >= cutoffMs }
+            return HomePeriodStats(
+                listeningDurationMs = inPeriod.sumOf { it.totalListeningDurationMs },
+                mostPlayedTracks = inPeriod
+                    .filter { it.playCount > 0 }
+                    .sortedWith(
+                        compareByDescending<TrackPlaySummary> { it.playCount }
+                            .thenByDescending { it.totalListeningDurationMs }
+                            .thenByDescending { it.lastPlayedTimestamp }
+                    )
+                    .take(5),
+            )
+        }
 
         val recentlyPlayed = trackSummaries
             .filter { it.lastPlayedTimestamp > 0L }
@@ -1800,13 +1907,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         return HomeStats(
             totalTracks = tracks.size,
+            losslessTracksCount = losslessTracksCount,
             totalListeningDurationMs = totalListeningMs,
             likedSongsCount = likedSongsCount,
             favoriteTrack = favoriteTrack,
             favoriteArtist = favoriteArtist,
             mostPlayedTracks = mostPlayed,
             recentlyPlayedTracks = recentlyPlayed,
+            last30Days = buildPeriodStats(cutoff30Days),
+            last7Days = buildPeriodStats(cutoff7Days),
         )
+    }
+
+    private companion object {
+        private val LOSSLESS_EXTENSIONS = setOf("flac", "alac", "wav", "aiff", "aif", "ape", "wv", "dsf", "dff")
     }
 
     private fun AudioTrack.toMediaItem(): MediaItem {

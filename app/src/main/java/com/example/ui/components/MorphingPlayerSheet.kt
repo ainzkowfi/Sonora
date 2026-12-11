@@ -1,10 +1,6 @@
 package com.example.ui.components
 
-import android.Manifest
-import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -40,6 +36,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.snapTo
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -91,7 +88,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
@@ -126,6 +122,8 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -143,19 +141,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp as lerpFloat
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.AudioTrack
 import com.example.playback.AudioSpec
-import com.example.playback.PostMixVisualizerEngine
 import com.example.playback.SleepTimerOption
 import com.example.ui.state.AppTab
 import com.example.ui.state.LibrarySubTab
@@ -180,6 +174,11 @@ enum class PlayerSheetState {
     Expanded,
 }
 
+enum class QueueSheetAnchor {
+    Collapsed,
+    Expanded,
+}
+
 private const val SILKY_MORPH_DAMPING = 0.90f
 private const val SILKY_MORPH_STIFFNESS = 75f
 private const val MAX_CLAMPED_FLICK_VELOCITY = 500f
@@ -200,7 +199,6 @@ fun MorphingPlayerSheet(
     val haptic = LocalHapticFeedback.current
     val latestOnProgress by rememberUpdatedState(onExpandProgressChanged)
 
-    var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showAudioSpecPopover by remember { mutableStateOf(false) }
     var showEditMetadataSheet by remember { mutableStateOf(false) }
@@ -226,6 +224,15 @@ fun MorphingPlayerSheet(
             decayAnimationSpec = decaySpec,
         )
     }
+    val queueAnchoredState = remember(density) {
+        AnchoredDraggableState(
+            initialValue = QueueSheetAnchor.Collapsed,
+            positionalThreshold = { totalDistance: Float -> totalDistance * 0.30f },
+            velocityThreshold = { with(density) { 120.dp.toPx() }.coerceAtMost(400f) },
+            snapAnimationSpec = silkyMorphSpring,
+            decayAnimationSpec = decaySpec,
+        )
+    }
 
     val statusTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -247,6 +254,9 @@ fun MorphingPlayerSheet(
                 .toPx()
                 .coerceAtLeast(1f)
         }
+        val queueDragRangePx = with(density) {
+            (totalHeight * 0.52f).toPx().coerceAtLeast(1f)
+        }
 
         LaunchedEffect(dragRangePx) {
             anchoredState.updateAnchors(
@@ -257,11 +267,35 @@ fun MorphingPlayerSheet(
             )
         }
 
+        LaunchedEffect(queueDragRangePx) {
+            queueAnchoredState.updateAnchors(
+                DraggableAnchors {
+                    QueueSheetAnchor.Collapsed at queueDragRangePx
+                    QueueSheetAnchor.Expanded at 0f
+                }
+            )
+        }
+
         val rawOffset = anchoredState.offset
         val progress = if (rawOffset.isNaN() || dragRangePx <= 1f) {
             if (anchoredState.currentValue == PlayerSheetState.Expanded) 1f else 0f
         } else {
             (1f - (rawOffset / dragRangePx)).coerceIn(0f, 1f)
+        }
+
+        val rawQueueOffset = queueAnchoredState.offset
+        val queueProgress = if (rawQueueOffset.isNaN() || queueDragRangePx <= 1f) {
+            if (queueAnchoredState.currentValue == QueueSheetAnchor.Expanded) 1f else 0f
+        } else {
+            (1f - (rawQueueOffset / queueDragRangePx)).coerceIn(0f, 1f)
+        }
+        val effectiveQueueProgress = queueProgress * ((progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
+        val q = effectiveQueueProgress
+
+        LaunchedEffect(progress) {
+            if (progress < 0.25f && queueAnchoredState.currentValue == QueueSheetAnchor.Expanded) {
+                queueAnchoredState.snapTo(QueueSheetAnchor.Collapsed)
+            }
         }
 
         LaunchedEffect(anchoredState, dragRangePx) {
@@ -277,12 +311,24 @@ fun MorphingPlayerSheet(
             }
         }
 
-        BackHandler(enabled = progress > 0.05f || anchoredState.targetValue == PlayerSheetState.Expanded) {
-            if (state.isLyricsExpanded) {
-                callbacks.onCloseLyrics()
-            } else {
-                scope.launch {
-                    anchoredState.animateTo(PlayerSheetState.Collapsed)
+        BackHandler(
+            enabled = progress > 0.05f ||
+                anchoredState.targetValue == PlayerSheetState.Expanded ||
+                effectiveQueueProgress > 0.05f,
+        ) {
+            when {
+                effectiveQueueProgress > 0.05f -> {
+                    scope.launch {
+                        queueAnchoredState.animateTo(QueueSheetAnchor.Collapsed)
+                    }
+                }
+                state.isLyricsExpanded -> {
+                    callbacks.onCloseLyrics()
+                }
+                else -> {
+                    scope.launch {
+                        anchoredState.animateTo(PlayerSheetState.Collapsed)
+                    }
                 }
             }
         }
@@ -319,12 +365,20 @@ fun MorphingPlayerSheet(
         val topHandleBottomY = statusTopPadding + 8.dp + 4.dp
         val heroTopY = topHandleBottomY + 32.dp
         val bottomNavSafePad = navBottomPadding + 16.dp
-        val lowerStackHeight = 264.dp // 24dp + 56dp scrubber + 32dp + 72dp transport + 32dp + 48dp utilities
+        val bottomSafeEdge = totalHeight - navBottomPadding - 12.dp
+        val queueHandleRowHeight = 20.dp
+        val utilitiesHeight = 48.dp
+        val transportHeight = 72.dp
+        val scrubberHeight = 64.dp
+        val queueHandleY0 = bottomSafeEdge - queueHandleRowHeight
+        val utilitiesY0 = queueHandleY0 - 4.dp - utilitiesHeight
+        val transportY0 = utilitiesY0 - 24.dp - transportHeight
+        val scrubberY0 = transportY0 - 26.dp - scrubberHeight
         val expandedTitleRowHeight = 52.dp
-        val expandedTitleY = (totalHeight - bottomNavSafePad - lowerStackHeight - expandedTitleRowHeight)
-            .coerceAtLeast(heroTopY + 160.dp + 32.dp)
+        val expandedTitleY = (scrubberY0 - 24.dp - expandedTitleRowHeight)
+            .coerceAtLeast(heroTopY + 160.dp + 24.dp)
 
-        val availableHeroVertical = (expandedTitleY - heroTopY - 32.dp).coerceAtLeast(160.dp)
+        val availableHeroVertical = (expandedTitleY - heroTopY - 28.dp).coerceAtLeast(160.dp)
         val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
         val heroTargetX = (totalWidth - heroTargetSize) / 2f
         val heroTargetY = heroTopY + ((availableHeroVertical - heroTargetSize) / 2f).coerceAtLeast(0.dp)
@@ -333,12 +387,26 @@ fun MorphingPlayerSheet(
         val lyricsCoverX = 24.dp
         val lyricsCoverY = topHandleBottomY + 8.dp
 
-        val expandedCoverSize = lerp(heroTargetSize, lyricsCoverSize, lyricsFraction)
-        val expandedCoverX = lerp(heroTargetX, lyricsCoverX, lyricsFraction)
-        val expandedCoverY = lerp(heroTargetY, lyricsCoverY, lyricsFraction)
-        val expandedCoverRadius = lerp(18.dp, 8.dp, lyricsFraction)
+        // Compact Header Coordinates (q = 1f when Queue is pulled up)
+        val compactRowTopY = topHandleBottomY + 12.dp
+        val compactCoverSize = 52.dp
+        val compactCoverX = 20.dp
+        val compactCoverY = compactRowTopY
+        val compactCoverRadius = 10.dp
+        val compactScrubberTopY = compactRowTopY + compactCoverSize + 8.dp
+        val compactHeaderBottomY = compactScrubberTopY + scrubberHeight + 8.dp
 
-        // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics)
+        val heroOrLyricsCoverSize = lerp(heroTargetSize, lyricsCoverSize, lyricsFraction)
+        val heroOrLyricsCoverX = lerp(heroTargetX, lyricsCoverX, lyricsFraction)
+        val heroOrLyricsCoverY = lerp(heroTargetY, lyricsCoverY, lyricsFraction)
+        val heroOrLyricsCoverRadius = lerp(18.dp, 8.dp, lyricsFraction)
+
+        val expandedCoverSize = lerp(heroOrLyricsCoverSize, compactCoverSize, q)
+        val expandedCoverX = lerp(heroOrLyricsCoverX, compactCoverX, q)
+        val expandedCoverY = lerp(heroOrLyricsCoverY, compactCoverY, q)
+        val expandedCoverRadius = lerp(heroOrLyricsCoverRadius, compactCoverRadius, q)
+
+        // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics/CompactQueue)
         val miniCoverSize = 48.dp
         val miniCoverX = 16.dp
         val miniCoverY = (ThemeTokens.MiniPlayerHeight - miniCoverSize) / 2f
@@ -359,13 +427,22 @@ fun MorphingPlayerSheet(
         val lyricsRightReserve = if (state.lyrics?.isSynced == true) 112.dp else 56.dp
         val lyricsTitleWidth = (totalWidth - lyricsTitleX - 24.dp - lyricsRightReserve).coerceAtLeast(100.dp)
 
-        val titleX = lerp(miniTitleX, lerp(heroTitleX, lyricsTitleX, lyricsFraction), progress)
-        val titleY = lerp(miniTitleY, lerp(expandedTitleY, lyricsTitleY, lyricsFraction), progress)
-        val titleWidth = lerp(miniTitleWidth, lerp(heroTitleWidth, lyricsTitleWidth, lyricsFraction), progress)
-        val titleBoxHeight = lerp(42.dp, lerp(expandedTitleRowHeight, 44.dp, lyricsFraction), progress)
+        val compactTitleX = compactCoverX + compactCoverSize + 12.dp
+        val compactTitleY = compactRowTopY + 4.dp
+        val compactTitleWidth = (totalWidth - compactTitleX - 152.dp).coerceAtLeast(88.dp)
 
-        val titleFontSp = lerpFloat(14.5f, lerpFloat(22f, 16f, lyricsFraction), progress)
-        val subtitleFontSp = lerpFloat(12f, lerpFloat(16f, 13f, lyricsFraction), progress)
+        val expandedFinalTitleX = lerp(lerp(heroTitleX, lyricsTitleX, lyricsFraction), compactTitleX, q)
+        val expandedFinalTitleY = lerp(lerp(expandedTitleY, lyricsTitleY, lyricsFraction), compactTitleY, q)
+        val expandedFinalTitleWidth = lerp(lerp(heroTitleWidth, lyricsTitleWidth, lyricsFraction), compactTitleWidth, q)
+        val expandedFinalTitleBoxHeight = lerp(lerp(expandedTitleRowHeight, 44.dp, lyricsFraction), 44.dp, q)
+
+        val titleX = lerp(miniTitleX, expandedFinalTitleX, progress)
+        val titleY = lerp(miniTitleY, expandedFinalTitleY, progress)
+        val titleWidth = lerp(miniTitleWidth, expandedFinalTitleWidth, progress)
+        val titleBoxHeight = lerp(42.dp, expandedFinalTitleBoxHeight, progress)
+
+        val titleFontSp = lerpFloat(14.5f, lerpFloat(lerpFloat(22f, 16f, lyricsFraction), 15.5f, q), progress)
+        val subtitleFontSp = lerpFloat(12f, lerpFloat(lerpFloat(16f, 13f, lyricsFraction), 12.5f, q), progress)
 
         val isFavorite = activeTrack.id in state.favoriteTrackIds
         val swipeDeltaDp = with(density) { (animatedMiniSwipe * (1f - progress)).toDp() }
@@ -469,6 +546,59 @@ fun MorphingPlayerSheet(
         val verticalDragState = rememberDraggableState { delta ->
             anchoredState.dispatchRawDelta(delta)
         }
+        val queueVerticalDragState = rememberDraggableState { delta ->
+            queueAnchoredState.dispatchRawDelta(delta)
+        }
+        val queueNestedScroll = remember(queueAnchoredState, queueDragRangePx) {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    val deltaY = available.y
+                    return if (deltaY < 0f && !queueAnchoredState.offset.isNaN() && queueAnchoredState.offset > 0.5f) {
+                        val consumed = queueAnchoredState.dispatchRawDelta(deltaY)
+                        Offset(0f, consumed)
+                    } else {
+                        Offset.Zero
+                    }
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    val deltaY = available.y
+                    return if (deltaY > 0f) {
+                        val handled = queueAnchoredState.dispatchRawDelta(deltaY)
+                        Offset(0f, handled)
+                    } else {
+                        Offset.Zero
+                    }
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    val off = queueAnchoredState.offset
+                    return if (!off.isNaN() && off > 0.5f) {
+                        queueAnchoredState.settle(
+                            available.y.coerceIn(-MAX_CLAMPED_FLICK_VELOCITY, MAX_CLAMPED_FLICK_VELOCITY)
+                        )
+                        available
+                    } else {
+                        Velocity.Zero
+                    }
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    val off = queueAnchoredState.offset
+                    if (!off.isNaN() && off > 0.5f) {
+                        queueAnchoredState.settle(
+                            available.y.coerceIn(-MAX_CLAMPED_FLICK_VELOCITY, MAX_CLAMPED_FLICK_VELOCITY)
+                        )
+                        return available
+                    }
+                    return Velocity.Zero
+                }
+            }
+        }
 
         // ONE Unified Morphing Rectangle Container (0.dp margins, 0.dp radius)
         Box(
@@ -481,6 +611,7 @@ fun MorphingPlayerSheet(
                 .draggable(
                     orientation = Orientation.Vertical,
                     state = verticalDragState,
+                    enabled = effectiveQueueProgress <= 0.02f,
                     onDragStopped = { velocity ->
                         val clampedVelocity = velocity.coerceIn(
                             -MAX_CLAMPED_FLICK_VELOCITY,
@@ -641,7 +772,7 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 3: Full-Screen Chrome & Controls
+            // Layer 3: Full-Screen Chrome, Morphed Compact Header Controls & Drag-Up Queue Body
             if (fullControlsAlpha > 0.01f) {
                 Box(
                     modifier = Modifier
@@ -650,6 +781,28 @@ fun MorphingPlayerSheet(
                             alpha = fullControlsAlpha
                         },
                 ) {
+                    // Compact Header OLED backdrop + downward drag area when queue is expanded
+                    if (q > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(compactHeaderBottomY)
+                                .background(ThemeTokens.OledBlack.copy(alpha = (q * 0.96f).coerceIn(0f, 1f)))
+                                .draggable(
+                                    orientation = Orientation.Vertical,
+                                    state = queueVerticalDragState,
+                                    enabled = q > 0.05f,
+                                    onDragStopped = { velocity ->
+                                        val clamped = velocity.coerceIn(
+                                            -MAX_CLAMPED_FLICK_VELOCITY,
+                                            MAX_CLAMPED_FLICK_VELOCITY,
+                                        )
+                                        scope.launch { queueAnchoredState.settle(clamped) }
+                                    },
+                                ),
+                        )
+                    }
+
                     // Subtle Top Drag-Handle Pill (32dp x 4dp, 8dp below statusBarsPadding)
                     Box(
                         modifier = Modifier
@@ -663,11 +816,12 @@ fun MorphingPlayerSheet(
                     )
 
                     // Lyrics Mode -> Offset Chip (when synced) + Search Lyrics Icon in Top-Right Docked Header
-                    if (state.isLyricsExpanded) {
+                    if (state.isLyricsExpanded && q < 0.25f) {
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .padding(top = topHandleBottomY + 6.dp, end = 20.dp),
+                                .padding(top = topHandleBottomY + 6.dp, end = 20.dp)
+                                .graphicsLayer { alpha = (1f - q * 4f).coerceIn(0f, 1f) },
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -733,7 +887,7 @@ fun MorphingPlayerSheet(
 
                     // Synced Lyrics Viewport with Smooth Fade + Scale Entry
                     AnimatedVisibility(
-                        visible = state.isLyricsExpanded,
+                        visible = state.isLyricsExpanded && q < 0.25f,
                         enter = fadeIn(animationSpec = tween(durationMillis = 380)) +
                             scaleIn(initialScale = 0.96f, animationSpec = tween(durationMillis = 380)),
                         exit = fadeOut(animationSpec = tween(durationMillis = 240)),
@@ -744,7 +898,8 @@ fun MorphingPlayerSheet(
                                 bottom = bottomNavSafePad + 240.dp,
                                 start = 24.dp,
                                 end = 24.dp,
-                            ),
+                            )
+                            .graphicsLayer { alpha = (1f - q * 4f).coerceIn(0f, 1f) },
                     ) {
                         val activeDragPosMs by remember(effectiveDurationMs) {
                             derivedStateOf {
@@ -784,27 +939,27 @@ fun MorphingPlayerSheet(
                         )
                     }
 
-                    // Bottom Controls Column: Title/Heart Row + 24dp + Scrubber + 32dp + Transport + 32dp + Utilities + 16dp bottom
-                    Column(
+                    // --- Fading-out Now Playing elements (Heart, Shuffle, Repeat, Utilities, Queue Drag Handle) ---
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(start = 24.dp, end = 24.dp, bottom = 16.dp)
+                            .fillMaxSize()
                             .graphicsLayer {
                                 scaleX = fullControlsScale
                                 scaleY = fullControlsScale
                             },
                     ) {
-                        if (!state.isLyricsExpanded) {
-                            Row(
+                        val fadeOutControlAlpha = (1f - q * 2.5f).coerceIn(0f, 1f)
+                        val centerY0 = transportY0 + transportHeight / 2f
+
+                        if (!state.isLyricsExpanded && fadeOutControlAlpha > 0.01f) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(expandedTitleRowHeight),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    .offset(
+                                        x = totalWidth - 24.dp - 40.dp,
+                                        y = expandedTitleY + 6.dp,
+                                    )
+                                    .graphicsLayer { alpha = fadeOutControlAlpha * (1f - lyricsFraction) },
                             ) {
-                                Spacer(modifier = Modifier.weight(1f))
                                 AnimatedFavoriteHeartButton(
                                     isFavorite = isFavorite,
                                     burstTrigger = titleHeartBurstTrigger,
@@ -818,33 +973,15 @@ fun MorphingPlayerSheet(
                                     modifier = Modifier.testTag("full_player_favorite_button"),
                                 )
                             }
-                            Spacer(modifier = Modifier.height(24.dp))
                         }
 
-                        // 120Hz / 4Hz Adaptive Frame-Synced Thicker Scrubber (6.dp -> 10.dp) with 8.dp timestamp gap
-                        FrameSyncedScrubber(
-                            durationMs = effectiveDurationMs,
-                            framePosMsState = framePosMsState,
-                            isDraggingState = isScrubberDraggingState,
-                            dragFractionState = scrubberDragFractionState,
-                            displayedFraction = displayedFraction,
-                            onCancelMorph = { morphJobState.value?.cancel() },
-                            onMorphToFraction = ::launchFractionMorph,
-                            onSeekTo = callbacks::onSeekTo,
-                        )
-
-                        Spacer(modifier = Modifier.height(32.dp))
-
-                        // 5-Button Transport Row: [Shuffle] — [Previous] — [Morphing Play/Pause] — [Next] — [Repeat]
-                        val repeatActive = state.repeatMode != RepeatModeState.OFF
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        if (fadeOutControlAlpha > 0.01f) {
+                            val repeatActive = state.repeatMode != RepeatModeState.OFF
                             Box(
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .offset(x = 24.dp, y = centerY0 - 24.dp)
+                                    .size(48.dp)
+                                    .graphicsLayer { alpha = fadeOutControlAlpha }
                                     .tactilePress { callbacks.onToggleShuffle() }
                                     .testTag("full_shuffle_button"),
                                 contentAlignment = Alignment.Center,
@@ -859,101 +996,9 @@ fun MorphingPlayerSheet(
 
                             Box(
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .tactilePress { callbacks.onSkipPrevious() }
-                                    .testTag("full_prev_button"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.SkipPrevious,
-                                    contentDescription = "Previous",
-                                    tint = ThemeTokens.TextPrimary,
-                                    modifier = Modifier.size(38.dp),
-                                )
-                            }
-
-                            val playPauseInteraction = remember { MutableInteractionSource() }
-                            val isPlayPausePressed by playPauseInteraction.collectIsPressedAsState()
-                            val playPauseScale by animateFloatAsState(
-                                targetValue = if (isPlayPausePressed) 0.92f else 1.0f,
-                                animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
-                                label = "play_pause_press_scale",
-                            )
-                            val playPauseGlowAlpha by animateFloatAsState(
-                                targetValue = if (isPlayPausePressed) 0.42f else 0f,
-                                animationSpec = tween(durationMillis = if (isPlayPausePressed) 90 else 260),
-                                label = "play_pause_glow_alpha",
-                            )
-                            val playPauseGlowRadiusScale by animateFloatAsState(
-                                targetValue = if (isPlayPausePressed) 1.24f else 1.0f,
-                                animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
-                                label = "play_pause_glow_radius",
-                            )
-
-                            Box(
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .drawBehind {
-                                        if (playPauseGlowAlpha > 0.01f) {
-                                            val ringRadius = (size.minDimension / 2f) * playPauseGlowRadiusScale
-                                            drawCircle(
-                                                brush = Brush.radialGradient(
-                                                    colors = listOf(
-                                                        Color.White.copy(alpha = playPauseGlowAlpha),
-                                                        Color.White.copy(alpha = playPauseGlowAlpha * 0.35f),
-                                                        Color.Transparent,
-                                                    ),
-                                                    center = center,
-                                                    radius = ringRadius,
-                                                ),
-                                                radius = ringRadius,
-                                                center = center,
-                                            )
-                                        }
-                                    }
-                                    .graphicsLayer {
-                                        scaleX = playPauseScale
-                                        scaleY = playPauseScale
-                                    }
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.16f))
-                                    .clickable(
-                                        interactionSource = playPauseInteraction,
-                                        indication = null,
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            callbacks.onTogglePlayPause()
-                                        },
-                                    )
-                                    .testTag("full_play_pause_button"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                MorphingPlayPauseIcon(
-                                    isPlaying = state.isPlaying,
-                                    color = ThemeTokens.TextPrimary,
-                                    contentDescription = if (state.isPlaying) "Pause" else "Play",
-                                    modifier = Modifier.size(36.dp),
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .tactilePress { callbacks.onSkipNext() }
-                                    .testTag("full_next_button"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.SkipNext,
-                                    contentDescription = "Next",
-                                    tint = ThemeTokens.TextPrimary,
-                                    modifier = Modifier.size(38.dp),
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .offset(x = totalWidth - 24.dp - 48.dp, y = centerY0 - 24.dp)
+                                    .size(48.dp)
+                                    .graphicsLayer { alpha = fadeOutControlAlpha }
                                     .tactilePress { callbacks.onCycleRepeatMode() }
                                     .testTag("full_repeat_button"),
                                 contentAlignment = Alignment.Center,
@@ -973,95 +1018,338 @@ fun MorphingPlayerSheet(
                                     modifier = Modifier.size(23.dp),
                                 )
                             }
+
+                            // 3 Equal 48dp Icon-Only Utility Touch Targets: [Lyrics] | [Sleep Timer] | [Queue]
+                            val sleepActive = state.sleepTimerOption != SleepTimerOption.OFF
+                            Row(
+                                modifier = Modifier
+                                    .offset(x = 24.dp, y = utilitiesY0)
+                                    .width((totalWidth - 48.dp).coerceAtLeast(120.dp))
+                                    .height(utilitiesHeight)
+                                    .graphicsLayer { alpha = fadeOutControlAlpha },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (state.isLyricsExpanded) Color.White.copy(alpha = 0.16f)
+                                                else Color.Transparent
+                                            )
+                                            .tactilePress { callbacks.onToggleLyrics() }
+                                            .testTag("lyrics_toggle_button"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lyrics,
+                                            contentDescription = "Toggle lyrics",
+                                            tint = if (state.isLyricsExpanded) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (sleepActive) Color.White.copy(alpha = 0.16f)
+                                                else Color.Transparent
+                                            )
+                                            .tactilePress { showSleepTimerSheet = true }
+                                            .testTag("sleep_timer_button"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Bedtime,
+                                            contentDescription = "Sleep timer",
+                                            tint = if (sleepActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .tactilePress {
+                                                if (state.isLyricsExpanded) callbacks.onCloseLyrics()
+                                                scope.launch {
+                                                    queueAnchoredState.animateTo(QueueSheetAnchor.Expanded)
+                                                }
+                                            }
+                                            .testTag("queue_trigger_button"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                                            contentDescription = "Playing queue",
+                                            tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(24.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Bottom Queue Pull-Up Handle Pill below Utilities
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = 0.dp, y = queueHandleY0)
+                                    .fillMaxWidth()
+                                    .height(queueHandleRowHeight)
+                                    .graphicsLayer { alpha = fadeOutControlAlpha }
+                                    .draggable(
+                                        orientation = Orientation.Vertical,
+                                        state = queueVerticalDragState,
+                                        onDragStopped = { velocity ->
+                                            val clamped = velocity.coerceIn(
+                                                -MAX_CLAMPED_FLICK_VELOCITY,
+                                                MAX_CLAMPED_FLICK_VELOCITY,
+                                            )
+                                            scope.launch { queueAnchoredState.settle(clamped) }
+                                        },
+                                    )
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (state.isLyricsExpanded) callbacks.onCloseLyrics()
+                                        scope.launch {
+                                            queueAnchoredState.animateTo(QueueSheetAnchor.Expanded)
+                                        }
+                                    }
+                                    .testTag("queue_drag_handle"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(38.dp)
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.30f)),
+                                )
+                            }
                         }
 
-                        Spacer(modifier = Modifier.height(32.dp))
+                        // --- Sliding Queue Body Container (rises smoothly up to compactHeaderBottomY) ---
+                        if (q > 0.005f) {
+                            val sheetTopY = lerp(totalHeight, compactHeaderBottomY, q)
+                            val sheetTopRadius = lerp(24.dp, 0.dp, q)
+                            Box(
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(0, with(density) { sheetTopY.roundToPx() })
+                                    }
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(topStart = sheetTopRadius, topEnd = sheetTopRadius))
+                                    .background(ThemeTokens.OledBlack.copy(alpha = (0.98f * q).coerceIn(0f, 1f))),
+                            ) {
+                                QueueAndModesSheet(
+                                    state = state,
+                                    callbacks = callbacks,
+                                    onDismiss = {
+                                        scope.launch {
+                                            queueAnchoredState.animateTo(QueueSheetAnchor.Collapsed)
+                                        }
+                                    },
+                                    nestedScrollConnection = queueNestedScroll,
+                                    headerDragModifier = Modifier.draggable(
+                                        orientation = Orientation.Vertical,
+                                        state = queueVerticalDragState,
+                                        onDragStopped = { velocity ->
+                                            val clamped = velocity.coerceIn(
+                                                -MAX_CLAMPED_FLICK_VELOCITY,
+                                                MAX_CLAMPED_FLICK_VELOCITY,
+                                            )
+                                            scope.launch { queueAnchoredState.settle(clamped) }
+                                        },
+                                    ),
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
 
-                        // 3 Equal 48dp Icon-Only Utility Touch Targets: [Lyrics] | [Sleep Timer] | [Queue]
-                        val sleepActive = state.sleepTimerOption != SleepTimerOption.OFF
-                        Row(
+                        // Subtle seam divider below compact header when Queue is open
+                        if (q > 0.02f) {
+                            HorizontalDivider(
+                                modifier = Modifier
+                                    .offset(x = 0.dp, y = compactHeaderBottomY)
+                                    .graphicsLayer { alpha = q * 0.9f },
+                                thickness = ThemeTokens.DividerThickness,
+                                color = ThemeTokens.HairlineDivider,
+                            )
+                        }
+
+                        // --- Continuously Morphing Scrubber & Prev/PlayPause/Next Transport ---
+                        val scrubberX = lerp(24.dp, 20.dp, q)
+                        val scrubberWidth = (totalWidth - lerp(48.dp, 40.dp, q)).coerceAtLeast(120.dp)
+                        val scrubberY = lerp(scrubberY0, compactScrubberTopY, q)
+
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .offset(x = scrubberX, y = scrubberY)
+                                .width(scrubberWidth),
                         ) {
-                            Box(
-                                modifier = Modifier.weight(1f),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(
-                                            if (state.isLyricsExpanded) Color.White.copy(alpha = 0.16f)
-                                            else Color.Transparent
-                                        )
-                                        .tactilePress { callbacks.onToggleLyrics() }
-                                        .testTag("lyrics_toggle_button"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lyrics,
-                                        contentDescription = "Toggle lyrics",
-                                        tint = if (state.isLyricsExpanded) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                }
-                            }
+                            FrameSyncedScrubber(
+                                durationMs = effectiveDurationMs,
+                                framePosMsState = framePosMsState,
+                                isDraggingState = isScrubberDraggingState,
+                                dragFractionState = scrubberDragFractionState,
+                                displayedFraction = displayedFraction,
+                                onCancelMorph = { morphJobState.value?.cancel() },
+                                onMorphToFraction = ::launchFractionMorph,
+                                onSeekTo = callbacks::onSeekTo,
+                            )
+                        }
 
-                            Box(
-                                modifier = Modifier.weight(1f),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(
-                                            if (sleepActive) Color.White.copy(alpha = 0.16f)
-                                            else Color.Transparent
-                                        )
-                                        .tactilePress { showSleepTimerSheet = true }
-                                        .testTag("sleep_timer_button"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Bedtime,
-                                        contentDescription = "Sleep timer",
-                                        tint = if (sleepActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                }
-                            }
+                        val usableW0 = (totalWidth - 48.dp).coerceAtLeast(264.dp)
+                        val gap0 = (usableW0 - 264.dp) / 4f
+                        val prevCenterX0 = 24.dp + 48.dp + gap0 + 24.dp
+                        val playCenterX0 = totalWidth / 2f
+                        val nextCenterX0 = totalWidth - 24.dp - 48.dp - gap0 - 24.dp
 
-                            Box(
-                                modifier = Modifier.weight(1f),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .tactilePress { showQueueSheet = true }
-                                        .testTag("queue_trigger_button"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                                        contentDescription = "Playing queue",
-                                        tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(24.dp),
-                                    )
+                        val compactCenterY = compactRowTopY + compactCoverSize / 2f
+                        val prevCenterX1 = totalWidth - 126.dp
+                        val playCenterX1 = totalWidth - 82.dp
+                        val nextCenterX1 = totalWidth - 38.dp
+
+                        val prevCenterX = lerp(prevCenterX0, prevCenterX1, q)
+                        val playCenterX = lerp(playCenterX0, playCenterX1, q)
+                        val nextCenterX = lerp(nextCenterX0, nextCenterX1, q)
+                        val transportCenterY = lerp(centerY0, compactCenterY, q)
+
+                        val prevNextBoxSize = lerp(48.dp, 44.dp, q)
+                        val prevNextIconSize = lerp(38.dp, 26.dp, q)
+                        val playBoxSize = lerp(72.dp, 44.dp, q)
+                        val playIconSize = lerp(36.dp, 22.dp, q)
+
+                        Box(
+                            modifier = Modifier
+                                .offset(
+                                    x = prevCenterX - prevNextBoxSize / 2f,
+                                    y = transportCenterY - prevNextBoxSize / 2f,
+                                )
+                                .size(prevNextBoxSize)
+                                .tactilePress { callbacks.onSkipPrevious() }
+                                .testTag("full_prev_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipPrevious,
+                                contentDescription = "Previous",
+                                tint = ThemeTokens.TextPrimary,
+                                modifier = Modifier.size(prevNextIconSize),
+                            )
+                        }
+
+                        val playPauseInteraction = remember { MutableInteractionSource() }
+                        val isPlayPausePressed by playPauseInteraction.collectIsPressedAsState()
+                        val playPauseScale by animateFloatAsState(
+                            targetValue = if (isPlayPausePressed) 0.92f else 1.0f,
+                            animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
+                            label = "play_pause_press_scale",
+                        )
+                        val playPauseGlowAlpha by animateFloatAsState(
+                            targetValue = if (isPlayPausePressed) 0.42f else 0f,
+                            animationSpec = tween(durationMillis = if (isPlayPausePressed) 90 else 260),
+                            label = "play_pause_glow_alpha",
+                        )
+                        val playPauseGlowRadiusScale by animateFloatAsState(
+                            targetValue = if (isPlayPausePressed) 1.24f else 1.0f,
+                            animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
+                            label = "play_pause_glow_radius",
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .offset(
+                                    x = playCenterX - playBoxSize / 2f,
+                                    y = transportCenterY - playBoxSize / 2f,
+                                )
+                                .size(playBoxSize)
+                                .drawBehind {
+                                    if (playPauseGlowAlpha > 0.01f) {
+                                        val ringRadius = (size.minDimension / 2f) * playPauseGlowRadiusScale
+                                        drawCircle(
+                                            brush = Brush.radialGradient(
+                                                colors = listOf(
+                                                    Color.White.copy(alpha = playPauseGlowAlpha),
+                                                    Color.White.copy(alpha = playPauseGlowAlpha * 0.35f),
+                                                    Color.Transparent,
+                                                ),
+                                                center = center,
+                                                radius = ringRadius,
+                                            ),
+                                            radius = ringRadius,
+                                            center = center,
+                                        )
+                                    }
                                 }
-                            }
+                                .graphicsLayer {
+                                    scaleX = playPauseScale
+                                    scaleY = playPauseScale
+                                }
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.16f))
+                                .clickable(
+                                    interactionSource = playPauseInteraction,
+                                    indication = null,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        callbacks.onTogglePlayPause()
+                                    },
+                                )
+                                .testTag("full_play_pause_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MorphingPlayPauseIcon(
+                                isPlaying = state.isPlaying,
+                                color = ThemeTokens.TextPrimary,
+                                contentDescription = if (state.isPlaying) "Pause" else "Play",
+                                modifier = Modifier.size(playIconSize),
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .offset(
+                                    x = nextCenterX - prevNextBoxSize / 2f,
+                                    y = transportCenterY - prevNextBoxSize / 2f,
+                                )
+                                .size(prevNextBoxSize)
+                                .tactilePress { callbacks.onSkipNext() }
+                                .testTag("full_next_button"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipNext,
+                                contentDescription = "Next",
+                                tint = ThemeTokens.TextPrimary,
+                                modifier = Modifier.size(prevNextIconSize),
+                            )
                         }
                     }
                 }
             }
 
-            // Layer 4: Centered Unblurred Foreground Cover Art with Auto-Dim Visualizer, Shadow & Double-Tap Heart Burst
-            val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded
+            // Layer 4: Centered Unblurred Foreground Cover Art with Auto-Dim Visualizer, Shadow, Vignette & Double-Tap Heart Burst
+            val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded && q < 0.25f
             var visualizerUserHidden by remember(activeTrack.id) { mutableStateOf(false) }
             var isVisualizerDelayElapsed by remember(activeTrack.id) { mutableStateOf(false) }
 
@@ -1089,64 +1377,6 @@ fun MorphingPlayerSheet(
                 !visualizerUserHidden &&
                 isHeroDoubleTapEnabled
 
-            val visualizerContext = LocalContext.current
-            val visualizerLifecycleOwner = LocalLifecycleOwner.current
-            var hasRecordAudioPermission by remember {
-                mutableStateOf(
-                    ContextCompat.checkSelfPermission(
-                        visualizerContext,
-                        Manifest.permission.RECORD_AUDIO,
-                    ) == PackageManager.PERMISSION_GRANTED
-                )
-            }
-            var hasPromptedRecordAudio by remember { mutableStateOf(false) }
-            val recordAudioLauncher = rememberLauncherForActivityResult(
-                contract = ActivityResultContracts.RequestPermission(),
-            ) { granted ->
-                hasRecordAudioPermission = granted
-            }
-
-            DisposableEffect(visualizerLifecycleOwner) {
-                val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) {
-                        hasRecordAudioPermission = ContextCompat.checkSelfPermission(
-                            visualizerContext,
-                            Manifest.permission.RECORD_AUDIO,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    }
-                }
-                visualizerLifecycleOwner.lifecycle.addObserver(observer)
-                onDispose { visualizerLifecycleOwner.lifecycle.removeObserver(observer) }
-            }
-
-            LaunchedEffect(showCoverVisualizer, hasRecordAudioPermission) {
-                if (showCoverVisualizer && !hasRecordAudioPermission && !hasPromptedRecordAudio) {
-                    hasPromptedRecordAudio = true
-                    if (visualizerContext is android.app.Activity) {
-                        runCatching { recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO) }
-                    }
-                }
-            }
-
-            DisposableEffect(
-                showCoverVisualizer,
-                hasRecordAudioPermission,
-                state.eqState.audioSessionId,
-            ) {
-                PostMixVisualizerEngine.updateBinding(
-                    context = visualizerContext,
-                    audioSessionId = state.eqState.audioSessionId,
-                    active = showCoverVisualizer && hasRecordAudioPermission,
-                )
-                onDispose {
-                    PostMixVisualizerEngine.updateBinding(
-                        context = visualizerContext,
-                        audioSessionId = 0,
-                        active = false,
-                    )
-                }
-            }
-
             val visualizerOverlayAlpha by animateFloatAsState(
                 targetValue = if (showCoverVisualizer) 1f else 0f,
                 animationSpec = tween(durationMillis = 600),
@@ -1154,7 +1384,11 @@ fun MorphingPlayerSheet(
             )
             val effectiveVisualizerAlpha = visualizerOverlayAlpha *
                 ((progress - 0.55f) / 0.30f).coerceIn(0f, 1f) *
-                (1f - lyricsFraction).coerceIn(0f, 1f)
+                (1f - lyricsFraction).coerceIn(0f, 1f) *
+                (1f - q * 3f).coerceIn(0f, 1f)
+            val coverVignetteAlpha = progress *
+                (1f - lyricsFraction).coerceIn(0f, 1f) *
+                (1f - q * 2.5f).coerceIn(0f, 1f)
 
             val transitionState = state.trackTransitionState ?: TrackTransitionState(
                 track = activeTrack,
@@ -1167,9 +1401,9 @@ fun MorphingPlayerSheet(
                     .offset(x = coverX + swipeDeltaDp, y = coverY)
                     .size(coverSize)
                     .then(
-                        if (progress > 0.25f && !state.isLyricsExpanded) {
+                        if (progress > 0.25f && !state.isLyricsExpanded && q < 0.7f) {
                             Modifier.shadow(
-                                elevation = (24f * progress).dp,
+                                elevation = (24f * progress * (1f - q)).dp,
                                 shape = RoundedCornerShape(coverCornerRadius),
                                 ambientColor = Color.Black.copy(alpha = 0.55f),
                                 spotColor = Color.Black.copy(alpha = 0.65f),
@@ -1234,6 +1468,44 @@ fun MorphingPlayerSheet(
                     )
                 }
 
+                // Subtle top & bottom dark vignette gradients over Foreground Cover Art
+                if (coverVignetteAlpha > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = coverVignetteAlpha },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(coverSize * 0.28f)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Black.copy(alpha = 0.28f),
+                                            Color.Transparent,
+                                        )
+                                    )
+                                ),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(coverSize * 0.34f)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = 0.36f),
+                                        )
+                                    )
+                                ),
+                        )
+                    }
+                }
+
                 // Auto-dimming scrim + centered mirrored audio visualizer after 3.5s continuous play
                 if (effectiveVisualizerAlpha > 0.01f) {
                     Box(
@@ -1282,7 +1554,7 @@ fun MorphingPlayerSheet(
                     label = "track_title_sequential_fade",
                 ) { renderedTransition ->
                     val renderedTrack = renderedTransition.track
-                    val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded
+                    val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded && q < 0.35f
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(if (isTitleInteractive) 4.dp else 2.dp),
@@ -1434,21 +1706,6 @@ fun MorphingPlayerSheet(
                 callbacks.onTrackMetadataUpdated(trackId, edited)
             },
         )
-    }
-
-    if (showQueueSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showQueueSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = ThemeTokens.ElevatedSurface,
-            contentColor = ThemeTokens.TextPrimary,
-        ) {
-            QueueAndModesSheet(
-                state = state,
-                callbacks = callbacks,
-                onDismiss = { showQueueSheet = false },
-            )
-        }
     }
 
     if (showSleepTimerSheet) {

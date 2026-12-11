@@ -23,71 +23,37 @@ import androidx.compose.ui.unit.dp
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.state.VisualizerStyle
 import com.example.ui.theme.ThemeTokens
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.pow
 
-private fun bandRangeAverage(bands: FloatArray, startInclusive: Int, endInclusive: Int): Float {
-    if (bands.isEmpty()) return 0f
-    val lastIdx = bands.size - 1
-    val s = startInclusive.coerceIn(0, lastIdx)
-    val e = endInclusive.coerceIn(s, lastIdx)
-    var sum = 0f
-    var count = 0
-    for (idx in s..e) {
-        sum += bands[idx].coerceIn(0f, 1f)
-        count++
-    }
-    return if (count > 0) sum / count.toFloat() else 0f
-}
-
-private fun sampleTwinPeakProfileStep(bands: FloatArray, step: Int): Float {
-    val raw = when (step) {
-        0 -> bandRangeAverage(bands, 22, 23) * 0.50f   // Dead center: low-activity sparkle valley
-        1 -> bandRangeAverage(bands, 19, 21) * 0.68f
-        2 -> bandRangeAverage(bands, 14, 18) * 0.85f
-        3 -> bandRangeAverage(bands, 6, 9) * 1.00f     // Inner flank: punchy midrange
-        4 -> bandRangeAverage(bands, 3, 5) * 1.05f     // Twin-peak primary mid-bass punch
-        5 -> bandRangeAverage(bands, 1, 2) * 0.94f     // Sub-bass / kick support
-        6 -> bandRangeAverage(bands, 0, 0) * 0.78f
-        7 -> bandRangeAverage(bands, 10, 11) * 0.62f
-        8 -> bandRangeAverage(bands, 12, 13) * 0.48f
-        9 -> bandRangeAverage(bands, 14, 15) * 0.36f
-        10 -> bandRangeAverage(bands, 16, 17) * 0.26f
-        11 -> bandRangeAverage(bands, 18, 20) * 0.18f
-        else -> bandRangeAverage(bands, 21, 23) * 0.12f // Outer edge: gentle low-energy taper
-    }
-    return raw.coerceIn(0f, 1f)
-}
-
 /**
- * Maps a normalized horizontal distance from center (`0f` = dead center, `1f` = outer left/right edge)
- * onto a symmetrical 13-step twin-peak profile (`Left Mirror <- Center -> Right Mirror`):
- * subtle high-frequency sparkle in dead center, punchy mid-bass twin peaks flanking left & right,
- * and a clean low-energy taper toward the outer edges.
+ * Samples the 24-band spectrum symmetrically from center (`0f` = lowest 40 Hz band) outward to
+ * the outer left/right edges (`1f` = highest 16 kHz band).
  */
-internal fun sampleMirroredTwinPeak(
+internal fun sampleMirroredCenterSpectrum(
     bands: FloatArray,
     normalizedDistanceFromCenter: Float,
 ): Float {
     if (bands.isEmpty()) return 0f
     val dist = normalizedDistanceFromCenter.coerceIn(0f, 1f)
-    val maxStep = TWIN_PEAK_PROFILE_STEPS - 1
-    val exactPos = dist * maxStep.toFloat()
-    val lowStep = exactPos.toInt().coerceIn(0, maxStep)
-    val highStep = (lowStep + 1).coerceIn(0, maxStep)
-    val frac = exactPos - lowStep.toFloat()
-    val v0 = sampleTwinPeakProfileStep(bands, lowStep)
-    val v1 = sampleTwinPeakProfileStep(bands, highStep)
+    val lastIdx = bands.size - 1
+    if (lastIdx <= 0) return bands[0].coerceIn(0f, 1f)
+    val exactPos = dist * lastIdx.toFloat()
+    val lowIdx = exactPos.toInt().coerceIn(0, lastIdx)
+    val highIdx = (lowIdx + 1).coerceIn(0, lastIdx)
+    val frac = exactPos - lowIdx.toFloat()
+    val v0 = bands[lowIdx].coerceIn(0f, 1f)
+    val v1 = bands[highIdx].coerceIn(0f, 1f)
     return (v0 + (v1 - v0) * frac).coerceIn(0f, 1f)
 }
 
-private const val TWIN_PEAK_PROFILE_STEPS = 13
-
 /**
- * Symmetrical twin-peak, 4-way mirrored (left/right & top/bottom) audio visualizer overlay
- * rendered strictly in the Compose Canvas draw phase so 120Hz/144Hz animation incurs zero
- * composable recompositions and stops all frame callbacks immediately when idle/paused.
+ * Symmetrical, 4-way mirrored (left/right & top/bottom) audio visualizer overlay
+ * rendered strictly in the Compose Canvas draw phase with single-stage time-based attack/release
+ * smoothing (`withFrameNanos`) and zero composable recompositions.
  */
 @Composable
 fun CoverArtVisualizer(
@@ -101,28 +67,45 @@ fun CoverArtVisualizer(
     val lowerPath = remember { Path() }
     val fillPath = remember { Path() }
 
-    // Mutated strictly at display refresh cadence while active and read ONLY inside Canvas draw lambda.
+    // Mutated strictly at display refresh cadence and read ONLY inside Canvas draw lambda.
     var frameClockNanos by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(isActive) {
-        if (!isActive) {
-            renderBands.fill(0f)
-            frameClockNanos = 0L
-            return@LaunchedEffect
-        }
-        while (isActive) {
+        var lastNanos = 0L
+        while (currentCoroutineContext().isActive) {
+            var anyNonZero = false
             withFrameNanos { nanos ->
-                VisualizerAudioTap.copyBands(rawBands)
-                for (i in rawBands.indices) {
-                    val target = rawBands[i]
+                val dtSec = if (lastNanos > 0L && nanos > lastNanos) {
+                    ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                } else {
+                    1f / 60f
+                }
+                lastNanos = nanos
+
+                val hasSnapshot = if (isActive) {
+                    VisualizerAudioTap.copyBands(rawBands)
+                } else {
+                    rawBands.fill(0f)
+                    false
+                }
+
+                val attackAlpha = 1f - exp(-dtSec / ATTACK_TAU_SEC)
+                val releaseAlpha = 1f - exp(-dtSec / RELEASE_TAU_SEC)
+
+                for (i in renderBands.indices) {
+                    val target = if (isActive && hasSnapshot) rawBands[i] else 0f
                     val current = renderBands[i]
-                    renderBands[i] = if (target > current) {
-                        current + (target - current) * 0.78f
-                    } else {
-                        maxOf(target, current * 0.65f)
+                    val alpha = if (target > current) attackAlpha else releaseAlpha
+                    val next = current + (target - current) * alpha
+                    renderBands[i] = if (!isActive && next < DECAY_EPSILON) 0f else next
+                    if (renderBands[i] > DECAY_EPSILON) {
+                        anyNonZero = true
                     }
                 }
                 frameClockNanos = nanos
+            }
+            if (!isActive && !anyNonZero) {
+                break
             }
         }
     }
@@ -141,6 +124,10 @@ fun CoverArtVisualizer(
     }
 }
 
+private const val ATTACK_TAU_SEC = 0.030f
+private const val RELEASE_TAU_SEC = 0.180f
+private const val DECAY_EPSILON = 0.002f
+
 private fun DrawScope.drawMirroredBars(bands: FloatArray) {
     val sideCount = 12
     val totalSlots = sideCount * 2 + 1
@@ -151,7 +138,6 @@ private fun DrawScope.drawMirroredBars(bands: FloatArray) {
     val maxHalfHeight = size.height * 0.34f
     val minHalfHeight = 2.dp.toPx()
 
-    // Subtle crisp center axis line
     drawLine(
         color = Color.White.copy(alpha = 0.22f),
         start = Offset(horizontalPad, centerY),
@@ -165,7 +151,7 @@ private fun DrawScope.drawMirroredBars(bands: FloatArray) {
 
     for (offset in 0..sideCount) {
         val normDist = offset.toFloat() / sideCount.toFloat()
-        val amp = sampleMirroredTwinPeak(bands, normDist)
+        val amp = sampleMirroredCenterSpectrum(bands, normDist)
         val halfH = minHalfHeight + maxHalfHeight * amp
         val tint = lerp(
             start = Color.White.copy(alpha = 0.92f),
@@ -217,7 +203,7 @@ private fun DrawScope.drawMirroredWave(
     fillPath: Path,
 ) {
     val sidePoints = 13
-    val totalPoints = sidePoints * 2 + 1 // Left edge (0) .. center (sidePoints) .. right edge (totalPoints - 1)
+    val totalPoints = sidePoints * 2 + 1
     val horizontalPad = size.width * 0.08f
     val usableWidth = (size.width - horizontalPad * 2f).coerceAtLeast(1f)
     val leftEdge = horizontalPad
@@ -226,7 +212,6 @@ private fun DrawScope.drawMirroredWave(
     val maxHalfHeight = size.height * 0.34f
     val minBaseline = 1.5.dp.toPx()
 
-    // Subtle center horizon line
     drawLine(
         color = Color.White.copy(alpha = 0.18f),
         start = Offset(leftEdge, centerY),
@@ -243,7 +228,7 @@ private fun DrawScope.drawMirroredWave(
     fun pointHalfY(idx: Int): Float {
         if (idx == 0 || idx == totalPoints - 1) return minBaseline
         val normDist = abs(idx - sidePoints).toFloat() / (sidePoints - 1).coerceAtLeast(1).toFloat()
-        return minBaseline + maxHalfHeight * sampleMirroredTwinPeak(bands, normDist)
+        return minBaseline + maxHalfHeight * sampleMirroredCenterSpectrum(bands, normDist)
     }
 
     var prevX = pointX(0)
@@ -270,7 +255,6 @@ private fun DrawScope.drawMirroredWave(
         prevLowerY = lowerY
     }
 
-    // Complete mirrored lower boundary right-to-left inside fillPath
     for (idx in (totalPoints - 2) downTo 0) {
         val x = pointX(idx)
         val halfH = pointHalfY(idx)
@@ -316,7 +300,6 @@ private fun DrawScope.drawMirroredDots(bands: FloatArray) {
     val slotWidth = usableWidth / totalSlots.toFloat()
     val maxDotRadius = minOf(slotWidth * 0.28f, pitchY * 0.34f).coerceIn(1.5.dp.toPx(), 4.dp.toPx())
 
-    // Subtle crisp center axis line
     drawLine(
         color = Color.White.copy(alpha = 0.18f),
         start = Offset(horizontalPad, centerY),
@@ -327,7 +310,7 @@ private fun DrawScope.drawMirroredDots(bands: FloatArray) {
 
     for (offset in 0..sideCount) {
         val normDist = offset.toFloat() / sideCount.toFloat()
-        val amp = sampleMirroredTwinPeak(bands, normDist)
+        val amp = sampleMirroredCenterSpectrum(bands, normDist)
         val litSteps = amp * dotsPerHalf.toFloat()
 
         for (step in 0 until dotsPerHalf) {

@@ -120,14 +120,23 @@ data class FavoriteArtistSummary(
 )
 
 @Immutable
+data class HomePeriodStats(
+    val listeningDurationMs: Long = 0L,
+    val mostPlayedTracks: List<TrackPlaySummary> = emptyList(),
+)
+
+@Immutable
 data class HomeStats(
     val totalTracks: Int = 0,
+    val losslessTracksCount: Int = 0,
     val totalListeningDurationMs: Long = 0L,
     val likedSongsCount: Int = 0,
     val favoriteTrack: TrackPlaySummary? = null,
     val favoriteArtist: FavoriteArtistSummary? = null,
     val mostPlayedTracks: List<TrackPlaySummary> = emptyList(),
     val recentlyPlayedTracks: List<TrackPlaySummary> = emptyList(),
+    val last30Days: HomePeriodStats = HomePeriodStats(),
+    val last7Days: HomePeriodStats = HomePeriodStats(),
 )
 
 @Immutable

@@ -110,6 +110,7 @@ class PlaybackService : MediaSessionService() {
 
     private var player: ExoPlayer? = null
     private var outgoingPlayer: ExoPlayer? = null
+    private var activePrimaryVisualizerSink: AudioSink? = null
     private var mediaSession: MediaSession? = null
     private lateinit var effectsManager: AudioEffectsManager
     private lateinit var repository: LibraryPreferencesRepository
@@ -257,7 +258,6 @@ class PlaybackService : MediaSessionService() {
                 }
                 activeListeningLastTickElapsedMs = SystemClock.elapsedRealtime()
             } else {
-                VisualizerAudioTap.clear()
                 if (isCrossfadeHandoffActive && p?.playWhenReady == false) {
                     cancelActiveCrossfade()
                 }
@@ -658,13 +658,20 @@ class PlaybackService : MediaSessionService() {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
-                val pcmVisualizerTap = PcmVisualizerTapProcessor()
                 val freeverbProcessor = FreeverbAudioProcessor { effectsManager.currentFreeverbParams() }
-                return DefaultAudioSink.Builder(context)
+                val delegate = DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .setAudioProcessors(arrayOf(pcmVisualizerTap, freeverbProcessor))
+                    .setAudioProcessors(arrayOf(freeverbProcessor))
                     .build()
+                var sinkRef: AudioSink? = null
+                val sink = SyncingVisualizerAudioSink(delegate) {
+                    val active = activePrimaryVisualizerSink
+                    active != null && active === sinkRef
+                }
+                sinkRef = sink
+                activePrimaryVisualizerSink = sink
+                return sink
             }
         }.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
@@ -1755,7 +1762,7 @@ class PlaybackService : MediaSessionService() {
         artworkJob?.cancel()
         periodicSnapshotJob?.cancel()
         abandonAudioFocus()
-        PostMixVisualizerEngine.release()
+        activePrimaryVisualizerSink = null
         VisualizerAudioTap.clear()
         effectsManager.setVolumeDuckCallback(null)
         outgoingPlayer?.release()

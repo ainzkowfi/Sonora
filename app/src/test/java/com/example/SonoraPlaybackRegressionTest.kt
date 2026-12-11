@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -28,6 +29,9 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
@@ -42,15 +46,17 @@ import com.example.data.LyricCandidate
 import com.example.data.LyricsContent
 import com.example.data.LyricsImportResult
 import com.example.data.LyricsLoader
+import com.example.data.MediaStoreScanner
 import com.example.playback.AudioEffectsManager
+import com.example.playback.AudioSpectrumAnalyzer
 import com.example.playback.FreeverbAudioProcessor
 import com.example.playback.FreeverbParams
-import com.example.playback.PcmVisualizerTapProcessor
 import com.example.playback.PlaybackService
 import com.example.playback.SleepTimerOption
+import com.example.playback.SyncingVisualizerAudioSink
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.components.MorphingPlayerSheet
-import com.example.ui.components.sampleMirroredTwinPeak
+import com.example.ui.components.sampleMirroredCenterSpectrum
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -286,76 +292,132 @@ class SonoraPlaybackRegressionTest {
     }
 
     @Test
-    fun `audio processors gracefully bypass unsupported formats and keep relaxed FFT headroom`() {
+    fun `audio spectrum analyzer resolves distinct 100Hz and 1kHz bands and syncing sink gates by heard position`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
         val freeverb = FreeverbAudioProcessor { FreeverbParams(wetMix = 0.5f) }
-        val pcmTap = PcmVisualizerTapProcessor()
 
-        // Multi-channel or 24-bit PCM must return NOT_SET (never throw UnhandledAudioFormatException)
+        // Multi-channel or 24-bit PCM must return NOT_SET in FreeverbAudioProcessor
         assertEquals(AudioFormat.NOT_SET, freeverb.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
         assertEquals(AudioFormat.NOT_SET, freeverb.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
-        assertEquals(AudioFormat.NOT_SET, pcmTap.configure(AudioFormat(48_000, 6, C.ENCODING_PCM_16BIT)))
-        assertEquals(AudioFormat.NOT_SET, pcmTap.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_24BIT)))
 
-        // Supported 44.1kHz stereo PCM_16BIT configures cleanly
-        val validFmt = AudioFormat(44_100, 2, C.ENCODING_PCM_16BIT)
-        assertEquals(validFmt, pcmTap.configure(validFmt))
-        pcmTap.flush()
+        val analyzer = AudioSpectrumAnalyzer()
+        assertTrue(analyzer.configure(sampleRateHz = 44_100, channels = 2, pcmEncoding = C.ENCODING_PCM_16BIT))
 
-        // Feed relaxed -20 dBFS (0.10 amplitude) 440Hz sine wave into PcmVisualizerTapProcessor
+        fun buildSinePcm16(freqHz: Double, frames: Int, amplitudeScale: Float = 0.5f): ByteBuffer {
+            val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val amp = amplitudeScale * Short.MAX_VALUE
+            for (i in 0 until frames) {
+                val sample = (sin(2.0 * PI * freqHz * i / 44_100.0) * amp).toInt().toShort()
+                buf.putShort(sample)
+                buf.putShort(sample)
+            }
+            buf.flip()
+            return buf
+        }
+
+        // 1. Feed 5120 frames (5 hops of 1024) of 100 Hz sine -> peaks cleanly in its FFT band
+        val bands100 = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        val buf100 = buildSinePcm16(freqHz = 100.0, frames = 5120)
+        analyzer.analyzePcmSlice(buf100, 0, buf100.limit(), 0L) { _, bands ->
+            bands.copyInto(bands100)
+        }
+        val peakIdx100 = bands100.indices.maxBy { bands100[it] }
+        val peakVal100 = bands100[peakIdx100]
+        assertTrue("Expected strong 100 Hz band peak (>0.65), got $peakVal100 at band $peakIdx100", peakVal100 > 0.65f)
+        assertTrue("Expected 100 Hz bin range to cover bin ~9", 9 in analyzer.getBandBinRange(peakIdx100) || peakIdx100 in 2..4)
+
+        // 2. Feed 5120 frames of 1 kHz sine -> lights a strictly higher band
+        analyzer.reset()
+        val bands1k = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        val buf1k = buildSinePcm16(freqHz = 1000.0, frames = 5120)
+        analyzer.analyzePcmSlice(buf1k, 0, buf1k.limit(), 0L) { _, bands ->
+            bands.copyInto(bands1k)
+        }
+        val peakIdx1k = bands1k.indices.maxBy { bands1k[it] }
+        val peakVal1k = bands1k[peakIdx1k]
+        assertTrue("Expected strong 1 kHz band peak (>0.65), got $peakVal1k at band $peakIdx1k", peakVal1k > 0.65f)
+        assertTrue("Expected 1 kHz peak band ($peakIdx1k) > 100 Hz peak band ($peakIdx100)", peakIdx1k > peakIdx100)
+        assertTrue("Expected 100 Hz band quiet (<0.25) during 1 kHz tone, got ${bands1k[peakIdx100]}", bands1k[peakIdx100] < 0.25f)
+
+        // 3. Verify SyncingVisualizerAudioSink handles partial retries, timestamp-gating, and flush clear
         VisualizerAudioTap.clear()
-        val frames = 1024
-        val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
-        val amplitude = 0.10f * Short.MAX_VALUE
-        for (i in 0 until frames) {
-            val s = (sin(2.0 * PI * 440.0 * i / 44_100.0) * amplitude).toInt().toShort()
-            buf.putShort(s)
-            buf.putShort(s)
+        var simulatedHeardUs = 1_000_000L
+        var consumeHalfFirst = true
+        val delegateStub = object : ForwardingAudioSink(DefaultAudioSink.Builder(app).build()) {
+            override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {}
+            override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+                return if (consumeHalfFirst) {
+                    consumeHalfFirst = false
+                    val halfBytes = ((buffer.remaining() / 2) / 4) * 4
+                    buffer.position(buffer.position() + halfBytes)
+                    false
+                } else {
+                    buffer.position(buffer.limit())
+                    true
+                }
+            }
+            override fun getCurrentPositionUs(sourceEnded: Boolean): Long = simulatedHeardUs
+            override fun flush() {}
+            override fun reset() {}
         }
-        buf.flip()
-        pcmTap.queueInput(buf)
 
-        val bands = FloatArray(VisualizerAudioTap.BAND_COUNT)
-        VisualizerAudioTap.copyBands(bands)
-        val peakBand = bands.maxOrNull() ?: 0f
-        assertTrue("Relaxed -20 dBFS audio must produce moderate band activity (20%-65%), got $peakBand", peakBand in 0.20f..0.65f)
+        val syncingSink = SyncingVisualizerAudioSink(delegateStub, isPrimarySink = { true })
+        syncingSink.configure(
+            Format.Builder()
+                .setSampleRate(44_100)
+                .setChannelCount(2)
+                .setPcmEncoding(C.ENCODING_PCM_16BIT)
+                .build(),
+            0,
+            null,
+        )
 
-        // Feed digital silence chunks and confirm snappy 0.65x downward gravity decay drops bars crisply
-        repeat(6) {
-            val silenceBuf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.nativeOrder())
-            silenceBuf.limit(frames * 4)
-            pcmTap.queueInput(silenceBuf)
-        }
-        val decayedBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
-        VisualizerAudioTap.copyBands(decayedBands)
-        val decayedPeak = decayedBands.maxOrNull() ?: 0f
-        assertTrue("Expected crisp gravity decay on silence (< ${peakBand * 0.35f}), got $decayedPeak", decayedPeak < peakBand * 0.35f)
+        val futureBuf = buildSinePcm16(freqHz = 100.0, frames = 8192)
+        val firstPassHandled = syncingSink.handleBuffer(futureBuf, 5_000_000L, 1)
+        assertFalse("First pass simulates partial AudioTrack write returning false", firstPassHandled)
+        val secondPassHandled = syncingSink.handleBuffer(futureBuf, 5_000_000L, 1)
+        assertTrue("Retry pass should finish remaining buffer", secondPassHandled)
+
+        // Before heard position reaches 5_000_000us, copyBands returns false and zeros
+        syncingSink.getCurrentPositionUs(false)
+        val gatedOut = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        assertFalse(VisualizerAudioTap.copyBands(gatedOut))
+
+        // Once AudioTrack heard position reaches 5_100_000us, synced 100 Hz spectrum appears
+        simulatedHeardUs = 5_100_000L
+        syncingSink.getCurrentPositionUs(false)
+        val synced = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        assertTrue(VisualizerAudioTap.copyBands(synced))
+        val syncedPeakIdx = synced.indices.maxBy { synced[it] }
+        assertTrue("Expected synced 100 Hz peak > 0.60, got ${synced[syncedPeakIdx]}", synced[syncedPeakIdx] > 0.60f)
+
+        syncingSink.flush()
+        assertFalse("Expected flush() to clear buffered spectrum snapshots", VisualizerAudioTap.copyBands(synced))
     }
 
     @Test
-    fun `visualizer creates symmetrical twin-peak profile around low center sparkle valley`() {
+    fun `visualizer maps low center bass outward to high frequencies symmetrically`() {
         val raw = FloatArray(24) { idx ->
             when (idx) {
-                in 3..9 -> 0.78f   // Mid-bass & vocal punch -> twin flanking peaks
-                in 1..2 -> 0.65f   // Sub-bass support
-                in 22..23 -> 0.24f // High-frequency air -> calm dead-center sparkle valley
-                else -> 0.42f
+                0 -> 0.88f   // Low bass (40 Hz) at dead center
+                12 -> 0.50f  // Midrange
+                23 -> 0.22f  // Treble (16 kHz) at outer edges
+                else -> 0.35f
             }
         }
 
         // Left & right positions at equal distances from center remain mathematically identical
         for (step in 1..12) {
             val dist = step / 12f
-            val leftAmp = sampleMirroredTwinPeak(raw, dist)
-            val rightAmp = sampleMirroredTwinPeak(raw, dist)
+            val leftAmp = sampleMirroredCenterSpectrum(raw, dist)
+            val rightAmp = sampleMirroredCenterSpectrum(raw, dist)
             assertEquals(leftAmp, rightAmp, 1e-6f)
         }
 
-        val centerValley = sampleMirroredTwinPeak(raw, 0f)
-        val flankingTwinPeak = sampleMirroredTwinPeak(raw, 4f / 12f)
-        val outerTaper = sampleMirroredTwinPeak(raw, 1f)
-
-        assertTrue("Expected flanking mid-bass twin peak ($flankingTwinPeak) > center valley ($centerValley)", flankingTwinPeak > centerValley)
-        assertTrue("Expected flanking mid-bass twin peak ($flankingTwinPeak) > outer edge taper ($outerTaper)", flankingTwinPeak > outerTaper)
+        assertEquals(0.88f, sampleMirroredCenterSpectrum(raw, 0f), 1e-6f)
+        assertEquals(0.22f, sampleMirroredCenterSpectrum(raw, 1f), 1e-6f)
+        assertEquals(0.88f, sampleMirroredCenterSpectrum(raw, -0.5f), 1e-6f)
+        assertEquals(0.22f, sampleMirroredCenterSpectrum(raw, 1.5f), 1e-6f)
     }
 
     @Test
@@ -429,14 +491,23 @@ class SonoraPlaybackRegressionTest {
                 looper.idleFor(25, TimeUnit.MILLISECONDS)
             }
             vm.onSeekTo(6_000L)
-            looper.idleFor(150, TimeUnit.MILLISECONDS)
-            val savedSnapshot = runBlocking {
+            var savedSnapshot = runBlocking {
                 AppDatabase.getInstance(app).playbackSnapshotDao().getSnapshot()
+            }
+            val snapDeadline = System.currentTimeMillis() + 3000L
+            while (savedSnapshot?.lastPositionMs != 6_000L && System.currentTimeMillis() < snapDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+                savedSnapshot = runBlocking {
+                    AppDatabase.getInstance(app).playbackSnapshotDao().getSnapshot()
+                }
             }
             assertEquals(6_000L, savedSnapshot?.lastPositionMs)
 
             vm.onTogglePlayPause()
-            looper.idleFor(150, TimeUnit.MILLISECONDS)
+            val playDeadline = System.currentTimeMillis() + 3000L
+            while ((!mc.isPlaying || mc.currentPosition < 5_500L) && System.currentTimeMillis() < playDeadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
             assertTrue("Expected play to start near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
             assertTrue(mc.isPlaying)
 
@@ -450,10 +521,11 @@ class SonoraPlaybackRegressionTest {
             looper.idleFor(100, TimeUnit.MILLISECONDS)
             vm.onTogglePlayPause()
             val idlePrepDeadline = System.currentTimeMillis() + 3000L
-            while (mc.playbackState != Player.STATE_READY && System.currentTimeMillis() < idlePrepDeadline) {
+            while ((mc.playbackState != Player.STATE_READY || !mc.isPlaying || mc.currentPosition < 5_500L) &&
+                System.currentTimeMillis() < idlePrepDeadline
+            ) {
                 looper.idleFor(25, TimeUnit.MILLISECONDS)
             }
-            looper.idleFor(100, TimeUnit.MILLISECONDS)
             assertTrue("Expected stopped seek+play near 6000ms, was ${mc.currentPosition}", mc.currentPosition >= 5_500L)
             assertTrue(mc.isPlaying)
 
@@ -748,16 +820,35 @@ class SonoraPlaybackRegressionTest {
             val exoField = PlaybackService::class.java.getDeclaredField("player").apply { isAccessible = true }
             val exo = exoField.get(service) as ExoPlayer
             exo.repeatMode = Player.REPEAT_MODE_ALL
+            val trace = mutableListOf<String>()
+            exo.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    trace.add("state=$playbackState")
+                }
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    trace.add("pwr=$playWhenReady(r=$reason)")
+                }
+                override fun onPlayerError(error: PlaybackException) {
+                    trace.add("err=${error.errorCodeName}")
+                }
+            })
 
-            val wav = createWavFile("focus.wav", durationMs = 25_000)
+            val wav = createWavFile("focus.wav", durationMs = 90_000)
             exo.setMediaItem(MediaItem.Builder().setMediaId("6001").setUri(Uri.fromFile(wav)).build())
             exo.prepare()
             exo.play()
-            val readyDeadline = System.currentTimeMillis() + 2000L
-            while (exo.playbackState != Player.STATE_READY && System.currentTimeMillis() < readyDeadline) {
+            val readyDeadline = System.currentTimeMillis() + 2500L
+            while ((exo.playbackState != Player.STATE_READY || !exo.isPlaying) &&
+                System.currentTimeMillis() < readyDeadline
+            ) {
                 looper.idleFor(25, TimeUnit.MILLISECONDS)
             }
-            assertTrue(exo.isPlaying)
+            assertTrue(
+                "Expected exo.isPlaying (state=${exo.playbackState}, playWhenReady=${exo.playWhenReady}, " +
+                    "suppression=${exo.playbackSuppressionReason}, err=${exo.playerError}, " +
+                    "pos=${exo.currentPosition}, dur=${exo.duration}, trace=$trace)",
+                exo.isPlaying,
+            )
 
             // 1. Ducking ramps volume to ~0.25 while keeping playback active
             service.handleAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
@@ -1056,7 +1147,7 @@ class SonoraPlaybackRegressionTest {
             crossfadeSecField.setInt(service, 2)
 
             val exo = playerField.get(service) as ExoPlayer
-            val wavs = (1..4).map { createWavFile("cf_shuf_$it.wav", durationMs = 30_000) }
+            val wavs = (1..4).map { createWavFile("cf_shuf_$it.wav", durationMs = 120_000) }
             val items = wavs.mapIndexed { idx, file ->
                 val artUri = Uri.parse("content://media/external/audio/albumart/${7100 + idx}")
                 MediaItem.Builder()
@@ -1084,6 +1175,12 @@ class SonoraPlaybackRegressionTest {
             assertEquals(0, exo.currentMediaItemIndex)
             assertEquals(2, exo.nextMediaItemIndex)
             exo.play()
+            val exoPlayDeadline = System.currentTimeMillis() + 2500L
+            while ((!exo.playWhenReady || exo.playbackState != Player.STATE_READY) &&
+                System.currentTimeMillis() < exoPlayDeadline
+            ) {
+                looper.idleFor(20, TimeUnit.MILLISECONDS)
+            }
             looper.idleFor(15, TimeUnit.MILLISECONDS)
 
             // Artwork update with non-empty artworkUri must NOT mutate ExoPlayer playlist via replaceMediaItem
@@ -1131,7 +1228,13 @@ class SonoraPlaybackRegressionTest {
             )
             looper.idleFor(40, TimeUnit.MILLISECONDS)
             val incoming = playerField.get(service) as ExoPlayer
-            assertTrue("Expected incomingPlayer to replace oldPrimary", incoming !== exo)
+            assertTrue(
+                "Expected incomingPlayer to replace oldPrimary (playWhenReady=${exo.playWhenReady}, " +
+                    "state=${exo.playbackState}, dur=${exo.duration}, pos=${exo.currentPosition}, " +
+                    "idx=${exo.currentMediaItemIndex}, next=${exo.nextMediaItemIndex}, " +
+                    "activeOutIdx=$activeOutIdx, activeNextIdx=$activeNextIdx, lock=${lockRef.get()})",
+                incoming !== exo,
+            )
             assertEquals("Expected crossfade to land on activeNextIdx", activeNextIdx, incoming.currentMediaItemIndex)
             assertTrue(incoming.shuffleModeEnabled)
             assertEquals(
@@ -1234,6 +1337,130 @@ class SonoraPlaybackRegressionTest {
             assertEquals(16, out.remaining())
             while (out.hasRemaining()) {
                 assertTrue("Expected finite output sample from Freeverb", out.getFloat().isFinite())
+            }
+        } finally {
+            svcController.destroy()
+        }
+    }
+
+    @Test
+    fun `excluding parent folder matches nested subfolders and purges queued tracks from MediaController`() {
+        assertTrue(MediaStoreScanner.isFolderExcluded("/Music/Blocked", setOf("/music/blocked")))
+        assertTrue(MediaStoreScanner.isFolderExcluded("/Music/Blocked/Subfolder/Disc1", setOf("/music/blocked")))
+        assertFalse(MediaStoreScanner.isFolderExcluded("/Music/BlockedExtended", setOf("/music/blocked")))
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        runBlocking(Dispatchers.IO) {
+            AppDatabase.getInstance(app).clearAllTables()
+        }
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
+
+            shadowOf(app).setComponentNameAndServiceForBindService(
+                svcComponent,
+                service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+            )
+
+            val vm = PlayerViewModel(app)
+            val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+            val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+            val waitDeadline = System.currentTimeMillis() + 3000L
+            while (!mcFuture.isDone && System.currentTimeMillis() < waitDeadline) {
+                looper.idleFor(20, TimeUnit.MILLISECONDS)
+            }
+            looper.idleFor(150, TimeUnit.MILLISECONDS)
+
+            val mcField = PlayerViewModel::class.java.getDeclaredField("mediaController").apply { isAccessible = true }
+            val mc = mcField.get(vm) as MediaController
+
+            val wavKeep = createWavFile("keep_song.wav", durationMs = 30_000)
+            val wavParent = createWavFile("blocked_parent.wav", durationMs = 30_000)
+            val wavChild = createWavFile("blocked_nested.wav", durationMs = 30_000)
+
+            val trackKeep = AudioTrack(
+                id = 5101L,
+                title = "Keep Song",
+                artist = "Artist",
+                album = "Album",
+                albumId = 1L,
+                durationMs = 30_000L,
+                contentUri = Uri.fromFile(wavKeep),
+                artworkUri = Uri.EMPTY,
+                folderPath = "/Music/Keep",
+                folderName = "Keep",
+                fileName = wavKeep.name,
+                dateAddedSec = 100L,
+            )
+            val trackBlockedParent = AudioTrack(
+                id = 5102L,
+                title = "Blocked Parent",
+                artist = "Artist",
+                album = "Album",
+                albumId = 2L,
+                durationMs = 30_000L,
+                contentUri = Uri.fromFile(wavParent),
+                artworkUri = Uri.EMPTY,
+                folderPath = "/Music/Blocked",
+                folderName = "Blocked",
+                fileName = wavParent.name,
+                dateAddedSec = 100L,
+            )
+            val trackBlockedNested = AudioTrack(
+                id = 5103L,
+                title = "Blocked Nested",
+                artist = "Artist",
+                album = "Album",
+                albumId = 3L,
+                durationMs = 30_000L,
+                contentUri = Uri.fromFile(wavChild),
+                artworkUri = Uri.EMPTY,
+                folderPath = "/Music/Blocked/Subfolder",
+                folderName = "Subfolder",
+                fileName = wavChild.name,
+                dateAddedSec = 100L,
+            )
+            val allTracks = listOf(trackKeep, trackBlockedParent, trackBlockedNested)
+
+            val scannedField = PlayerViewModel::class.java.getDeclaredField("allScannedTracks").apply { isAccessible = true }
+            scannedField.set(vm, allTracks)
+
+            vm.onPlayTrack(trackKeep, allTracks)
+            looper.idleFor(150, TimeUnit.MILLISECONDS)
+            assertEquals(3, mc.mediaItemCount)
+
+            vm.excludeFolder("/Music/Blocked", "Blocked")
+            val purgeDeadline = System.currentTimeMillis() + 3000L
+            while ((mc.mediaItemCount != 1 || vm.uiState.value.queue.size != 1) &&
+                System.currentTimeMillis() < purgeDeadline
+            ) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+
+            assertEquals("Expected MediaController queue purged to only keep track", 1, mc.mediaItemCount)
+            assertEquals(listOf(5101L), vm.uiState.value.queue.map { it.id })
+
+            ViewModelStore().apply {
+                val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                    .apply { isAccessible = true }
+                putMethod.invoke(this, "reg_exclude_purge", vm)
+                clear()
             }
         } finally {
             svcController.destroy()

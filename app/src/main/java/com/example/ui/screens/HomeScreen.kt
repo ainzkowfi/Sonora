@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
@@ -31,10 +33,16 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -60,6 +68,12 @@ import com.example.ui.state.PlayerUiState
 import com.example.ui.state.TrackPlaySummary
 import com.example.ui.theme.ThemeTokens
 
+private enum class HomeTimeRange(val label: String) {
+    ALL("All Time"),
+    DAYS_30("30 Days"),
+    DAYS_7("7 Days"),
+}
+
 @Composable
 fun HomeScreen(
     state: PlayerUiState,
@@ -69,73 +83,170 @@ fun HomeScreen(
 ) {
     val stats = state.homeStats
     val fullLibraryQueue = remember(state.tracks) { state.tracks }
+    var selectedRange by rememberSaveable { mutableStateOf(HomeTimeRange.ALL) }
 
-    LazyColumn(
+    val displayedListeningMs = when (selectedRange) {
+        HomeTimeRange.ALL -> stats.totalListeningDurationMs
+        HomeTimeRange.DAYS_30 -> stats.last30Days.listeningDurationMs
+        HomeTimeRange.DAYS_7 -> stats.last7Days.listeningDurationMs
+    }
+    val displayedMostPlayed = when (selectedRange) {
+        HomeTimeRange.ALL -> stats.mostPlayedTracks
+        HomeTimeRange.DAYS_30 -> stats.last30Days.mostPlayedTracks
+        HomeTimeRange.DAYS_7 -> stats.last7Days.mostPlayedTracks
+    }
+
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(ThemeTokens.OledBlack)
-            .statusBarsPadding()
             .testTag("home_screen"),
-        contentPadding = PaddingValues(bottom = bottomDockClearance + 12.dp),
     ) {
-        item(key = "home_header") {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 12.dp),
-            ) {
-                Text(
-                    text = "Home",
-                    color = ThemeTokens.TextPrimary,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp,
-                )
-                Text(
-                    text = "Lossless listening stats",
-                    color = ThemeTokens.TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-        }
-
-        // KPI Summary Row: Total Songs | Listening Time | Liked Songs
-        item(key = "summary_tiles") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                StatSummaryTile(
-                    icon = Icons.Rounded.LibraryMusic,
-                    label = "Total Songs",
-                    value = stats.totalTracks.toString(),
-                    modifier = Modifier.weight(1f),
-                )
-                StatSummaryTile(
-                    icon = Icons.Rounded.Headphones,
-                    label = "Listening Time",
-                    value = formatListeningDuration(stats.totalListeningDurationMs),
-                    modifier = Modifier.weight(1f),
-                )
-                StatSummaryTile(
-                    icon = Icons.Filled.Favorite,
-                    label = "Liked Songs",
-                    value = stats.likedSongsCount.toString(),
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+            contentPadding = PaddingValues(bottom = bottomDockClearance + 24.dp),
+        ) {
+            item(key = "home_header") {
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("home_liked_songs_tile"),
-                    onClick = {
-                        callbacks.onSelectTab(AppTab.LIBRARY)
-                        callbacks.onSelectLibrarySubTab(LibrarySubTab.PLAYLISTS)
-                        callbacks.onOpenLikedSongs(true)
-                    },
-                )
+                        .fillMaxWidth()
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text(
+                                text = "Home",
+                                color = ThemeTokens.TextPrimary,
+                                fontSize = 32.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.5).sp,
+                            )
+                            Text(
+                                text = "Lossless listening stats",
+                                color = ThemeTokens.TextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+
+                        if (stats.losslessTracksCount > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ThemeTokens.ElevatedSurface)
+                                    .border(
+                                        width = 0.6.dp,
+                                        color = Color.White.copy(alpha = 0.12f),
+                                        shape = RoundedCornerShape(14.dp),
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .testTag("home_lossless_badge"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.HighQuality,
+                                    contentDescription = "Lossless tracks count",
+                                    tint = ThemeTokens.CrimsonAccent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = "${stats.losslessTracksCount} Lossless",
+                                    color = ThemeTokens.TextPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = TextStyle(fontFeatureSettings = "tnum"),
+                                )
+                            }
+                        }
+                    }
+
+                    // Time-Range Filter: All Time / 30 Days / 7 Days
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        HomeTimeRange.entries.forEach { range ->
+                            val selected = selectedRange == range
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(
+                                        if (selected) ThemeTokens.CrimsonAccent.copy(alpha = 0.22f)
+                                        else ThemeTokens.ElevatedSurface
+                                    )
+                                    .border(
+                                        width = 0.6.dp,
+                                        color = if (selected) ThemeTokens.CrimsonAccent.copy(alpha = 0.65f)
+                                        else Color.White.copy(alpha = 0.10f),
+                                        shape = RoundedCornerShape(16.dp),
+                                    )
+                                    .tactilePress { selectedRange = range }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .testTag("home_range_${range.name.lowercase()}"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = range.label,
+                                    color = if (selected) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
             }
-            Spacer(modifier = Modifier.height(16.dp))
-        }
+
+            // KPI Summary Row: Total Songs | Listening Time | Liked Songs
+            item(key = "summary_tiles") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StatSummaryTile(
+                        icon = Icons.Rounded.LibraryMusic,
+                        label = "Total Songs",
+                        value = stats.totalTracks.toString(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    StatSummaryTile(
+                        icon = Icons.Rounded.Headphones,
+                        label = when (selectedRange) {
+                            HomeTimeRange.ALL -> "Listening Time"
+                            HomeTimeRange.DAYS_30 -> "30d Listening"
+                            HomeTimeRange.DAYS_7 -> "7d Listening"
+                        },
+                        value = formatListeningDuration(displayedListeningMs),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("home_listening_time_tile"),
+                    )
+                    StatSummaryTile(
+                        icon = Icons.Filled.Favorite,
+                        label = "Liked Songs",
+                        value = stats.likedSongsCount.toString(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("home_liked_songs_tile"),
+                        onClick = {
+                            callbacks.onSelectTab(AppTab.LIBRARY)
+                            callbacks.onSelectLibrarySubTab(LibrarySubTab.PLAYLISTS)
+                            callbacks.onOpenLikedSongs(true)
+                        },
+                    )
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
 
         // Spotlights: Favorite Song + Favorite Artist
         if (stats.favoriteTrack != null || stats.favoriteArtist != null) {
@@ -230,11 +341,15 @@ fun HomeScreen(
             }
         }
 
-        // Most Played Section
-        if (stats.mostPlayedTracks.isNotEmpty()) {
+        // Most Played Section (filtered by selected time range)
+        if (displayedMostPlayed.isNotEmpty() || (selectedRange != HomeTimeRange.ALL && stats.mostPlayedTracks.isNotEmpty())) {
             item(key = "most_played_header") {
                 Text(
-                    text = "Most Played",
+                    text = if (selectedRange == HomeTimeRange.ALL) {
+                        "Most Played"
+                    } else {
+                        "Most Played • ${selectedRange.label}"
+                    },
                     color = ThemeTokens.TextPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
@@ -244,25 +359,39 @@ fun HomeScreen(
                     ),
                 )
             }
-            itemsIndexed(
-                items = stats.mostPlayedTracks,
-                key = { _, item -> "most_${item.track.id}" },
-            ) { index, summary ->
-                HomeTrackStatRow(
-                    summary = summary,
-                    trailingStat = "${summary.playCount}×",
-                    isActive = state.currentTrack?.id == summary.track.id,
-                    isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
-                    showDivider = index < stats.mostPlayedTracks.lastIndex,
-                    onClick = {
-                        val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
-                            fullLibraryQueue
-                        } else {
-                            listOf(summary.track) + fullLibraryQueue
-                        }
-                        callbacks.onPlayTrack(summary.track, queue)
-                    },
-                )
+            if (displayedMostPlayed.isEmpty()) {
+                item(key = "most_played_period_empty") {
+                    Text(
+                        text = "No plays recorded in the last ${if (selectedRange == HomeTimeRange.DAYS_30) "30" else "7"} days.",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(
+                            horizontal = ThemeTokens.ScreenHorizontalPadding,
+                            vertical = 6.dp,
+                        ),
+                    )
+                }
+            } else {
+                itemsIndexed(
+                    items = displayedMostPlayed,
+                    key = { _, item -> "most_${selectedRange.name}_${item.track.id}" },
+                ) { index, summary ->
+                    HomeTrackStatRow(
+                        summary = summary,
+                        trailingStat = "${summary.playCount}×",
+                        isActive = state.currentTrack?.id == summary.track.id,
+                        isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
+                        showDivider = index < displayedMostPlayed.lastIndex,
+                        onClick = {
+                            val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
+                                fullLibraryQueue
+                            } else {
+                                listOf(summary.track) + fullLibraryQueue
+                            }
+                            callbacks.onPlayTrack(summary.track, queue)
+                        },
+                    )
+                }
             }
             item(key = "most_played_spacer") {
                 Spacer(modifier = Modifier.height(18.dp))
@@ -303,6 +432,26 @@ fun HomeScreen(
                     },
                 )
             }
+        }
+        }
+
+        // Smooth bottom gradient fade above floating mini-player & navigation dock
+        if (bottomDockClearance > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(bottomDockClearance + 28.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                ThemeTokens.OledBlack.copy(alpha = 0.86f),
+                                ThemeTokens.OledBlack,
+                            )
+                        )
+                    ),
+            )
         }
     }
 }
