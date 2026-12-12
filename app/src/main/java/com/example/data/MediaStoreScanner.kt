@@ -177,7 +177,10 @@ object MediaStoreScanner {
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
         )
 
-        val normalizedExcluded = excludedFolders.mapTo(HashSet()) { normalizeFolderPath(it) }
+        val normalizedExcluded = excludedFolders
+            .map { normalizeFolderPath(it) }
+            .filterNot { isRootStoragePath(it) }
+            .toHashSet()
         val visibleTracks = if (normalizedExcluded.isEmpty()) {
             sortedAll
         } else {
@@ -532,6 +535,7 @@ object MediaStoreScanner {
     fun buildFoldersFromTracks(tracks: List<AudioTrack>): List<AudioFolder> {
         return tracks
             .groupBy { normalizeFolderPath(it.folderPath) }
+            .filterKeys { !isRootStoragePath(it) }
             .map { (path, groupTracks) ->
                 AudioFolder(
                     path = path,
@@ -566,13 +570,28 @@ object MediaStoreScanner {
         return if (stripped.isEmpty() && trimmed.startsWith("/")) "/" else stripped
     }
 
+    private val ROOT_EMULATED_STORAGE_REGEX = Regex("^/storage/emulated/\\d+$")
+
+    fun isRootStoragePath(path: String): Boolean {
+        val normalized = normalizeFolderPath(path).lowercase()
+        return normalized.isEmpty() ||
+            normalized == "/" ||
+            normalized == "/storage" ||
+            normalized == "/storage/emulated" ||
+            normalized == "/storage/emulated/0" ||
+            normalized == "storage/emulated/0" ||
+            ROOT_EMULATED_STORAGE_REGEX.matches(normalized)
+    }
+
     fun isFolderExcluded(folderPath: String, normalizedExcluded: Set<String>): Boolean {
         if (normalizedExcluded.isEmpty()) return false
         val normalized = normalizeFolderPath(folderPath).lowercase()
         if (normalized.isEmpty()) return false
         return normalizedExcluded.any { excluded ->
             val ex = normalizeFolderPath(excluded).lowercase()
-            ex.isNotEmpty() && (normalized == ex || normalized.startsWith("$ex/"))
+            ex.isNotEmpty() &&
+                !isRootStoragePath(ex) &&
+                (normalized == ex || normalized.startsWith("$ex/"))
         }
     }
 

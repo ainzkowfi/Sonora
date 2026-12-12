@@ -9,15 +9,24 @@ import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Looper
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.annotation.OptIn
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.media3.common.C
@@ -48,6 +57,7 @@ import com.example.data.LyricsContent
 import com.example.data.LyricsImportResult
 import com.example.data.LyricsLoader
 import com.example.data.MediaStoreScanner
+import com.example.data.ReleaseInfo
 import com.example.playback.AudioEffectsManager
 import com.example.playback.AudioSpectrumAnalyzer
 import com.example.playback.FreeverbAudioProcessor
@@ -58,6 +68,9 @@ import com.example.playback.SyncingVisualizerAudioSink
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.components.MorphingPlayerSheet
 import com.example.ui.components.sampleMirroredCenterSpectrum
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.state.HomeStats
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1681,5 +1694,271 @@ class SonoraPlaybackRegressionTest {
             }
             svcController.destroy()
         }
+    }
+
+    private fun stubCallbacks(
+        onOpenArtist: (String?) -> Unit = {},
+    ): PlayerCallbacks = object : PlayerCallbacks {
+        override fun onAudioPermissionResult(granted: Boolean) {}
+        override fun onSelectTab(tab: AppTab) {}
+        override fun onSelectLibrarySubTab(subTab: LibrarySubTab) {}
+        override fun onSelectSortOption(sortOption: SortOption) {}
+        override fun onRefreshLibrary() {}
+        override fun onSearchQueryChange(query: String) {}
+        override fun onToggleFavoritesFilter() {}
+        override fun onToggleFavorite(trackId: Long) {}
+        override fun onAddFavorite(trackId: Long) {}
+        override fun onOpenLikedSongs(open: Boolean) {}
+        override fun onOpenArtist(artistName: String?) = onOpenArtist(artistName)
+        override fun onOpenAlbum(albumName: String?) {}
+        override fun onOpenFolder(folderPath: String?, folderName: String) {}
+        override fun onOpenPlaylist(playlistId: Long?) {}
+        override fun createPlaylist(name: String) {}
+        override fun createPlaylistAndAddTrack(name: String, trackId: Long) {}
+        override fun deletePlaylist(playlistId: Long) {}
+        override fun addTrackToPlaylist(playlistId: Long, trackId: Long) {}
+        override fun removeTrackFromPlaylist(playlistId: Long, trackId: Long) {}
+        override fun reorderPlaylistTracks(playlistId: Long, fromIndex: Int, toIndex: Int) {}
+        override fun excludeFolder(folderPath: String, folderName: String) {}
+        override fun includeFolder(folderPath: String) {}
+        override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {}
+        override fun onPlayShuffled(sourceList: List<AudioTrack>) {}
+        override fun onPlayQueueIndex(index: Int) {}
+        override fun moveQueueItem(fromIndex: Int, toIndex: Int) {}
+        override fun playNext(track: AudioTrack) {}
+        override fun addToQueue(track: AudioTrack) {}
+        override fun hideTrack(trackId: Long) {}
+        override fun onTrackDeletedFromDevice(trackId: Long) {}
+        override fun onTrackMetadataUpdated(trackId: Long, edited: EditableTrackMetadata) {}
+        override fun onTogglePlayPause() {}
+        override fun onSkipNext() {}
+        override fun onSkipPrevious() {}
+        override fun onSeekTo(positionMs: Long) {}
+        override fun onToggleShuffle() {}
+        override fun onCycleRepeatMode() {}
+        override fun onToggleLyrics() {}
+        override fun onCloseLyrics() {}
+        override fun onLyricsImported(trackId: Long, lyrics: LyricsContent) {}
+        override fun adjustLyricOffset(trackId: Long, deltaMs: Long) {}
+        override fun resetLyricOffset(trackId: Long) {}
+        override fun setSleepTimer(option: SleepTimerOption) {}
+        override fun setReplayGainEnabled(enabled: Boolean) {}
+        override fun setBluetoothAutoResumeEnabled(enabled: Boolean) {}
+        override fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {}
+        override fun setGaplessPlaybackEnabled(enabled: Boolean) {}
+        override fun setCrossfadeDurationSec(seconds: Int) {}
+        override fun setPlayPauseFadeEnabled(enabled: Boolean) {}
+        override fun setPlayPauseFadeMs(durationMs: Int) {}
+        override fun onSetDirectBypassEnabled(enabled: Boolean) {}
+        override fun onSetEqEnabled(enabled: Boolean) {}
+        override fun onSetEqBandLevel(bandIndex: Short, levelMb: Short) {}
+        override fun onApplyEqPreset(presetIndex: Int) {}
+        override fun onSetBassToneDb(gainDb: Float) {}
+        override fun onSetTrebleToneDb(gainDb: Float) {}
+        override fun onSetPreampGainDb(gainDb: Float) {}
+        override fun onSetChannelBalance(balance: Float) {}
+        override fun onSetReverbMix(mix: Float) {}
+        override fun onSetReverbRoomSize(roomSize: Float) {}
+        override fun onSetReverbDamping(damping: Float) {}
+        override fun onSetReverbStereoWidth(width: Float) {}
+        override fun onSetPlaybackSpeed(speed: Float) {}
+        override fun onResetEqFlat() {}
+        override fun onRefreshBatteryStatus() {}
+        override fun onRequestIgnoreBatteryOptimizations() {}
+        override fun markBackgroundUsagePrompted() {}
+        override fun setCoverVisualizerEnabled(enabled: Boolean) {}
+        override fun setVisualizerStyle(style: VisualizerStyle) {}
+    }
+
+    private fun testAudioTrack(
+        id: Long,
+        title: String,
+        folderPath: String = "/storage/emulated/0/Music",
+        folderName: String = "Music",
+        fileName: String = "track_$id.flac",
+    ): AudioTrack = AudioTrack(
+        id = id,
+        title = title,
+        artist = "Sonora Artist",
+        album = "Sonora Album",
+        albumId = id,
+        durationMs = 180_000L,
+        contentUri = Uri.EMPTY,
+        artworkUri = Uri.EMPTY,
+        folderPath = folderPath,
+        folderName = folderName,
+        fileName = fileName,
+        dateAddedSec = 100L,
+    )
+
+    @Test
+    fun `root storage paths are blocked from folder exclusion and folder listings`() {
+        assertTrue(MediaStoreScanner.isRootStoragePath("/storage/emulated/0"))
+        assertTrue(MediaStoreScanner.isRootStoragePath("storage/emulated/0/"))
+        assertTrue(MediaStoreScanner.isRootStoragePath("/"))
+        assertFalse(MediaStoreScanner.isRootStoragePath("/storage/emulated/0/Music"))
+
+        assertFalse(
+            MediaStoreScanner.isFolderExcluded(
+                "/storage/emulated/0/Music/Track.flac",
+                setOf("/storage/emulated/0"),
+            )
+        )
+
+        val rootTrack = testAudioTrack(
+            id = 1L,
+            title = "Root Song",
+            folderPath = "/storage/emulated/0",
+            folderName = "0",
+            fileName = "root.flac",
+        )
+        val musicTrack = testAudioTrack(
+            id = 2L,
+            title = "Music Song",
+            folderPath = "/storage/emulated/0/Music",
+            folderName = "Music",
+            fileName = "music.flac",
+        )
+        val folders = MediaStoreScanner.buildFoldersFromTracks(listOf(rootTrack, musicTrack))
+        assertEquals(1, folders.size)
+        assertEquals("/storage/emulated/0/Music", folders.first().path)
+    }
+
+    @Test
+    fun `home screen renders Library Formats card and removes top lossless badge`() {
+        composeTestRule.setContent {
+            HomeScreen(
+                state = PlayerUiState(
+                    hasAudioPermission = true,
+                    homeStats = HomeStats(
+                        totalTracks = 12,
+                        losslessTracksCount = 8,
+                        formatBreakdown = linkedMapOf("FLAC" to 8, "MP3" to 4),
+                    ),
+                ),
+                callbacks = stubCallbacks(),
+                bottomDockClearance = 0.dp,
+            )
+        }
+
+        assertTrue(composeTestRule.onAllNodesWithTag("home_lossless_badge").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithTag("home_library_formats_card").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("home_format_chip_flac").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("home_format_chip_mp3").assertIsDisplayed()
+    }
+
+    @Test
+    fun `launch update dialog displays release details and dismisses cleanly on Later`() {
+        var dismissed = false
+        composeTestRule.setContent {
+            LaunchUpdateAvailableDialog(
+                release = ReleaseInfo(
+                    versionName = "1.26",
+                    tagName = "v1.26",
+                    downloadUrl = "https://example.com/Sonora.apk",
+                    releaseNotes = "Audio format breakdown and smoother queue sheet.",
+                    apkSizeBytes = 12L * 1024L * 1024L,
+                ),
+                isDownloading = false,
+                downloadProgress = 0f,
+                errorText = null,
+                onDownloadAndInstall = {},
+                onDismiss = { dismissed = true },
+            )
+        }
+
+        composeTestRule.onNodeWithTag("launch_update_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("v1.26 • 12.0 MB").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Audio format breakdown and smoother queue sheet.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("launch_update_download_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("launch_update_later_button").performClick()
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun `back handler only intercepts when active and queue list scrolls cleanly at Peek`() {
+        val dispatcher = OnBackPressedDispatcher()
+        lateinit var lifecycleRegistry: LifecycleRegistry
+        val backOwner = object : OnBackPressedDispatcherOwner {
+            override val lifecycle: Lifecycle
+                get() = lifecycleRegistry
+            override val onBackPressedDispatcher: OnBackPressedDispatcher = dispatcher
+        }
+        lifecycleRegistry = LifecycleRegistry(backOwner).apply {
+            currentState = Lifecycle.State.RESUMED
+        }
+
+        var openedArtist: String? = "Miles Davis"
+        val queueTracks = (1..20).map { i ->
+            testAudioTrack(
+                id = i.toLong(),
+                title = "Queue Track $i",
+            )
+        }
+
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            CompositionLocalProvider(LocalOnBackPressedDispatcherOwner provides backOwner) {
+                LibraryScreen(
+                    state = PlayerUiState(
+                        hasAudioPermission = true,
+                        selectedTab = AppTab.HOME,
+                        selectedLibrarySubTab = LibrarySubTab.SONGS,
+                        selectedArtistName = openedArtist,
+                    ),
+                    callbacks = stubCallbacks(onOpenArtist = { openedArtist = it }),
+                    bottomDockClearance = 0.dp,
+                )
+                MorphingPlayerSheet(
+                    state = PlayerUiState(
+                        hasAudioPermission = true,
+                        currentTrack = queueTracks.first(),
+                        queue = queueTracks,
+                        currentQueueIndex = 0,
+                        isPlaying = false,
+                        durationMs = 180_000L,
+                    ),
+                    callbacks = stubCallbacks(),
+                    positionProvider = { 0L },
+                )
+            }
+        }
+
+        fun stepFrames(frames: Int = 8) {
+            repeat(frames) { composeTestRule.mainClock.advanceTimeByFrame() }
+        }
+
+        stepFrames(4)
+        // Collapsed mini-player + off-screen Artist drilldown must NOT trap system Back
+        assertFalse(dispatcher.hasEnabledCallbacks())
+
+        // Expand player -> 1st Back collapses player
+        composeTestRule.onNodeWithTag("mini_player_bar").performClick()
+        stepFrames(45)
+        assertTrue(dispatcher.hasEnabledCallbacks())
+
+        // Open Queue Peek -> scroll upward through queue list and verify Peek controls stay visible
+        composeTestRule.onNodeWithTag("queue_trigger_button").performTouchInput { click() }
+        stepFrames(45)
+        composeTestRule.onNodeWithTag("queue_sheet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("full_prev_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("queue_sheet").performTouchInput {
+            swipeUp(
+                startY = bottom * 0.88f,
+                endY = bottom * 0.48f,
+                durationMillis = 250L,
+            )
+        }
+        stepFrames(30)
+        // Still in Peek (Prev button remains visible, did not jump to Expanded)
+        composeTestRule.onNodeWithTag("full_prev_button").assertIsDisplayed()
+
+        // Pressing Back once collapses Queue first, then second Back collapses Player
+        dispatcher.onBackPressed()
+        stepFrames(45)
+        assertTrue(dispatcher.hasEnabledCallbacks())
+        dispatcher.onBackPressed()
+        stepFrames(45)
+        assertFalse(dispatcher.hasEnabledCallbacks())
     }
 }

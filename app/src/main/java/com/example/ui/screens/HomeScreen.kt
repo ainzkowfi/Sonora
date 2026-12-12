@@ -7,6 +7,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
-import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
@@ -115,57 +116,20 @@ fun HomeScreen(
                         .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text(
-                                text = "Home",
-                                color = ThemeTokens.TextPrimary,
-                                fontSize = 32.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.5).sp,
-                            )
-                            Text(
-                                text = "Lossless listening stats",
-                                color = ThemeTokens.TextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-
-                        if (stats.losslessTracksCount > 0) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(ThemeTokens.ElevatedSurface)
-                                    .border(
-                                        width = 0.6.dp,
-                                        color = Color.White.copy(alpha = 0.12f),
-                                        shape = RoundedCornerShape(14.dp),
-                                    )
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    .testTag("home_lossless_badge"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.HighQuality,
-                                    contentDescription = "Lossless tracks count",
-                                    tint = ThemeTokens.CrimsonAccent,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text(
-                                    text = "${stats.losslessTracksCount} Lossless",
-                                    color = ThemeTokens.TextPrimary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    style = TextStyle(fontFeatureSettings = "tnum"),
-                                )
-                            }
-                        }
+                    Column {
+                        Text(
+                            text = "Home",
+                            color = ThemeTokens.TextPrimary,
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.5).sp,
+                        )
+                        Text(
+                            text = "Lossless listening stats",
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
 
                     // Time-Range Filter: All Time / 30 Days / 7 Days
@@ -245,7 +209,24 @@ fun HomeScreen(
                         },
                     )
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (stats.formatBreakdown.isNotEmpty()) {
+                item(key = "library_formats_card") {
+                    LibraryFormatsCard(
+                        formatBreakdown = stats.formatBreakdown,
+                        totalTracks = stats.totalTracks,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
+            } else {
+                item(key = "library_formats_spacer") {
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
             }
 
         // Spotlights: Favorite Song + Favorite Artist
@@ -495,6 +476,96 @@ private fun StatSummaryTile(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LibraryFormatsCard(
+    formatBreakdown: Map<String, Int>,
+    totalTracks: Int,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(ThemeTokens.ElevatedSurface)
+            .padding(14.dp)
+            .testTag("home_library_formats_card"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    tint = ThemeTokens.CrimsonAccent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "Library Formats",
+                    color = ThemeTokens.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                text = "$totalTracks total",
+                color = ThemeTokens.TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+            )
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            formatBreakdown.forEach { (format, count) ->
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ThemeTokens.ElevatedSurfaceSecondary)
+                        .border(
+                            width = 0.6.dp,
+                            color = Color.White.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("home_format_chip_${format.lowercase()}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = format,
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "•",
+                        color = ThemeTokens.TextSecondary.copy(alpha = 0.6f),
+                        fontSize = 11.sp,
+                    )
+                    Text(
+                        text = count.toString(),
+                        color = ThemeTokens.CrimsonText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+        }
     }
 }
 

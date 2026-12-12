@@ -324,7 +324,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     newTrackIds = values[11] as Set<Long>,
                 )
             }.collect { bundle ->
-                val newExcludedSet = bundle.excluded.map {
+                val rootExcludedEntities = bundle.excluded.filter {
+                    MediaStoreScanner.isRootStoragePath(it.folderPath)
+                }
+                if (rootExcludedEntities.isNotEmpty()) {
+                    viewModelScope.launch {
+                        rootExcludedEntities.forEach { entity ->
+                            repository.includeFolder(entity.folderPath)
+                        }
+                    }
+                }
+                val cleanExcluded = bundle.excluded.filterNot {
+                    MediaStoreScanner.isRootStoragePath(it.folderPath)
+                }
+                val newExcludedSet = cleanExcluded.map {
                     MediaStoreScanner.normalizeFolderPath(it.folderPath)
                 }.toSet()
                 val wasSettingsLoaded = hasReceivedInitialSettings
@@ -403,7 +416,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     recomputeFilteredCollections(
                         state.copy(
                             favoriteTrackIds = bundle.favorites,
-                            excludedFolders = bundle.excluded,
+                            excludedFolders = cleanExcluded,
                             allDeviceFolders = deviceFolders,
                             playlists = resolvedPlaylists,
                             eqState = bundle.eq,
@@ -750,6 +763,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     override fun excludeFolder(folderPath: String, folderName: String) {
         val normalized = MediaStoreScanner.normalizeFolderPath(folderPath)
+        if (MediaStoreScanner.isRootStoragePath(normalized)) return
         val resolvedName = folderName.ifBlank {
             allDeviceFoldersCache.firstOrNull {
                 MediaStoreScanner.normalizeFolderPath(it.path) == normalized
@@ -1959,9 +1973,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     .thenBy { it.totalPlays }
             )
 
+        val formatCounts = HashMap<String, Int>()
+        for (track in tracks) {
+            val rawExt = if (track.fileName.contains('.')) {
+                track.fileName.substringAfterLast('.', "").trim().uppercase()
+            } else {
+                ""
+            }
+            val key = rawExt.ifBlank { "OTHER" }
+            formatCounts[key] = (formatCounts[key] ?: 0) + 1
+        }
+        val sortedFormatBreakdown = LinkedHashMap<String, Int>(formatCounts.size)
+        formatCounts.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Int>> { it.value }
+                    .thenBy { it.key }
+            )
+            .forEach { (ext, count) ->
+                sortedFormatBreakdown[ext] = count
+            }
+
         return HomeStats(
             totalTracks = tracks.size,
             losslessTracksCount = losslessTracksCount,
+            formatBreakdown = sortedFormatBreakdown,
             totalListeningDurationMs = totalListeningMs,
             likedSongsCount = likedSongsCount,
             favoriteTrack = favoriteTrack,

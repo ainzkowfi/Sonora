@@ -114,6 +114,7 @@ import com.example.ui.components.PlaylistCoverCollage
 import com.example.ui.components.TrackRow
 import com.example.ui.components.tactilePress
 import com.example.ui.state.AlbumGroup
+import com.example.ui.state.AppTab
 import com.example.ui.state.ArtistGroup
 import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
@@ -545,7 +546,11 @@ private fun ArtistsSubTabContent(
     highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
-    BackHandler(enabled = state.selectedArtistName != null) {
+    BackHandler(
+        enabled = state.selectedTab == AppTab.LIBRARY &&
+            state.selectedLibrarySubTab == LibrarySubTab.ARTISTS &&
+            state.selectedArtistName != null,
+    ) {
         callbacks.onOpenArtist(null)
     }
 
@@ -618,7 +623,11 @@ private fun AlbumsSubTabContent(
     highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
-    BackHandler(enabled = state.selectedAlbumName != null) {
+    BackHandler(
+        enabled = state.selectedTab == AppTab.LIBRARY &&
+            state.selectedLibrarySubTab == LibrarySubTab.ALBUMS &&
+            state.selectedAlbumName != null,
+    ) {
         callbacks.onOpenAlbum(null)
     }
 
@@ -682,7 +691,11 @@ private fun FoldersSubTabContent(
     highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
-    BackHandler(enabled = state.selectedFolderPath != null) {
+    BackHandler(
+        enabled = state.selectedTab == AppTab.LIBRARY &&
+            state.selectedLibrarySubTab == LibrarySubTab.FOLDERS &&
+            state.selectedFolderPath != null,
+    ) {
         callbacks.onOpenFolder(null)
     }
 
@@ -743,7 +756,11 @@ private fun PlaylistsSubTabContent(
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = state.isLikedSongsDetailOpen || state.selectedPlaylistId != null) {
+    BackHandler(
+        enabled = state.selectedTab == AppTab.LIBRARY &&
+            state.selectedLibrarySubTab == LibrarySubTab.PLAYLISTS &&
+            (state.isLikedSongsDetailOpen || state.selectedPlaylistId != null),
+    ) {
         if (state.isLikedSongsDetailOpen) {
             callbacks.onOpenLikedSongs(false)
         } else {

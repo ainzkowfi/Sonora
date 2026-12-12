@@ -24,21 +24,28 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -67,6 +76,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.AppUpdater
+import com.example.data.ReleaseInfo
+import com.example.data.UpdateCheckResult
 import com.example.ui.components.LiquidGlassNavBar
 import com.example.ui.components.MorphingPlayerSheet
 import com.example.ui.screens.EqualizerScreen
@@ -81,6 +93,11 @@ import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.ThemeTokens
 import com.styropyr0.prismal.sources.prismalGlassLayer
 import com.styropyr0.prismal.sources.rememberPrismalGlassLayer
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.io.File
+
+private var hasCheckedUpdateOnLaunch = false
 
 class MainActivity : ComponentActivity() {
 
@@ -115,8 +132,41 @@ private fun SonoraAppRoot(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var requestedPermissionOnce by remember { mutableStateOf(false) }
+
+    var launchUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(Unit) {
+        if (!hasCheckedUpdateOnLaunch) {
+            hasCheckedUpdateOnLaunch = true
+            when (val result = AppUpdater.checkLatestRelease()) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    launchUpdateRelease = result.release
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apk = downloadedApkFile
+        if (apk != null && AppUpdater.canRequestPackageInstalls(context)) {
+            AppUpdater.installApk(context, apk).onSuccess {
+                launchUpdateRelease = null
+            }.onFailure { err ->
+                downloadError = err.message ?: "Unable to launch installer."
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -173,6 +223,169 @@ private fun SonoraAppRoot(
             positionProvider = viewModel::currentPlaybackPositionMs,
         )
     }
+
+    launchUpdateRelease?.let { release ->
+        LaunchUpdateAvailableDialog(
+            release = release,
+            isDownloading = isDownloadingUpdate,
+            downloadProgress = downloadProgress,
+            errorText = downloadError,
+            onDownloadAndInstall = {
+                if (isDownloadingUpdate) return@LaunchUpdateAvailableDialog
+                downloadError = null
+                isDownloadingUpdate = true
+                downloadProgress = 0.01f
+                downloadJob = scope.launch {
+                    AppUpdater.downloadAndInstallApk(
+                        context = context,
+                        apkUrl = release.downloadUrl,
+                        expectedSizeBytes = release.apkSizeBytes,
+                        onProgress = { progress -> downloadProgress = progress },
+                    ).onSuccess { apkFile ->
+                        isDownloadingUpdate = false
+                        downloadedApkFile = apkFile
+                        if (AppUpdater.canRequestPackageInstalls(context)) {
+                            AppUpdater.installApk(context, apkFile).onSuccess {
+                                launchUpdateRelease = null
+                            }.onFailure { err ->
+                                downloadError = err.message ?: "Unable to launch installer."
+                            }
+                        } else {
+                            unknownSourcesLauncher.launch(AppUpdater.createUnknownSourcesIntent(context))
+                        }
+                    }.onFailure { err ->
+                        isDownloadingUpdate = false
+                        downloadError = err.message ?: "Failed to download update."
+                    }
+                }
+            },
+            onDismiss = {
+                downloadJob?.cancel()
+                downloadJob = null
+                isDownloadingUpdate = false
+                downloadProgress = 0f
+                downloadError = null
+                launchUpdateRelease = null
+            },
+        )
+    }
+}
+
+@Composable
+internal fun LaunchUpdateAvailableDialog(
+    release: ReleaseInfo,
+    isDownloading: Boolean,
+    downloadProgress: Float,
+    errorText: String?,
+    onDownloadAndInstall: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sizeLabel = remember(release.apkSizeBytes) {
+        AppUpdater.formatApkSize(release.apkSizeBytes)
+    }
+    AlertDialog(
+        onDismissRequest = { if (!isDownloading) onDismiss() },
+        containerColor = ThemeTokens.ElevatedSurface,
+        titleContentColor = ThemeTokens.TextPrimary,
+        textContentColor = ThemeTokens.TextSecondary,
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Update Available",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                val subtitle = if (sizeLabel.isNotBlank()) {
+                    "${release.tagName} • $sizeLabel"
+                } else {
+                    release.tagName
+                }
+                Text(
+                    text = subtitle,
+                    color = ThemeTokens.CrimsonText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = release.releaseNotes.ifBlank {
+                            "A newer version of Sonora is ready to download and install."
+                        },
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    )
+                }
+
+                if (isDownloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("launch_update_progress"),
+                            color = ThemeTokens.CrimsonAccent,
+                            trackColor = ThemeTokens.ElevatedSurfaceSecondary,
+                        )
+                        Text(
+                            text = "Downloading update… ${(downloadProgress.coerceIn(0f, 1f) * 100).toInt()}%",
+                            color = ThemeTokens.TextSecondary,
+                            fontSize = 12.sp,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
+
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText,
+                        color = ThemeTokens.CrimsonText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDownloadAndInstall,
+                enabled = !isDownloading,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ThemeTokens.CrimsonFill,
+                    contentColor = ThemeTokens.TextPrimary,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.testTag("launch_update_download_button"),
+            ) {
+                Text(
+                    text = if (isDownloading) "Downloading…" else "Download & Install",
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("launch_update_later_button"),
+            ) {
+                Text(
+                    text = "Later",
+                    color = ThemeTokens.TextSecondary,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        },
+        modifier = Modifier.testTag("launch_update_dialog"),
+    )
 }
 
 @Composable

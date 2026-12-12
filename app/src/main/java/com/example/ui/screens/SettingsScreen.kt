@@ -154,7 +154,10 @@ fun SettingsScreen(
     var downloadProgress by remember { mutableFloatStateOf(0f) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
 
-    BackHandler(enabled = currentDestination != SettingsDestination.HUB) {
+    BackHandler(
+        enabled = state.selectedTab == com.example.ui.state.AppTab.SETTINGS &&
+            currentDestination != SettingsDestination.HUB,
+    ) {
         currentDestination = SettingsDestination.HUB
     }
 
@@ -187,8 +190,14 @@ fun SettingsScreen(
             MediaStoreScanner.normalizeFolderPath(it.path)
         }
         val combinedPaths = linkedSetOf<String>().apply {
-            state.allDeviceFolders.forEach { add(MediaStoreScanner.normalizeFolderPath(it.path)) }
-            state.excludedFolders.forEach { add(MediaStoreScanner.normalizeFolderPath(it.folderPath)) }
+            state.allDeviceFolders.forEach {
+                val p = MediaStoreScanner.normalizeFolderPath(it.path)
+                if (!MediaStoreScanner.isRootStoragePath(p)) add(p)
+            }
+            state.excludedFolders.forEach {
+                val p = MediaStoreScanner.normalizeFolderPath(it.folderPath)
+                if (!MediaStoreScanner.isRootStoragePath(p)) add(p)
+            }
         }
         combinedPaths.map { path ->
             val deviceFolder = deviceByPath[path]

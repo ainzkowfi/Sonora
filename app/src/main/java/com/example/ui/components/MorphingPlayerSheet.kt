@@ -234,8 +234,8 @@ fun MorphingPlayerSheet(
     val queueAnchoredState = remember(density) {
         AnchoredDraggableState(
             initialValue = QueueSheetAnchor.Collapsed,
-            positionalThreshold = { totalDistance: Float -> totalDistance * 0.28f },
-            velocityThreshold = { with(density) { 100.dp.toPx() }.coerceAtMost(360f) },
+            positionalThreshold = { totalDistance: Float -> totalDistance * 0.5f },
+            velocityThreshold = { with(density) { 450.dp.toPx() } },
             snapAnimationSpec = queueMorphSpring,
             decayAnimationSpec = decaySpec,
         )
@@ -383,9 +383,7 @@ fun MorphingPlayerSheet(
         }
 
         BackHandler(
-            enabled = progress > 0.05f ||
-                anchoredState.targetValue == PlayerSheetState.Expanded ||
-                effectiveQueueProgress > 0.05f,
+            enabled = progress > 0.05f,
         ) {
             when {
                 effectiveQueueProgress > 0.05f -> {
@@ -643,7 +641,20 @@ fun MorphingPlayerSheet(
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     val deltaY = available.y
                     val off = queueAnchoredState.offset
-                    return if (deltaY < 0f && !off.isNaN() && off > 0.5f) {
+                    if (deltaY >= 0f || off.isNaN()) return Offset.Zero
+
+                    return if (queueAnchoredState.currentValue == QueueSheetAnchor.Peek) {
+                        if (off <= peekQueueOffsetPx + 0.5f) {
+                            // At Peek anchor, let LazyColumn scroll upward freely through queue items.
+                            Offset.Zero
+                        } else {
+                            // Pulled below Peek during this drag; return smoothly back to Peek only.
+                            didDragSheetInScroll = true
+                            val clampedDelta = maxOf(deltaY, peekQueueOffsetPx - off)
+                            val consumed = queueAnchoredState.dispatchRawDelta(clampedDelta)
+                            Offset(0f, consumed)
+                        }
+                    } else if (off > 0.5f) {
                         didDragSheetInScroll = true
                         val consumed = queueAnchoredState.dispatchRawDelta(deltaY)
                         Offset(0f, consumed)
@@ -1499,30 +1510,11 @@ fun MorphingPlayerSheet(
                         }
                     }
 
-                    // Layer 5: Sliding 3-State Queue Body Container (distinct gray surface + transparent compact drag-down zone)
+                    // Layer 5: Sliding 3-State Queue Body Container (distinct gray surface)
                     if (q > 0.005f) {
                         val visibleSheetHeight = (totalHeight - sheetTopY).coerceAtLeast(0.dp)
                         val sheetTopRadius = lerp(24.dp, 18.dp, pExpand)
                         val queueContainerAlpha = (pPeek / 0.22f).coerceIn(0f, 1f)
-
-                        // Transparent compact header drag-down area above the Queue sheet
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(sheetTopY.coerceAtLeast(1.dp))
-                                .draggable(
-                                    orientation = Orientation.Vertical,
-                                    state = queueVerticalDragState,
-                                    enabled = q > 0.05f,
-                                    onDragStopped = { velocity ->
-                                        val clamped = velocity.coerceIn(
-                                            -MAX_CLAMPED_FLICK_VELOCITY,
-                                            MAX_CLAMPED_FLICK_VELOCITY,
-                                        )
-                                        scope.launch { queueAnchoredState.settle(clamped) }
-                                    },
-                                ),
-                        )
 
                         Box(
                             modifier = Modifier

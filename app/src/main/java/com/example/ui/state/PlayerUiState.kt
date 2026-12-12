@@ -129,6 +129,7 @@ data class HomePeriodStats(
 data class HomeStats(
     val totalTracks: Int = 0,
     val losslessTracksCount: Int = 0,
+    val formatBreakdown: Map<String, Int> = emptyMap(),
     val totalListeningDurationMs: Long = 0L,
     val likedSongsCount: Int = 0,
     val favoriteTrack: TrackPlaySummary? = null,
