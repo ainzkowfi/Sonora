@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -107,23 +106,13 @@ import com.example.data.UpdateCheckResult
 import com.example.ui.components.tactilePress
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
+import com.example.ui.state.SettingsDestination
 import com.example.ui.state.VisualizerStyle
 import com.example.ui.theme.ThemeTokens
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
-
-private enum class SettingsDestination(
-    val title: String,
-    val subtitle: String,
-) {
-    HUB("Settings", "Audio transitions, library & system preferences"),
-    AUDIO_PLAYBACK("Audio & Playback", "Gapless, crossfade, visualizer & ReplayGain"),
-    LIBRARY_FOLDERS("Library & Folders", "Excluded folders, auto-ignore & local storage"),
-    SYSTEM_POWER("System & Power", "Background survival & lossless engine"),
-    APP_UPDATES("App Updates & About", "Version info & in-app release installer"),
-}
 
 private data class FolderExclusionToggleItem(
     val path: String,
@@ -144,7 +133,6 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var currentDestination by remember { mutableStateOf(SettingsDestination.HUB) }
     var showExcludedFoldersSheet by remember { mutableStateOf(false) }
 
     var isCheckingUpdate by remember { mutableStateOf(false) }
@@ -153,13 +141,6 @@ fun SettingsScreen(
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
-
-    BackHandler(
-        enabled = state.selectedTab == com.example.ui.state.AppTab.SETTINGS &&
-            currentDestination != SettingsDestination.HUB,
-    ) {
-        currentDestination = SettingsDestination.HUB
-    }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -235,7 +216,7 @@ fun SettingsScreen(
             .testTag("settings_screen"),
     ) {
         AnimatedContent(
-            targetState = currentDestination,
+            targetState = state.settingsDestination,
             transitionSpec = {
                 if (targetState != SettingsDestination.HUB) {
                     (slideInHorizontally(animationSpec = tween(260)) { it / 3 } + fadeIn(tween(220)))
@@ -258,7 +239,7 @@ fun SettingsScreen(
                         excludedCount = excludedCount,
                         availableRelease = availableRelease,
                         bottomDockClearance = bottomDockClearance,
-                        onOpenCategory = { target -> currentDestination = target },
+                        onOpenCategory = callbacks::onSelectSettingsDestination,
                     )
                 }
 
@@ -271,7 +252,7 @@ fun SettingsScreen(
                         playPauseFadeSliderMs = playPauseFadeSliderMs,
                         onPlayPauseFadeSliderChange = { playPauseFadeSliderMs = it },
                         bottomDockClearance = bottomDockClearance,
-                        onBack = { currentDestination = SettingsDestination.HUB },
+                        onBack = { callbacks.onSelectSettingsDestination(SettingsDestination.HUB) },
                     )
                 }
 
@@ -282,7 +263,7 @@ fun SettingsScreen(
                         excludedCount = excludedCount,
                         bottomDockClearance = bottomDockClearance,
                         onOpenExcludedFolders = { showExcludedFoldersSheet = true },
-                        onBack = { currentDestination = SettingsDestination.HUB },
+                        onBack = { callbacks.onSelectSettingsDestination(SettingsDestination.HUB) },
                     )
                 }
 
@@ -291,7 +272,7 @@ fun SettingsScreen(
                         state = state,
                         callbacks = callbacks,
                         bottomDockClearance = bottomDockClearance,
-                        onBack = { currentDestination = SettingsDestination.HUB },
+                        onBack = { callbacks.onSelectSettingsDestination(SettingsDestination.HUB) },
                     )
                 }
 
@@ -304,7 +285,7 @@ fun SettingsScreen(
                         downloadProgress = downloadProgress,
                         downloadedApkFile = downloadedApkFile,
                         bottomDockClearance = bottomDockClearance,
-                        onBack = { currentDestination = SettingsDestination.HUB },
+                        onBack = { callbacks.onSelectSettingsDestination(SettingsDestination.HUB) },
                         onCheckForUpdates = {
                             scope.launch {
                                 isCheckingUpdate = true

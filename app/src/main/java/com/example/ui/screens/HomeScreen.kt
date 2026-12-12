@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,26 +37,29 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -69,12 +75,6 @@ import com.example.ui.state.PlayerUiState
 import com.example.ui.state.TrackPlaySummary
 import com.example.ui.theme.ThemeTokens
 
-private enum class HomeTimeRange(val label: String) {
-    ALL("All Time"),
-    DAYS_30("30 Days"),
-    DAYS_7("7 Days"),
-}
-
 @Composable
 fun HomeScreen(
     state: PlayerUiState,
@@ -84,18 +84,7 @@ fun HomeScreen(
 ) {
     val stats = state.homeStats
     val fullLibraryQueue = remember(state.tracks) { state.tracks }
-    var selectedRange by rememberSaveable { mutableStateOf(HomeTimeRange.ALL) }
-
-    val displayedListeningMs = when (selectedRange) {
-        HomeTimeRange.ALL -> stats.totalListeningDurationMs
-        HomeTimeRange.DAYS_30 -> stats.last30Days.listeningDurationMs
-        HomeTimeRange.DAYS_7 -> stats.last7Days.listeningDurationMs
-    }
-    val displayedMostPlayed = when (selectedRange) {
-        HomeTimeRange.ALL -> stats.mostPlayedTracks
-        HomeTimeRange.DAYS_30 -> stats.last30Days.mostPlayedTracks
-        HomeTimeRange.DAYS_7 -> stats.last7Days.mostPlayedTracks
-    }
+    val listeningMinutes = (stats.totalListeningDurationMs / 60_000L).toInt().coerceAtLeast(0)
 
     Box(
         modifier = modifier
@@ -114,58 +103,20 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = ThemeTokens.ScreenHorizontalPadding, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column {
-                        Text(
-                            text = "Home",
-                            color = ThemeTokens.TextPrimary,
-                            fontSize = 32.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.5).sp,
-                        )
-                        Text(
-                            text = "Lossless listening stats",
-                            color = ThemeTokens.TextSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-
-                    // Time-Range Filter: All Time / 30 Days / 7 Days
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        HomeTimeRange.entries.forEach { range ->
-                            val selected = selectedRange == range
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(
-                                        if (selected) ThemeTokens.CrimsonAccent.copy(alpha = 0.22f)
-                                        else ThemeTokens.ElevatedSurface
-                                    )
-                                    .border(
-                                        width = 0.6.dp,
-                                        color = if (selected) ThemeTokens.CrimsonAccent.copy(alpha = 0.65f)
-                                        else Color.White.copy(alpha = 0.10f),
-                                        shape = RoundedCornerShape(16.dp),
-                                    )
-                                    .tactilePress { selectedRange = range }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                                    .testTag("home_range_${range.name.lowercase()}"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = range.label,
-                                    color = if (selected) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        text = "Home",
+                        color = ThemeTokens.TextPrimary,
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.5).sp,
+                    )
+                    Text(
+                        text = "Lossless listening stats",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
 
@@ -180,17 +131,22 @@ fun HomeScreen(
                     StatSummaryTile(
                         icon = Icons.Rounded.LibraryMusic,
                         label = "Total Songs",
-                        value = stats.totalTracks.toString(),
+                        statKey = "total_songs",
+                        targetValue = stats.totalTracks,
+                        callbacks = callbacks,
+                        formatter = { it.toString() },
                         modifier = Modifier.weight(1f),
                     )
                     StatSummaryTile(
                         icon = Icons.Rounded.Headphones,
-                        label = when (selectedRange) {
-                            HomeTimeRange.ALL -> "Listening Time"
-                            HomeTimeRange.DAYS_30 -> "30d Listening"
-                            HomeTimeRange.DAYS_7 -> "7d Listening"
+                        label = "Listening Time",
+                        statKey = "listening_minutes",
+                        targetValue = listeningMinutes,
+                        callbacks = callbacks,
+                        formatter = { mins ->
+                            if (mins == 0 && stats.totalListeningDurationMs > 0L) "<1m"
+                            else formatListeningDuration(mins * 60_000L)
                         },
-                        value = formatListeningDuration(displayedListeningMs),
                         modifier = Modifier
                             .weight(1f)
                             .testTag("home_listening_time_tile"),
@@ -198,7 +154,10 @@ fun HomeScreen(
                     StatSummaryTile(
                         icon = Icons.Filled.Favorite,
                         label = "Liked Songs",
-                        value = stats.likedSongsCount.toString(),
+                        statKey = "liked_songs",
+                        targetValue = stats.likedSongsCount,
+                        callbacks = callbacks,
+                        formatter = { it.toString() },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("home_liked_songs_tile"),
@@ -217,6 +176,7 @@ fun HomeScreen(
                     LibraryFormatsCard(
                         formatBreakdown = stats.formatBreakdown,
                         totalTracks = stats.totalTracks,
+                        callbacks = callbacks,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = ThemeTokens.ScreenHorizontalPadding),
@@ -253,6 +213,7 @@ fun HomeScreen(
                 }
                 FavoriteSongCard(
                     summary = favTrack,
+                    callbacks = callbacks,
                     onClick = { callbacks.onPlayTrack(favTrack.track, quickQueue) },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -266,6 +227,7 @@ fun HomeScreen(
             item(key = "favorite_artist_spotlight") {
                 FavoriteArtistCard(
                     summary = favArtist,
+                    callbacks = callbacks,
                     onClick = {
                         val artistTracks = state.tracks.filter {
                             it.artist.equals(favArtist.artistName, ignoreCase = true)
@@ -322,15 +284,11 @@ fun HomeScreen(
             }
         }
 
-        // Most Played Section (filtered by selected time range)
-        if (displayedMostPlayed.isNotEmpty() || (selectedRange != HomeTimeRange.ALL && stats.mostPlayedTracks.isNotEmpty())) {
+        // Most Played Section
+        if (stats.mostPlayedTracks.isNotEmpty()) {
             item(key = "most_played_header") {
                 Text(
-                    text = if (selectedRange == HomeTimeRange.ALL) {
-                        "Most Played"
-                    } else {
-                        "Most Played • ${selectedRange.label}"
-                    },
+                    text = "Most Played",
                     color = ThemeTokens.TextPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
@@ -340,39 +298,43 @@ fun HomeScreen(
                     ),
                 )
             }
-            if (displayedMostPlayed.isEmpty()) {
-                item(key = "most_played_period_empty") {
-                    Text(
-                        text = "No plays recorded in the last ${if (selectedRange == HomeTimeRange.DAYS_30) "30" else "7"} days.",
-                        color = ThemeTokens.TextSecondary,
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(
-                            horizontal = ThemeTokens.ScreenHorizontalPadding,
-                            vertical = 6.dp,
-                        ),
-                    )
-                }
-            } else {
-                itemsIndexed(
-                    items = displayedMostPlayed,
-                    key = { _, item -> "most_${selectedRange.name}_${item.track.id}" },
-                ) { index, summary ->
-                    HomeTrackStatRow(
-                        summary = summary,
-                        trailingStat = "${summary.playCount}×",
-                        isActive = state.currentTrack?.id == summary.track.id,
-                        isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
-                        showDivider = index < displayedMostPlayed.lastIndex,
-                        onClick = {
-                            val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
-                                fullLibraryQueue
+            itemsIndexed(
+                items = stats.mostPlayedTracks,
+                key = { _, item -> "most_${item.track.id}" },
+            ) { index, summary ->
+                HomeTrackStatRow(
+                    summary = summary,
+                    trailingContent = {
+                        RollingOdometerText(
+                            statKey = "most_played_${summary.track.id}",
+                            targetValue = summary.playCount,
+                            callbacks = callbacks,
+                            formatter = { "${it}×" },
+                            color = if (state.currentTrack?.id == summary.track.id) {
+                                ThemeTokens.CrimsonText
                             } else {
-                                listOf(summary.track) + fullLibraryQueue
-                            }
-                            callbacks.onPlayTrack(summary.track, queue)
-                        },
-                    )
-                }
+                                ThemeTokens.TextSecondary
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = if (state.currentTrack?.id == summary.track.id) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Medium
+                            },
+                        )
+                    },
+                    isActive = state.currentTrack?.id == summary.track.id,
+                    isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
+                    showDivider = index < stats.mostPlayedTracks.lastIndex,
+                    onClick = {
+                        val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
+                            fullLibraryQueue
+                        } else {
+                            listOf(summary.track) + fullLibraryQueue
+                        }
+                        callbacks.onPlayTrack(summary.track, queue)
+                    },
+                )
             }
             item(key = "most_played_spacer") {
                 Spacer(modifier = Modifier.height(18.dp))
@@ -397,11 +359,20 @@ fun HomeScreen(
                 items = stats.recentlyPlayedTracks,
                 key = { _, item -> "recent_${item.track.id}" },
             ) { index, summary ->
+                val isActive = state.currentTrack?.id == summary.track.id
                 HomeTrackStatRow(
                     summary = summary,
-                    trailingStat = formatRelativeTime(summary.lastPlayedTimestamp),
-                    isActive = state.currentTrack?.id == summary.track.id,
-                    isPlaying = state.isPlaying && state.currentTrack?.id == summary.track.id,
+                    trailingContent = {
+                        Text(
+                            text = formatRelativeTime(summary.lastPlayedTimestamp),
+                            color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    },
+                    isActive = isActive,
+                    isPlaying = state.isPlaying && isActive,
                     showDivider = index < stats.recentlyPlayedTracks.lastIndex,
                     onClick = {
                         val queue = if (fullLibraryQueue.any { it.id == summary.track.id }) {
@@ -441,7 +412,10 @@ fun HomeScreen(
 private fun StatSummaryTile(
     icon: ImageVector,
     label: String,
-    value: String,
+    statKey: String,
+    targetValue: Int,
+    callbacks: PlayerCallbacks,
+    formatter: (Int) -> String,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
 ) {
@@ -459,12 +433,14 @@ private fun StatSummaryTile(
             tint = ThemeTokens.CrimsonAccent,
             modifier = Modifier.size(20.dp),
         )
-        Text(
-            text = value,
+        RollingOdometerText(
+            statKey = statKey,
+            targetValue = targetValue,
+            callbacks = callbacks,
+            formatter = formatter,
             color = ThemeTokens.TextPrimary,
             fontSize = 21.sp,
             fontWeight = FontWeight.Bold,
-            style = TextStyle(fontFeatureSettings = "tnum"),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -484,6 +460,7 @@ private fun StatSummaryTile(
 private fun LibraryFormatsCard(
     formatBreakdown: Map<String, Int>,
     totalTracks: Int,
+    callbacks: PlayerCallbacks,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -516,12 +493,14 @@ private fun LibraryFormatsCard(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
-            Text(
-                text = "$totalTracks total",
+            RollingOdometerText(
+                statKey = "formats_total",
+                targetValue = totalTracks,
+                callbacks = callbacks,
+                formatter = { "$it total" },
                 color = ThemeTokens.TextSecondary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                style = TextStyle(fontFeatureSettings = "tnum"),
             )
         }
 
@@ -556,12 +535,14 @@ private fun LibraryFormatsCard(
                         color = ThemeTokens.TextSecondary.copy(alpha = 0.6f),
                         fontSize = 11.sp,
                     )
-                    Text(
-                        text = count.toString(),
+                    RollingOdometerText(
+                        statKey = "format_${format.lowercase()}",
+                        targetValue = count,
+                        callbacks = callbacks,
+                        formatter = { it.toString() },
                         color = ThemeTokens.CrimsonText,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
                     )
                 }
             }
@@ -572,6 +553,7 @@ private fun LibraryFormatsCard(
 @Composable
 private fun FavoriteSongCard(
     summary: TrackPlaySummary,
+    callbacks: PlayerCallbacks,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -626,19 +608,46 @@ private fun FavoriteSongCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val statMeta = if (summary.playCount > 0) {
-                val unit = if (summary.playCount == 1) "play" else "plays"
-                "${track.artist} • ${summary.playCount} $unit"
+            if (summary.playCount > 0) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = track.artist,
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        text = " • ",
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                    )
+                    RollingOdometerText(
+                        statKey = "fav_song_plays_${track.id}",
+                        targetValue = summary.playCount,
+                        callbacks = callbacks,
+                        formatter = { count ->
+                            val unit = if (count == 1) "play" else "plays"
+                            "$count $unit"
+                        },
+                        color = ThemeTokens.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal,
+                    )
+                }
             } else {
-                "${track.artist} • Liked Track"
+                Text(
+                    text = "${track.artist} • Liked Track",
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-            Text(
-                text = statMeta,
-                color = ThemeTokens.TextSecondary,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
 
         Spacer(modifier = Modifier.width(10.dp))
@@ -663,6 +672,7 @@ private fun FavoriteSongCard(
 @Composable
 private fun FavoriteArtistCard(
     summary: FavoriteArtistSummary,
+    callbacks: PlayerCallbacks,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -731,13 +741,35 @@ private fun FavoriteArtistCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "${summary.totalPlays} plays • ${formatListeningDuration(summary.totalListeningDurationMs)} • ${summary.trackCount} tracks",
-                color = ThemeTokens.TextSecondary,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RollingOdometerText(
+                    statKey = "fav_artist_plays",
+                    targetValue = summary.totalPlays,
+                    callbacks = callbacks,
+                    formatter = { "$it plays" },
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Normal,
+                )
+                Text(
+                    text = " • ${formatListeningDuration(summary.totalListeningDurationMs)} • ",
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
+                RollingOdometerText(
+                    statKey = "fav_artist_tracks",
+                    targetValue = summary.trackCount,
+                    callbacks = callbacks,
+                    formatter = { "$it tracks" },
+                    color = ThemeTokens.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Normal,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
         }
     }
 }
@@ -745,7 +777,7 @@ private fun FavoriteArtistCard(
 @Composable
 private fun HomeTrackStatRow(
     summary: TrackPlaySummary,
-    trailingStat: String,
+    trailingContent: @Composable () -> Unit,
     isActive: Boolean,
     isPlaying: Boolean,
     showDivider: Boolean,
@@ -831,13 +863,7 @@ private fun HomeTrackStatRow(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            Text(
-                text = trailingStat,
-                color = if (isActive) ThemeTokens.CrimsonText else ThemeTokens.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-            )
+            trailingContent()
         }
 
         if (showDivider) {
@@ -846,6 +872,126 @@ private fun HomeTrackStatRow(
                 thickness = ThemeTokens.DividerThickness,
                 color = ThemeTokens.HairlineDivider,
             )
+        }
+    }
+}
+
+@Composable
+private fun RollingOdometerText(
+    statKey: String,
+    targetValue: Int,
+    callbacks: PlayerCallbacks,
+    formatter: (Int) -> String,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight,
+    modifier: Modifier = Modifier,
+    maxLines: Int = 1,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+    textStyle: TextStyle = TextStyle(fontFeatureSettings = "tnum"),
+) {
+    var settledValue by remember(statKey) {
+        mutableIntStateOf(callbacks.getLastSeenHomeStat(statKey) ?: targetValue)
+    }
+    var animFromValue by remember(statKey) {
+        mutableIntStateOf(settledValue)
+    }
+    val rollProgress = remember(statKey) {
+        Animatable(if (settledValue != targetValue) 0f else 1f)
+    }
+
+    LaunchedEffect(statKey, targetValue) {
+        callbacks.markHomeStatSeen(statKey, targetValue)
+        if (settledValue != targetValue) {
+            animFromValue = settledValue
+            rollProgress.snapTo(0f)
+            rollProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
+            )
+            settledValue = targetValue
+        }
+    }
+
+    val fromText = formatter(animFromValue)
+    val toText = formatter(targetValue)
+    val isRolling = (settledValue != targetValue || rollProgress.isRunning) && fromText != toText
+
+    if (!isRolling) {
+        Text(
+            text = toText,
+            color = color,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            style = textStyle,
+            maxLines = maxLines,
+            overflow = overflow,
+            modifier = modifier,
+        )
+        return
+    }
+
+    val maxLen = maxOf(fromText.length, toText.length)
+    val paddedFrom = fromText.padStart(maxLen, ' ')
+    val paddedTo = toText.padStart(maxLen, ' ')
+    val t = rollProgress.value.coerceIn(0f, 1f)
+    val dir = if (targetValue >= animFromValue) 1f else -1f
+    val density = LocalDensity.current
+    val slotHeightPx = with(density) { (fontSize.value * 1.35f).dp.toPx() }
+
+    Row(
+        modifier = modifier.clipToBounds(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (i in 0 until maxLen) {
+            val chFrom = paddedFrom[i]
+            val chTo = paddedTo[i]
+            if (chFrom == chTo) {
+                if (chTo != ' ') {
+                    Text(
+                        text = chTo.toString(),
+                        color = color,
+                        fontSize = fontSize,
+                        fontWeight = fontWeight,
+                        style = textStyle,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier.clipToBounds(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (chFrom != ' ') {
+                        Text(
+                            text = chFrom.toString(),
+                            color = color,
+                            fontSize = fontSize,
+                            fontWeight = fontWeight,
+                            style = textStyle,
+                            maxLines = 1,
+                            modifier = Modifier.graphicsLayer {
+                                translationY = -dir * t * slotHeightPx
+                                alpha = (1f - t * 1.15f).coerceIn(0f, 1f)
+                            },
+                        )
+                    }
+                    if (chTo != ' ') {
+                        Text(
+                            text = chTo.toString(),
+                            color = color,
+                            fontSize = fontSize,
+                            fontWeight = fontWeight,
+                            style = textStyle,
+                            maxLines = 1,
+                            modifier = Modifier.graphicsLayer {
+                                translationY = dir * (1f - t) * slotHeightPx
+                                alpha = (t * 1.25f).coerceIn(0f, 1f)
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 }

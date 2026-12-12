@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.provider.MediaStore
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -114,7 +113,6 @@ import com.example.ui.components.PlaylistCoverCollage
 import com.example.ui.components.TrackRow
 import com.example.ui.components.tactilePress
 import com.example.ui.state.AlbumGroup
-import com.example.ui.state.AppTab
 import com.example.ui.state.ArtistGroup
 import com.example.ui.state.LibrarySubTab
 import com.example.ui.state.PlayerCallbacks
@@ -546,14 +544,6 @@ private fun ArtistsSubTabContent(
     highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
-    BackHandler(
-        enabled = state.selectedTab == AppTab.LIBRARY &&
-            state.selectedLibrarySubTab == LibrarySubTab.ARTISTS &&
-            state.selectedArtistName != null,
-    ) {
-        callbacks.onOpenArtist(null)
-    }
-
     AnimatedContent(
         targetState = state.selectedArtistName,
         transitionSpec = { sharedAxisTransition(forward = targetState != null) },
@@ -623,14 +613,6 @@ private fun AlbumsSubTabContent(
     highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
-    BackHandler(
-        enabled = state.selectedTab == AppTab.LIBRARY &&
-            state.selectedLibrarySubTab == LibrarySubTab.ALBUMS &&
-            state.selectedAlbumName != null,
-    ) {
-        callbacks.onOpenAlbum(null)
-    }
-
     AnimatedContent(
         targetState = state.selectedAlbumName,
         transitionSpec = { sharedAxisTransition(forward = targetState != null) },
@@ -691,14 +673,6 @@ private fun FoldersSubTabContent(
     highlightedTrackId: Long?,
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
-    BackHandler(
-        enabled = state.selectedTab == AppTab.LIBRARY &&
-            state.selectedLibrarySubTab == LibrarySubTab.FOLDERS &&
-            state.selectedFolderPath != null,
-    ) {
-        callbacks.onOpenFolder(null)
-    }
-
     AnimatedContent(
         targetState = state.selectedFolderPath,
         transitionSpec = { sharedAxisTransition(forward = targetState != null) },
@@ -755,18 +729,6 @@ private fun PlaylistsSubTabContent(
     onOpenPlaylistSheet: (AudioTrack) -> Unit,
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
-
-    BackHandler(
-        enabled = state.selectedTab == AppTab.LIBRARY &&
-            state.selectedLibrarySubTab == LibrarySubTab.PLAYLISTS &&
-            (state.isLikedSongsDetailOpen || state.selectedPlaylistId != null),
-    ) {
-        if (state.isLikedSongsDetailOpen) {
-            callbacks.onOpenLikedSongs(false)
-        } else {
-            callbacks.onOpenPlaylist(null)
-        }
-    }
 
     val detailKey = when {
         state.isLikedSongsDetailOpen -> "liked_songs"

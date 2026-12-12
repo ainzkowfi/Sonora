@@ -105,6 +105,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var pendingSeekPositionMs: Long? = null
     private var lastExplicitSeekTargetMs: Long = 0L
     private var lastExplicitSeekElapsedMs: Long = 0L
+    private val lastSeenHomeStatCounters = HashMap<String, Int>()
 
     @Volatile
     private var anchorPositionMs: Long = 0L
@@ -518,8 +519,145 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    override fun getLastSeenHomeStat(key: String): Int? = lastSeenHomeStatCounters[key]
+
+    override fun markHomeStatSeen(key: String, value: Int) {
+        lastSeenHomeStatCounters[key] = value
+    }
+
+    private fun pushNavDestination(
+        history: List<NavDestination>,
+        destination: NavDestination,
+    ): List<NavDestination> {
+        if (history.lastOrNull() == destination) return history
+        val updated = history + destination
+        return if (updated.size > 50) updated.drop(updated.size - 50) else updated
+    }
+
+    private inline fun popNavDestinationIf(
+        history: List<NavDestination>,
+        predicate: (NavDestination) -> Boolean,
+    ): List<NavDestination> {
+        if (history.size <= 1) return history
+        val last = history.last()
+        return if (predicate(last)) history.dropLast(1) else history
+    }
+
     override fun onSelectTab(tab: AppTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update { state ->
+            val alreadyCleanOnTab = state.selectedTab == tab && when (tab) {
+                AppTab.LIBRARY -> state.selectedArtistName == null &&
+                    state.selectedAlbumName == null &&
+                    state.selectedFolderPath == null &&
+                    state.selectedPlaylistId == null &&
+                    !state.isLikedSongsDetailOpen
+                AppTab.SETTINGS -> state.settingsDestination == SettingsDestination.HUB
+                else -> true
+            }
+            if (alreadyCleanOnTab && state.navigationHistory.lastOrNull() == NavDestination.Tab(tab)) {
+                return@update state
+            }
+            val cleared = when (tab) {
+                AppTab.LIBRARY -> state.copy(
+                    selectedTab = tab,
+                    isLikedSongsDetailOpen = false,
+                    selectedArtistName = null,
+                    selectedArtistTracks = emptyList(),
+                    selectedAlbumName = null,
+                    selectedAlbumTracks = emptyList(),
+                    selectedFolderPath = null,
+                    selectedFolderName = "",
+                    selectedFolderTracks = emptyList(),
+                    selectedPlaylistId = null,
+                    selectedPlaylist = null,
+                )
+                AppTab.SETTINGS -> state.copy(
+                    selectedTab = tab,
+                    settingsDestination = SettingsDestination.HUB,
+                )
+                else -> state.copy(selectedTab = tab)
+            }
+            cleared.copy(
+                navigationHistory = pushNavDestination(state.navigationHistory, NavDestination.Tab(tab)),
+            )
+        }
+    }
+
+    override fun onSelectSettingsDestination(destination: SettingsDestination) {
+        _uiState.update { state ->
+            val updatedHistory = if (destination == SettingsDestination.HUB) {
+                popNavDestinationIf(state.navigationHistory) { it is NavDestination.SettingsSubPage }
+            } else {
+                pushNavDestination(state.navigationHistory, NavDestination.SettingsSubPage(destination))
+            }
+            state.copy(
+                settingsDestination = destination,
+                navigationHistory = updatedHistory,
+            )
+        }
+    }
+
+    override fun onNavigateBack() {
+        _uiState.update { state ->
+            if (state.navigationHistory.size <= 1) return@update state
+            val nextHistory = state.navigationHistory.dropLast(1)
+            val target = nextHistory.last()
+            val clearedBase = state.copy(
+                navigationHistory = nextHistory,
+                isLikedSongsDetailOpen = false,
+                selectedArtistName = null,
+                selectedArtistTracks = emptyList(),
+                selectedAlbumName = null,
+                selectedAlbumTracks = emptyList(),
+                selectedFolderPath = null,
+                selectedFolderName = "",
+                selectedFolderTracks = emptyList(),
+                selectedPlaylistId = null,
+                selectedPlaylist = null,
+                settingsDestination = SettingsDestination.HUB,
+            )
+            when (target) {
+                is NavDestination.Tab -> clearedBase.copy(selectedTab = target.tab)
+                is NavDestination.LibraryArtist -> recomputeFilteredCollections(
+                    clearedBase.copy(
+                        selectedTab = AppTab.LIBRARY,
+                        selectedLibrarySubTab = LibrarySubTab.ARTISTS,
+                        selectedArtistName = target.artistName,
+                    )
+                )
+                is NavDestination.LibraryAlbum -> recomputeFilteredCollections(
+                    clearedBase.copy(
+                        selectedTab = AppTab.LIBRARY,
+                        selectedLibrarySubTab = LibrarySubTab.ALBUMS,
+                        selectedAlbumName = target.albumName,
+                    )
+                )
+                is NavDestination.LibraryFolder -> recomputeFilteredCollections(
+                    clearedBase.copy(
+                        selectedTab = AppTab.LIBRARY,
+                        selectedLibrarySubTab = LibrarySubTab.FOLDERS,
+                        selectedFolderPath = target.folderPath,
+                        selectedFolderName = target.folderName,
+                    )
+                )
+                is NavDestination.LibraryPlaylist -> recomputeFilteredCollections(
+                    clearedBase.copy(
+                        selectedTab = AppTab.LIBRARY,
+                        selectedLibrarySubTab = LibrarySubTab.PLAYLISTS,
+                        selectedPlaylistId = target.playlistId,
+                    )
+                )
+                NavDestination.LibraryLikedSongs -> clearedBase.copy(
+                    selectedTab = AppTab.LIBRARY,
+                    selectedLibrarySubTab = LibrarySubTab.PLAYLISTS,
+                    isLikedSongsDetailOpen = true,
+                )
+                is NavDestination.SettingsSubPage -> clearedBase.copy(
+                    selectedTab = AppTab.SETTINGS,
+                    settingsDestination = target.destination,
+                )
+            }
+        }
     }
 
     override fun onSelectLibrarySubTab(subTab: LibrarySubTab) {
@@ -652,10 +790,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     override fun onOpenLikedSongs(open: Boolean) {
         _uiState.update { state ->
+            val updatedHistory = if (open) {
+                pushNavDestination(state.navigationHistory, NavDestination.LibraryLikedSongs)
+            } else {
+                popNavDestinationIf(state.navigationHistory) { it is NavDestination.LibraryLikedSongs }
+            }
             state.copy(
                 isLikedSongsDetailOpen = open,
                 selectedPlaylistId = if (open) null else state.selectedPlaylistId,
                 selectedPlaylist = if (open) null else state.selectedPlaylist,
+                navigationHistory = updatedHistory,
             )
         }
     }
@@ -667,9 +811,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             } else {
                 emptyList()
             }
+            val updatedHistory = if (artistName != null) {
+                pushNavDestination(state.navigationHistory, NavDestination.LibraryArtist(artistName))
+            } else {
+                popNavDestinationIf(state.navigationHistory) { it is NavDestination.LibraryArtist }
+            }
             state.copy(
                 selectedArtistName = artistName,
                 selectedArtistTracks = artistTracks,
+                navigationHistory = updatedHistory,
             )
         }
     }
@@ -681,9 +831,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             } else {
                 emptyList()
             }
+            val updatedHistory = if (albumName != null) {
+                pushNavDestination(state.navigationHistory, NavDestination.LibraryAlbum(albumName))
+            } else {
+                popNavDestinationIf(state.navigationHistory) { it is NavDestination.LibraryAlbum }
+            }
             state.copy(
                 selectedAlbumName = albumName,
                 selectedAlbumTracks = albumTracks,
+                navigationHistory = updatedHistory,
             )
         }
     }
@@ -696,10 +852,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             } else {
                 emptyList()
             }
+            val updatedHistory = if (normalized != null) {
+                pushNavDestination(state.navigationHistory, NavDestination.LibraryFolder(normalized, folderName))
+            } else {
+                popNavDestinationIf(state.navigationHistory) { it is NavDestination.LibraryFolder }
+            }
             state.copy(
                 selectedFolderPath = normalized,
                 selectedFolderName = folderName,
                 selectedFolderTracks = folderTracks,
+                navigationHistory = updatedHistory,
             )
         }
     }
@@ -707,10 +869,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     override fun onOpenPlaylist(playlistId: Long?) {
         _uiState.update { state ->
             val playlist = playlistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+            val updatedHistory = if (playlistId != null) {
+                pushNavDestination(state.navigationHistory, NavDestination.LibraryPlaylist(playlistId))
+            } else {
+                popNavDestinationIf(state.navigationHistory) { it is NavDestination.LibraryPlaylist }
+            }
             state.copy(
                 isLikedSongsDetailOpen = if (playlistId != null) false else state.isLikedSongsDetailOpen,
                 selectedPlaylistId = playlistId,
                 selectedPlaylist = playlist,
+                navigationHistory = updatedHistory,
             )
         }
     }

@@ -22,6 +22,27 @@ enum class AppTab(val index: Int) {
     }
 }
 
+enum class SettingsDestination(
+    val title: String,
+    val subtitle: String,
+) {
+    HUB("Settings", "Audio transitions, library & system preferences"),
+    AUDIO_PLAYBACK("Audio & Playback", "Gapless, crossfade, visualizer & ReplayGain"),
+    LIBRARY_FOLDERS("Library & Folders", "Excluded folders, auto-ignore & local storage"),
+    SYSTEM_POWER("System & Power", "Background survival & lossless engine"),
+    APP_UPDATES("App Updates & About", "Version info & in-app release installer"),
+}
+
+sealed interface NavDestination {
+    data class Tab(val tab: AppTab) : NavDestination
+    data class LibraryArtist(val artistName: String) : NavDestination
+    data class LibraryAlbum(val albumName: String) : NavDestination
+    data class LibraryFolder(val folderPath: String, val folderName: String) : NavDestination
+    data class LibraryPlaylist(val playlistId: Long) : NavDestination
+    data object LibraryLikedSongs : NavDestination
+    data class SettingsSubPage(val destination: SettingsDestination) : NavDestination
+}
+
 enum class LibrarySubTab(val index: Int, val label: String) {
     SONGS(0, "Songs"),
     ARTISTS(1, "Artists"),
@@ -146,6 +167,8 @@ data class PlayerUiState(
     val isScanning: Boolean = false,
     val selectedTab: AppTab = AppTab.HOME,
     val selectedLibrarySubTab: LibrarySubTab = LibrarySubTab.SONGS,
+    val settingsDestination: SettingsDestination = SettingsDestination.HUB,
+    val navigationHistory: List<NavDestination> = listOf(NavDestination.Tab(AppTab.HOME)),
     val sortOption: SortOption = SortOption.TITLE,
     val tracks: List<AudioTrack> = emptyList(),
     val filteredTracks: List<AudioTrack> = emptyList(),
@@ -282,4 +305,8 @@ interface PlayerCallbacks {
     fun markBackgroundUsagePrompted()
     fun setCoverVisualizerEnabled(enabled: Boolean)
     fun setVisualizerStyle(style: VisualizerStyle)
+    fun onSelectSettingsDestination(destination: SettingsDestination)
+    fun onNavigateBack()
+    fun getLastSeenHomeStat(key: String): Int?
+    fun markHomeStatSeen(key: String, value: Int)
 }

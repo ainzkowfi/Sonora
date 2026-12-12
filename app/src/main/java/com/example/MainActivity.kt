@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -81,6 +82,8 @@ import com.example.data.ReleaseInfo
 import com.example.data.UpdateCheckResult
 import com.example.ui.components.LiquidGlassNavBar
 import com.example.ui.components.MorphingPlayerSheet
+import com.example.ui.components.PlayerSheetBackController
+import com.example.ui.components.rememberPlayerSheetBackController
 import com.example.ui.screens.EqualizerScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
@@ -142,6 +145,46 @@ private fun SonoraAppRoot(
     var downloadError by remember { mutableStateOf<String?>(null) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
+    val playerBackController = rememberPlayerSheetBackController()
+
+    val showBackgroundPrompt = state.hasAudioPermission &&
+        state.hasLoadedSettings &&
+        !state.hasPromptedBackgroundUsage &&
+        !state.isIgnoringBatteryOptimizations
+
+    fun dismissLaunchUpdateDialog() {
+        downloadJob?.cancel()
+        downloadJob = null
+        isDownloadingUpdate = false
+        downloadProgress = 0f
+        downloadError = null
+        launchUpdateRelease = null
+    }
+
+    val hasActivePlayerOverlay = state.currentTrack != null && playerBackController.hasActiveOverlay
+    val canNavigateBackInHistory = state.hasAudioPermission && state.navigationHistory.size > 1
+
+    BackHandler(
+        enabled = launchUpdateRelease != null ||
+            showBackgroundPrompt ||
+            hasActivePlayerOverlay ||
+            canNavigateBackInHistory,
+    ) {
+        when {
+            launchUpdateRelease != null -> {
+                if (!isDownloadingUpdate) {
+                    dismissLaunchUpdateDialog()
+                }
+            }
+            showBackgroundPrompt -> {
+                viewModel.markBackgroundUsagePrompted()
+            }
+            hasActivePlayerOverlay && playerBackController.onBackPressed() -> Unit
+            canNavigateBackInHistory -> {
+                viewModel.onNavigateBack()
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (!hasCheckedUpdateOnLaunch) {
@@ -221,6 +264,7 @@ private fun SonoraAppRoot(
             state = state,
             callbacks = viewModel,
             positionProvider = viewModel::currentPlaybackPositionMs,
+            playerBackController = playerBackController,
         )
     }
 
@@ -260,12 +304,7 @@ private fun SonoraAppRoot(
                 }
             },
             onDismiss = {
-                downloadJob?.cancel()
-                downloadJob = null
-                isDownloadingUpdate = false
-                downloadProgress = 0f
-                downloadError = null
-                launchUpdateRelease = null
+                dismissLaunchUpdateDialog()
             },
         )
     }
@@ -450,6 +489,7 @@ private fun SonoraMainShell(
     state: PlayerUiState,
     callbacks: PlayerCallbacks,
     positionProvider: () -> Long,
+    playerBackController: PlayerSheetBackController,
 ) {
     val density = LocalDensity.current
     val glassLayer = rememberPrismalGlassLayer()
@@ -544,6 +584,7 @@ private fun SonoraMainShell(
                 positionProvider = positionProvider,
                 backdrop = glassLayer,
                 onExpandProgressChanged = { p -> expandProgressState.floatValue = p },
+                backController = playerBackController,
             )
         }
 

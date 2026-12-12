@@ -11,12 +11,14 @@ import android.net.Uri
 import android.os.Looper
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.annotation.OptIn
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -67,6 +69,8 @@ import com.example.playback.SleepTimerOption
 import com.example.playback.SyncingVisualizerAudioSink
 import com.example.playback.VisualizerAudioTap
 import com.example.ui.components.MorphingPlayerSheet
+import com.example.ui.components.QueueAndModesSheet
+import com.example.ui.components.rememberPlayerSheetBackController
 import com.example.ui.components.sampleMirroredCenterSpectrum
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
@@ -82,10 +86,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import com.example.ui.state.AppTab
 import com.example.ui.state.LibrarySubTab
+import com.example.ui.state.NavDestination
 import com.example.ui.state.PlayerCallbacks
 import com.example.ui.state.PlayerUiState
 import com.example.ui.state.PlayerViewModel
 import com.example.ui.state.RepeatModeState
+import com.example.ui.state.SettingsDestination
 import com.example.ui.state.SortOption
 import com.example.ui.state.VisualizerStyle
 import org.junit.Assert.assertEquals
@@ -247,6 +253,10 @@ class SonoraPlaybackRegressionTest {
             override fun markBackgroundUsagePrompted() {}
             override fun setCoverVisualizerEnabled(enabled: Boolean) {}
             override fun setVisualizerStyle(style: VisualizerStyle) {}
+            override fun onSelectSettingsDestination(destination: SettingsDestination) {}
+            override fun onNavigateBack() {}
+            override fun getLastSeenHomeStat(key: String): Int? = null
+            override fun markHomeStatSeen(key: String, value: Int) {}
         }
 
         var simulatedPos = 10_000L
@@ -1568,6 +1578,10 @@ class SonoraPlaybackRegressionTest {
             override fun markBackgroundUsagePrompted() {}
             override fun setCoverVisualizerEnabled(enabled: Boolean) {}
             override fun setVisualizerStyle(style: VisualizerStyle) {}
+            override fun onSelectSettingsDestination(destination: SettingsDestination) {}
+            override fun onNavigateBack() {}
+            override fun getLastSeenHomeStat(key: String): Int? = null
+            override fun markHomeStatSeen(key: String, value: Int) {}
         }
 
         composeTestRule.mainClock.autoAdvance = false
@@ -1698,6 +1712,10 @@ class SonoraPlaybackRegressionTest {
 
     private fun stubCallbacks(
         onOpenArtist: (String?) -> Unit = {},
+        onPlayQueueIndex: (Int) -> Unit = {},
+        onAddFavorite: (Long) -> Unit = {},
+        onToggleFavorite: (Long) -> Unit = {},
+        statCounters: MutableMap<String, Int>? = null,
     ): PlayerCallbacks = object : PlayerCallbacks {
         override fun onAudioPermissionResult(granted: Boolean) {}
         override fun onSelectTab(tab: AppTab) {}
@@ -1706,8 +1724,8 @@ class SonoraPlaybackRegressionTest {
         override fun onRefreshLibrary() {}
         override fun onSearchQueryChange(query: String) {}
         override fun onToggleFavoritesFilter() {}
-        override fun onToggleFavorite(trackId: Long) {}
-        override fun onAddFavorite(trackId: Long) {}
+        override fun onToggleFavorite(trackId: Long) = onToggleFavorite(trackId)
+        override fun onAddFavorite(trackId: Long) = onAddFavorite(trackId)
         override fun onOpenLikedSongs(open: Boolean) {}
         override fun onOpenArtist(artistName: String?) = onOpenArtist(artistName)
         override fun onOpenAlbum(albumName: String?) {}
@@ -1723,7 +1741,7 @@ class SonoraPlaybackRegressionTest {
         override fun includeFolder(folderPath: String) {}
         override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {}
         override fun onPlayShuffled(sourceList: List<AudioTrack>) {}
-        override fun onPlayQueueIndex(index: Int) {}
+        override fun onPlayQueueIndex(index: Int) = onPlayQueueIndex(index)
         override fun moveQueueItem(fromIndex: Int, toIndex: Int) {}
         override fun playNext(track: AudioTrack) {}
         override fun addToQueue(track: AudioTrack) {}
@@ -1768,6 +1786,12 @@ class SonoraPlaybackRegressionTest {
         override fun markBackgroundUsagePrompted() {}
         override fun setCoverVisualizerEnabled(enabled: Boolean) {}
         override fun setVisualizerStyle(style: VisualizerStyle) {}
+        override fun onSelectSettingsDestination(destination: SettingsDestination) {}
+        override fun onNavigateBack() {}
+        override fun getLastSeenHomeStat(key: String): Int? = statCounters?.get(key)
+        override fun markHomeStatSeen(key: String, value: Int) {
+            statCounters?.put(key, value)
+        }
     }
 
     private fun testAudioTrack(
@@ -1898,7 +1922,11 @@ class SonoraPlaybackRegressionTest {
 
         composeTestRule.mainClock.autoAdvance = false
         composeTestRule.setContent {
+            val backController = rememberPlayerSheetBackController()
             CompositionLocalProvider(LocalOnBackPressedDispatcherOwner provides backOwner) {
+                BackHandler(enabled = backController.hasActiveOverlay) {
+                    backController.onBackPressed()
+                }
                 LibraryScreen(
                     state = PlayerUiState(
                         hasAudioPermission = true,
@@ -1920,6 +1948,7 @@ class SonoraPlaybackRegressionTest {
                     ),
                     callbacks = stubCallbacks(),
                     positionProvider = { 0L },
+                    backController = backController,
                 )
             }
         }
@@ -1960,5 +1989,170 @@ class SonoraPlaybackRegressionTest {
         dispatcher.onBackPressed()
         stepFrames(45)
         assertFalse(dispatcher.hasEnabledCallbacks())
+    }
+
+    @Test
+    fun `centralized navigation history pushes deduplicated screens and pops cleanly on back`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val vm = PlayerViewModel(app)
+        try {
+            assertEquals(listOf(NavDestination.Tab(AppTab.HOME)), vm.uiState.value.navigationHistory)
+
+            vm.onSelectTab(AppTab.HOME) // Duplicate no-op
+            assertEquals(1, vm.uiState.value.navigationHistory.size)
+
+            vm.onSelectTab(AppTab.LIBRARY)
+            vm.onSelectLibrarySubTab(LibrarySubTab.ARTISTS)
+            vm.onOpenArtist("Miles Davis")
+            assertEquals(
+                listOf(
+                    NavDestination.Tab(AppTab.HOME),
+                    NavDestination.Tab(AppTab.LIBRARY),
+                    NavDestination.LibraryArtist("Miles Davis"),
+                ),
+                vm.uiState.value.navigationHistory,
+            )
+
+            vm.onSelectTab(AppTab.SETTINGS)
+            vm.onSelectSettingsDestination(SettingsDestination.AUDIO_PLAYBACK)
+            assertEquals(SettingsDestination.AUDIO_PLAYBACK, vm.uiState.value.settingsDestination)
+
+            vm.onNavigateBack()
+            assertEquals(AppTab.SETTINGS, vm.uiState.value.selectedTab)
+            assertEquals(SettingsDestination.HUB, vm.uiState.value.settingsDestination)
+
+            vm.onNavigateBack()
+            assertEquals(AppTab.LIBRARY, vm.uiState.value.selectedTab)
+            assertEquals("Miles Davis", vm.uiState.value.selectedArtistName)
+
+            vm.onNavigateBack()
+            assertEquals(AppTab.LIBRARY, vm.uiState.value.selectedTab)
+            assertNull(vm.uiState.value.selectedArtistName)
+
+            vm.onNavigateBack()
+            assertEquals(AppTab.HOME, vm.uiState.value.selectedTab)
+            assertEquals(1, vm.uiState.value.navigationHistory.size)
+
+            // Back at root is a no-op (BackHandler disabled at root)
+            vm.onNavigateBack()
+            assertEquals(AppTab.HOME, vm.uiState.value.selectedTab)
+        } finally {
+            ViewModelStore().apply {
+                val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                    .apply { isAccessible = true }
+                putMethod.invoke(this, "reg_vm_nav_history", vm)
+                clear()
+            }
+        }
+    }
+
+    @Test
+    fun `queue sheet removes filter chips and track tap keeps Peek open`() {
+        val tracks = (1..6).map { i -> testAudioTrack(id = i.toLong(), title = "Queue Song $i") }
+        var playedIndex = -1
+        var dismissed = false
+
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            QueueAndModesSheet(
+                state = PlayerUiState(
+                    hasAudioPermission = true,
+                    currentTrack = tracks.first(),
+                    queue = tracks,
+                    currentQueueIndex = 0,
+                ),
+                callbacks = stubCallbacks(onPlayQueueIndex = { playedIndex = it }),
+                onDismiss = { dismissed = true },
+            )
+        }
+
+        assertTrue(composeTestRule.onAllNodesWithTag("queue_filter_all").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("queue_filter_up_next").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("queue_filter_liked").fetchSemanticsNodes().isEmpty())
+
+        composeTestRule.onNodeWithText("Queue Song 3").performClick()
+        composeTestRule.mainClock.advanceTimeByFrame()
+        assertEquals(2, playedIndex)
+        assertFalse(dismissed)
+    }
+
+    @Test
+    fun `double tapping cover art does not trigger favorite and Home screen removes time range chips`() {
+        val track = testAudioTrack(id = 99L, title = "No Double Tap Favorite")
+        var addFavoriteCount = 0
+        var toggleFavoriteCount = 0
+        val statCounters = mutableMapOf<String, Int>()
+
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            MorphingPlayerSheet(
+                state = PlayerUiState(
+                    hasAudioPermission = true,
+                    currentTrack = track,
+                    queue = listOf(track),
+                    currentQueueIndex = 0,
+                    isPlaying = true,
+                    durationMs = 180_000L,
+                ),
+                callbacks = stubCallbacks(
+                    onAddFavorite = { addFavoriteCount++ },
+                    onToggleFavorite = { toggleFavoriteCount++ },
+                    statCounters = statCounters,
+                ),
+                positionProvider = { 10_000L },
+            )
+        }
+
+        repeat(4) { composeTestRule.mainClock.advanceTimeByFrame() }
+        composeTestRule.onNodeWithTag("mini_player_bar").performClick()
+        repeat(45) { composeTestRule.mainClock.advanceTimeByFrame() }
+
+        composeTestRule.onNodeWithTag("player_hero_cover_art").performTouchInput { doubleClick() }
+        repeat(20) { composeTestRule.mainClock.advanceTimeByFrame() }
+        assertEquals(0, addFavoriteCount)
+        assertEquals(0, toggleFavoriteCount)
+    }
+
+    @Test
+    fun `home screen removes time filter chips and records last seen stat counters`() {
+        val statCounters = mutableMapOf<String, Int>()
+        composeTestRule.setContent {
+            HomeScreen(
+                state = PlayerUiState(
+                    hasAudioPermission = true,
+                    homeStats = HomeStats(
+                        totalTracks = 24,
+                        likedSongsCount = 5,
+                        totalListeningDurationMs = 18L * 60_000L,
+                    ),
+                ),
+                callbacks = stubCallbacks(statCounters = statCounters),
+                bottomDockClearance = 0.dp,
+            )
+        }
+
+        assertTrue(composeTestRule.onAllNodesWithTag("home_range_all").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("home_range_days_30").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeTestRule.onAllNodesWithTag("home_range_days_7").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithText("24").assertIsDisplayed()
+        composeTestRule.onNodeWithText("18m").assertIsDisplayed()
+        composeTestRule.onNodeWithText("5").assertIsDisplayed()
+        assertEquals(24, statCounters["total_songs"])
+        assertEquals(18, statCounters["listening_minutes"])
+        assertEquals(5, statCounters["liked_songs"])
     }
 }
