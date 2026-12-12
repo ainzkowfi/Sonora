@@ -92,6 +92,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var activeTrackMetadataJob: Job? = null
     private var libraryScanJob: Job? = null
     private var positionTickerJob: Job? = null
+    private var pendingLibraryRefresh: Boolean = false
+    private var pendingLibraryRefreshSpinner: Boolean = false
+    private var pendingRescanAfterActive: Boolean = false
     private var attemptedColdRestore: Boolean = false
     private var userInteractedBeforeColdRestore: Boolean = false
     private val pendingSkipDirections = ArrayDeque<Int>()
@@ -324,9 +327,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 val newExcludedSet = bundle.excluded.map {
                     MediaStoreScanner.normalizeFolderPath(it.folderPath)
                 }.toSet()
+                val wasSettingsLoaded = hasReceivedInitialSettings
                 val excludedChanged = newExcludedSet != excludedFolderPaths
                 val hiddenChanged = bundle.hiddenTracks != hiddenTrackIdsSet
-                val autoIgnoreChanged = hasReceivedInitialSettings &&
+                val autoIgnoreChanged = wasSettingsLoaded &&
                     bundle.settings.autoIgnoreSystemAudioEnabled != autoIgnoreSystemAudio
                 hasReceivedInitialSettings = true
                 excludedFolderPaths = newExcludedSet
@@ -436,10 +440,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 if (excludedChanged || hiddenChanged) {
                     purgeDisallowedFromPlayer()
                 }
+                val shouldRunDeferredScan = !wasSettingsLoaded &&
+                    (pendingLibraryRefresh || (_uiState.value.hasAudioPermission && allScannedTracks.isEmpty()))
                 if (_uiState.value.hasAudioPermission &&
-                    (autoIgnoreChanged || (excludedChanged && allScannedTracks.isEmpty()))
+                    (shouldRunDeferredScan || autoIgnoreChanged || (excludedChanged && allScannedTracks.isEmpty()))
                 ) {
-                    onRefreshLibrary()
+                    val useSpinner = pendingLibraryRefreshSpinner || allScannedTracks.isEmpty()
+                    pendingLibraryRefresh = false
+                    pendingLibraryRefreshSpinner = false
+                    refreshLibraryInternal(showSpinner = useSpinner)
+                } else if (!wasSettingsLoaded && (allScannedTracks.isNotEmpty() || _uiState.value.tracks.isNotEmpty())) {
+                    maybeRestoreLastPlaybackSnapshot()
                 }
             }
         }
@@ -519,41 +530,83 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     private fun refreshLibraryInternal(showSpinner: Boolean) {
         if (!_uiState.value.hasAudioPermission) return
-        if (libraryScanJob?.isActive == true) return
-        libraryScanJob = viewModelScope.launch {
+        if (!hasReceivedInitialSettings || !_uiState.value.hasLoadedSettings) {
+            pendingLibraryRefresh = true
             if (showSpinner) {
+                pendingLibraryRefreshSpinner = true
                 _uiState.update { it.copy(isScanning = true) }
             }
-            val result = MediaStoreScanner.scanLibrary(
-                context = appContext,
-                excludedFolders = excludedFolderPaths,
-                autoIgnoreSystemAudio = autoIgnoreSystemAudio,
-            )
-            repository.syncKnownTracks(result.allScannedTracks.map { it.id }.toSet())
-            allScannedTracks = result.allScannedTracks
-            allDeviceFoldersCache = result.allDeviceFolders
-            val visibleTracks = result.tracks.filterNot { it.id in hiddenTrackIdsSet }
-            val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
-            _uiState.update { state ->
-                val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, visibleTracks)
-                val homeStats = buildHomeStats(
-                    tracks = visibleTracks,
-                    statsById = statsMap,
-                    favoriteTrackIds = state.favoriteTrackIds,
-                )
-                recomputeFilteredCollections(
-                    state.copy(
-                        isScanning = false,
-                        tracks = visibleTracks,
-                        folders = visibleFolders,
-                        allDeviceFolders = result.allDeviceFolders,
-                        playlists = resolvedPlaylists,
-                        homeStats = homeStats,
-                    )
-                )
+            return
+        }
+        if (libraryScanJob?.isActive == true) {
+            pendingRescanAfterActive = true
+            if (showSpinner) {
+                pendingLibraryRefreshSpinner = true
             }
-            purgeDisallowedFromPlayer()
-            maybeRestoreLastPlaybackSnapshot()
+            return
+        }
+        libraryScanJob = viewModelScope.launch {
+            try {
+                if (showSpinner) {
+                    _uiState.update { it.copy(isScanning = true) }
+                }
+                var result = MediaStoreScanner.scanLibrary(
+                    context = appContext,
+                    excludedFolders = excludedFolderPaths,
+                    autoIgnoreSystemAudio = autoIgnoreSystemAudio,
+                )
+                if ((!result.querySucceeded || (!showSpinner && result.allScannedTracks.isEmpty())) &&
+                    allScannedTracks.isNotEmpty()
+                ) {
+                    delay(650L)
+                    result = MediaStoreScanner.scanLibrary(
+                        context = appContext,
+                        excludedFolders = excludedFolderPaths,
+                        autoIgnoreSystemAudio = autoIgnoreSystemAudio,
+                    )
+                    if (!result.querySucceeded || result.allScannedTracks.isEmpty()) {
+                        _uiState.update { it.copy(isScanning = false) }
+                        return@launch
+                    }
+                }
+                repository.syncKnownTracks(result.allScannedTracks.map { it.id }.toSet())
+                allScannedTracks = result.allScannedTracks
+                allDeviceFoldersCache = result.allDeviceFolders
+                val liveHidden = hiddenTrackIdsSet
+                val liveExcluded = excludedFolderPaths
+                val visibleTracks = result.allScannedTracks.filterNot { track ->
+                    isTrackDisallowed(track, hiddenIds = liveHidden, excludedPaths = liveExcluded)
+                }
+                val visibleFolders = MediaStoreScanner.buildFoldersFromTracks(visibleTracks)
+                _uiState.update { state ->
+                    val resolvedPlaylists = buildPlaylists(rawPlaylists, rawPlaylistRefs, visibleTracks)
+                    val homeStats = buildHomeStats(
+                        tracks = visibleTracks,
+                        statsById = statsMap,
+                        favoriteTrackIds = state.favoriteTrackIds,
+                    )
+                    recomputeFilteredCollections(
+                        state.copy(
+                            isScanning = false,
+                            tracks = visibleTracks,
+                            folders = visibleFolders,
+                            allDeviceFolders = result.allDeviceFolders,
+                            playlists = resolvedPlaylists,
+                            homeStats = homeStats,
+                        )
+                    )
+                }
+                purgeDisallowedFromPlayer()
+                maybeRestoreLastPlaybackSnapshot()
+            } finally {
+                libraryScanJob = null
+                if (pendingRescanAfterActive && isActive) {
+                    val rescanSpinner = pendingLibraryRefreshSpinner
+                    pendingRescanAfterActive = false
+                    pendingLibraryRefreshSpinner = false
+                    refreshLibraryInternal(showSpinner = rescanSpinner)
+                }
+            }
         }
     }
 
@@ -1578,6 +1631,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     private fun maybeRestoreLastPlaybackSnapshot() {
         if (attemptedColdRestore || userInteractedBeforeColdRestore) return
+        if (!hasReceivedInitialSettings || !_uiState.value.hasLoadedSettings) return
         val controller = mediaController ?: return
         val availableTracks = if (allScannedTracks.isEmpty()) {
             _uiState.value.tracks.filterNot { isTrackDisallowed(it) }

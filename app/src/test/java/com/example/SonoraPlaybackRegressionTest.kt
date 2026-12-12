@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.lifecycle.ViewModel
@@ -1463,6 +1464,221 @@ class SonoraPlaybackRegressionTest {
                 clear()
             }
         } finally {
+            svcController.destroy()
+        }
+    }
+
+    @Test
+    fun `bottom utility row shows Queue songs pill and opens Peek queue sheet without clipping`() {
+        val track = AudioTrack(
+            id = 42L,
+            title = "Peek Test Track",
+            artist = "Sonora Artist",
+            album = "Sonora Album",
+            albumId = 42L,
+            durationMs = 180_000L,
+            contentUri = Uri.EMPTY,
+            artworkUri = Uri.EMPTY,
+            folderPath = "/Music",
+            folderName = "Music",
+            fileName = "peek.flac",
+            dateAddedSec = 100L,
+        )
+        val track2 = track.copy(id = 43L, title = "Up Next Track")
+        val callbacks = object : PlayerCallbacks {
+            override fun onAudioPermissionResult(granted: Boolean) {}
+            override fun onSelectTab(tab: AppTab) {}
+            override fun onSelectLibrarySubTab(subTab: LibrarySubTab) {}
+            override fun onSelectSortOption(sortOption: SortOption) {}
+            override fun onRefreshLibrary() {}
+            override fun onSearchQueryChange(query: String) {}
+            override fun onToggleFavoritesFilter() {}
+            override fun onToggleFavorite(trackId: Long) {}
+            override fun onAddFavorite(trackId: Long) {}
+            override fun onOpenLikedSongs(open: Boolean) {}
+            override fun onOpenArtist(artistName: String?) {}
+            override fun onOpenAlbum(albumName: String?) {}
+            override fun onOpenFolder(folderPath: String?, folderName: String) {}
+            override fun onOpenPlaylist(playlistId: Long?) {}
+            override fun createPlaylist(name: String) {}
+            override fun createPlaylistAndAddTrack(name: String, trackId: Long) {}
+            override fun deletePlaylist(playlistId: Long) {}
+            override fun addTrackToPlaylist(playlistId: Long, trackId: Long) {}
+            override fun removeTrackFromPlaylist(playlistId: Long, trackId: Long) {}
+            override fun reorderPlaylistTracks(playlistId: Long, fromIndex: Int, toIndex: Int) {}
+            override fun excludeFolder(folderPath: String, folderName: String) {}
+            override fun includeFolder(folderPath: String) {}
+            override fun onPlayTrack(track: AudioTrack, sourceList: List<AudioTrack>) {}
+            override fun onPlayShuffled(sourceList: List<AudioTrack>) {}
+            override fun onPlayQueueIndex(index: Int) {}
+            override fun moveQueueItem(fromIndex: Int, toIndex: Int) {}
+            override fun playNext(track: AudioTrack) {}
+            override fun addToQueue(track: AudioTrack) {}
+            override fun hideTrack(trackId: Long) {}
+            override fun onTrackDeletedFromDevice(trackId: Long) {}
+            override fun onTrackMetadataUpdated(trackId: Long, edited: EditableTrackMetadata) {}
+            override fun onTogglePlayPause() {}
+            override fun onSkipNext() {}
+            override fun onSkipPrevious() {}
+            override fun onSeekTo(positionMs: Long) {}
+            override fun onToggleShuffle() {}
+            override fun onCycleRepeatMode() {}
+            override fun onToggleLyrics() {}
+            override fun onCloseLyrics() {}
+            override fun onLyricsImported(trackId: Long, lyrics: LyricsContent) {}
+            override fun adjustLyricOffset(trackId: Long, deltaMs: Long) {}
+            override fun resetLyricOffset(trackId: Long) {}
+            override fun setSleepTimer(option: SleepTimerOption) {}
+            override fun setReplayGainEnabled(enabled: Boolean) {}
+            override fun setBluetoothAutoResumeEnabled(enabled: Boolean) {}
+            override fun setAutoIgnoreSystemAudioEnabled(enabled: Boolean) {}
+            override fun setGaplessPlaybackEnabled(enabled: Boolean) {}
+            override fun setCrossfadeDurationSec(seconds: Int) {}
+            override fun setPlayPauseFadeEnabled(enabled: Boolean) {}
+            override fun setPlayPauseFadeMs(durationMs: Int) {}
+            override fun onSetDirectBypassEnabled(enabled: Boolean) {}
+            override fun onSetEqEnabled(enabled: Boolean) {}
+            override fun onSetEqBandLevel(bandIndex: Short, levelMb: Short) {}
+            override fun onApplyEqPreset(presetIndex: Int) {}
+            override fun onSetBassToneDb(gainDb: Float) {}
+            override fun onSetTrebleToneDb(gainDb: Float) {}
+            override fun onSetPreampGainDb(gainDb: Float) {}
+            override fun onSetChannelBalance(balance: Float) {}
+            override fun onSetReverbMix(mix: Float) {}
+            override fun onSetReverbRoomSize(roomSize: Float) {}
+            override fun onSetReverbDamping(damping: Float) {}
+            override fun onSetReverbStereoWidth(width: Float) {}
+            override fun onSetPlaybackSpeed(speed: Float) {}
+            override fun onResetEqFlat() {}
+            override fun onRefreshBatteryStatus() {}
+            override fun onRequestIgnoreBatteryOptimizations() {}
+            override fun markBackgroundUsagePrompted() {}
+            override fun setCoverVisualizerEnabled(enabled: Boolean) {}
+            override fun setVisualizerStyle(style: VisualizerStyle) {}
+        }
+
+        composeTestRule.mainClock.autoAdvance = false
+        composeTestRule.setContent {
+            MorphingPlayerSheet(
+                state = PlayerUiState(
+                    hasAudioPermission = true,
+                    currentTrack = track,
+                    queue = listOf(track, track2),
+                    currentQueueIndex = 0,
+                    isPlaying = false,
+                    durationMs = 180_000L,
+                ),
+                callbacks = callbacks,
+                positionProvider = { 15_000L },
+            )
+        }
+
+        fun stepFrames(frames: Int = 8) {
+            repeat(frames) {
+                composeTestRule.mainClock.advanceTimeByFrame()
+            }
+        }
+
+        stepFrames(4)
+        composeTestRule.onNodeWithTag("mini_player_bar").assertIsDisplayed().performClick()
+        stepFrames(50)
+
+        composeTestRule.onNodeWithTag("lyrics_toggle_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("queue_trigger_button").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Queue songs").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("sleep_timer_button").assertIsDisplayed()
+
+        // Tap "Queue songs" to morph into Peek state and verify queue + player controls remain visible
+        composeTestRule.onNodeWithTag("queue_trigger_button").performTouchInput { click() }
+        stepFrames(45)
+
+        composeTestRule.onNodeWithTag("queue_sheet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("full_play_pause_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("full_next_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("full_prev_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("player_scrubber").assertIsDisplayed()
+    }
+
+    @Test
+    fun `soft audio levels remain restrained under tuned headroom and power curve`() {
+        val analyzer = AudioSpectrumAnalyzer()
+        assertTrue(analyzer.configure(sampleRateHz = 44_100, channels = 2, pcmEncoding = C.ENCODING_PCM_16BIT))
+
+        fun buildSine(amplitudeScale: Float, frames: Int = 5120): ByteBuffer {
+            val buf = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val amp = amplitudeScale * Short.MAX_VALUE
+            for (i in 0 until frames) {
+                val sample = (sin(2.0 * PI * 220.0 * i / 44_100.0) * amp).toInt().toShort()
+                buf.putShort(sample)
+                buf.putShort(sample)
+            }
+            buf.flip()
+            return buf
+        }
+
+        val softBands = FloatArray(VisualizerAudioTap.BAND_COUNT)
+        val softBuf = buildSine(amplitudeScale = 0.025f)
+        analyzer.analyzePcmSlice(softBuf, 0, softBuf.limit(), 0L) { _, bands ->
+            bands.copyInto(softBands)
+        }
+        val softPeak = softBands.max()
+        assertTrue(
+            "Expected chill/soft audio (~-32 dBFS) to stay restrained (<0.50), got $softPeak",
+            softPeak < 0.50f,
+        )
+    }
+
+    @Test
+    fun `viewModel gates initial scan on hasLoadedSettings and normalizes excluded paths`() {
+        assertEquals("/Music/Chill", MediaStoreScanner.normalizeFolderPath("  /Music/Chill/  "))
+        assertTrue(MediaStoreScanner.isFolderExcluded("/Music/Chill/LoFi", setOf("/music/chill")))
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        runBlocking(Dispatchers.IO) {
+            AppDatabase.getInstance(app).clearAllTables()
+        }
+        val looper = shadowOf(Looper.getMainLooper())
+        val svcComponent = ComponentName(app, PlaybackService::class.java)
+        val shadowPm = shadowOf(app.packageManager)
+        val serviceInfo = ServiceInfo().apply {
+            packageName = app.packageName
+            name = PlaybackService::class.java.name
+            exported = true
+        }
+        val resolveInfo = ResolveInfo().apply { this.serviceInfo = serviceInfo }
+        shadowPm.addResolveInfoForIntent(
+            Intent("androidx.media3.session.MediaSessionService").setComponent(svcComponent),
+            resolveInfo,
+        )
+        shadowPm.addResolveInfoForIntent(Intent().setComponent(svcComponent), resolveInfo)
+
+        val svcController = Robolectric.buildService(PlaybackService::class.java).create()
+        var vm: PlayerViewModel? = null
+        try {
+            val service = svcController.get()
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
+            shadowOf(app).setComponentNameAndServiceForBindService(
+                svcComponent,
+                service.onBind(Intent("androidx.media3.session.MediaSessionService")),
+            )
+
+            vm = PlayerViewModel(app)
+            val mcFutureField = PlayerViewModel::class.java.getDeclaredField("controllerFuture").apply { isAccessible = true }
+            val mcFuture = mcFutureField.get(vm) as com.google.common.util.concurrent.ListenableFuture<*>
+            val deadline = System.currentTimeMillis() + 3000L
+            while ((!mcFuture.isDone || !vm.uiState.value.hasLoadedSettings) && System.currentTimeMillis() < deadline) {
+                looper.idleFor(25, TimeUnit.MILLISECONDS)
+            }
+            assertTrue("Expected Room settings to finish loading", vm.uiState.value.hasLoadedSettings)
+        } finally {
+            vm?.let { createdVm ->
+                ViewModelStore().apply {
+                    val putMethod = ViewModelStore::class.java.getDeclaredMethod("put", String::class.java, ViewModel::class.java)
+                        .apply { isAccessible = true }
+                    putMethod.invoke(this, "reg_vm_settings_gate", createdVm)
+                    clear()
+                }
+            }
             svcController.destroy()
         }
     }

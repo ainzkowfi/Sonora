@@ -381,7 +381,8 @@ class AudioSpectrumAnalyzer {
             outputBands[b] = if (db <= DB_FLOOR + 0.05f) {
                 0f
             } else {
-                ((db - DB_FLOOR) / spanDb).coerceIn(0f, 1f)
+                val normalized = ((db - DB_FLOOR) / spanDb).coerceIn(0f, 1f)
+                normalized.pow(1.65f)
             }
         }
     }
@@ -397,8 +398,8 @@ class AudioSpectrumAnalyzer {
         private const val MAX_FREQ_HZ = 16_000.0
         private const val DB_FLOOR = -70f
         private const val DEFAULT_PEAK_DB = -10f
-        private const val MIN_PEAK_CEILING_DB = -12f
-        private const val HEADROOM_DB = 2.0f
+        private const val MIN_PEAK_CEILING_DB = -8f
+        private const val HEADROOM_DB = 7.5f
         private const val PEAK_ATTACK_TAU_SEC = 0.05f
         private const val PEAK_RELEASE_TAU_SEC = 3.0f
 

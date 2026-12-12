@@ -51,6 +51,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -63,7 +64,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.rounded.Bedtime
@@ -176,6 +176,7 @@ enum class PlayerSheetState {
 
 enum class QueueSheetAnchor {
     Collapsed,
+    Peek,
     Expanded,
 }
 
@@ -215,6 +216,12 @@ fun MorphingPlayerSheet(
             stiffness = SILKY_MORPH_STIFFNESS,
         )
     }
+    val queueMorphSpring: SpringSpec<Float> = remember {
+        spring(
+            dampingRatio = 0.88f,
+            stiffness = 220f,
+        )
+    }
     val anchoredState = remember(density) {
         AnchoredDraggableState(
             initialValue = PlayerSheetState.Collapsed,
@@ -227,9 +234,9 @@ fun MorphingPlayerSheet(
     val queueAnchoredState = remember(density) {
         AnchoredDraggableState(
             initialValue = QueueSheetAnchor.Collapsed,
-            positionalThreshold = { totalDistance: Float -> totalDistance * 0.30f },
-            velocityThreshold = { with(density) { 120.dp.toPx() }.coerceAtMost(400f) },
-            snapAnimationSpec = silkyMorphSpring,
+            positionalThreshold = { totalDistance: Float -> totalDistance * 0.28f },
+            velocityThreshold = { with(density) { 100.dp.toPx() }.coerceAtMost(360f) },
+            snapAnimationSpec = queueMorphSpring,
             decayAnimationSpec = decaySpec,
         )
     }
@@ -254,8 +261,55 @@ fun MorphingPlayerSheet(
                 .toPx()
                 .coerceAtLeast(1f)
         }
-        val queueDragRangePx = with(density) {
-            (totalHeight * 0.52f).toPx().coerceAtLeast(1f)
+
+        // --- Shared Coordinate Target Positions (2 / 4 / 8 / 16 / 32 dp Grid) ---
+        val topHandleBottomY = statusTopPadding + 8.dp + 4.dp
+        val heroTopY = topHandleBottomY + 32.dp
+        val bottomNavSafePad = navBottomPadding + 16.dp
+        val bottomSafeEdge = totalHeight - navBottomPadding - 12.dp
+        val queueHandleRowHeight = 20.dp
+        val utilitiesHeight = 48.dp
+        val transportHeight = 72.dp
+        val scrubberHeight = 64.dp
+        val queueHandleY0 = bottomSafeEdge - queueHandleRowHeight
+        val utilitiesY0 = queueHandleY0 - 4.dp - utilitiesHeight
+        val transportY0 = utilitiesY0 - 24.dp - transportHeight
+        val scrubberY0 = transportY0 - 26.dp - scrubberHeight
+        val expandedTitleRowHeight = 52.dp
+        val expandedTitleY = (scrubberY0 - 24.dp - expandedTitleRowHeight)
+            .coerceAtLeast(heroTopY + 160.dp + 24.dp)
+
+        val availableHeroVertical = (expandedTitleY - heroTopY - 28.dp).coerceAtLeast(160.dp)
+        val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
+        val heroTargetX = (totalWidth - heroTargetSize) / 2f
+        val heroTargetY = heroTopY + ((availableHeroVertical - heroTargetSize) / 2f).coerceAtLeast(0.dp)
+
+        val lyricsCoverSize = ThemeTokens.DockedLyricsCoverSize // 44.dp
+        val lyricsCoverX = 24.dp
+        val lyricsCoverY = topHandleBottomY + 8.dp
+
+        // Compact Top Mini-Header Coordinates (pExpand = 1f when Queue is Expanded)
+        val compactRowTopY = topHandleBottomY + 10.dp
+        val compactCoverSize = 52.dp
+        val compactCoverX = 20.dp
+        val compactCoverY = compactRowTopY
+        val compactCoverRadius = 10.dp
+        val expandedSheetTopY = compactRowTopY + compactCoverSize + 12.dp
+
+        // Peek Split-View Coordinates (YouTube Music style, pPeek = 1f, pExpand = 0f)
+        val minPeekSheetTopY = (topHandleBottomY + 216.dp).coerceAtMost(totalHeight * 0.62f)
+        val maxPeekSheetTopY = (totalHeight - 240.dp).coerceAtLeast(minPeekSheetTopY)
+        val peekSheetTopY = (totalHeight * 0.51f).coerceIn(minPeekSheetTopY, maxPeekSheetTopY)
+        val peekTransportHeight = 54.dp
+        val peekTransportY = peekSheetTopY - 10.dp - peekTransportHeight
+        val peekScrubberY = peekTransportY - 4.dp - scrubberHeight
+        val peekTitleY = peekScrubberY - 8.dp - expandedTitleRowHeight
+
+        val collapsedQueueOffsetPx = with(density) {
+            (totalHeight - expandedSheetTopY).toPx().coerceAtLeast(2f)
+        }
+        val peekQueueOffsetPx = with(density) {
+            (peekSheetTopY - expandedSheetTopY).toPx().coerceIn(1f, collapsedQueueOffsetPx - 1f)
         }
 
         LaunchedEffect(dragRangePx) {
@@ -267,10 +321,11 @@ fun MorphingPlayerSheet(
             )
         }
 
-        LaunchedEffect(queueDragRangePx) {
+        LaunchedEffect(collapsedQueueOffsetPx, peekQueueOffsetPx) {
             queueAnchoredState.updateAnchors(
                 DraggableAnchors {
-                    QueueSheetAnchor.Collapsed at queueDragRangePx
+                    QueueSheetAnchor.Collapsed at collapsedQueueOffsetPx
+                    QueueSheetAnchor.Peek at peekQueueOffsetPx
                     QueueSheetAnchor.Expanded at 0f
                 }
             )
@@ -284,16 +339,32 @@ fun MorphingPlayerSheet(
         }
 
         val rawQueueOffset = queueAnchoredState.offset
-        val queueProgress = if (rawQueueOffset.isNaN() || queueDragRangePx <= 1f) {
+        val peekSpanPx = (collapsedQueueOffsetPx - peekQueueOffsetPx).coerceAtLeast(1f)
+        val expandSpanPx = peekQueueOffsetPx.coerceAtLeast(1f)
+        val rawPeekProgress = if (rawQueueOffset.isNaN()) {
+            if (queueAnchoredState.currentValue == QueueSheetAnchor.Collapsed) 0f else 1f
+        } else {
+            ((collapsedQueueOffsetPx - rawQueueOffset) / peekSpanPx).coerceIn(0f, 1f)
+        }
+        val rawExpandProgress = if (rawQueueOffset.isNaN()) {
             if (queueAnchoredState.currentValue == QueueSheetAnchor.Expanded) 1f else 0f
         } else {
-            (1f - (rawQueueOffset / queueDragRangePx)).coerceIn(0f, 1f)
+            ((peekQueueOffsetPx - rawQueueOffset) / expandSpanPx).coerceIn(0f, 1f)
         }
-        val effectiveQueueProgress = queueProgress * ((progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
+        val playerExpandGate = ((progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
+        val pPeek = rawPeekProgress * playerExpandGate
+        val pExpand = rawExpandProgress * playerExpandGate
+        val effectiveQueueProgress = pPeek
         val q = effectiveQueueProgress
 
+        val sheetTopY = if (pExpand > 0.001f) {
+            lerp(peekSheetTopY, expandedSheetTopY, pExpand)
+        } else {
+            lerp(totalHeight, peekSheetTopY, pPeek)
+        }
+
         LaunchedEffect(progress) {
-            if (progress < 0.25f && queueAnchoredState.currentValue == QueueSheetAnchor.Expanded) {
+            if (progress < 0.25f && queueAnchoredState.currentValue != QueueSheetAnchor.Collapsed) {
                 queueAnchoredState.snapTo(QueueSheetAnchor.Collapsed)
             }
         }
@@ -361,61 +432,34 @@ fun MorphingPlayerSheet(
         val fullControlsAlpha = ((progress - 0.65f) / 0.35f).coerceIn(0f, 1f)
         val fullControlsScale = 0.95f + 0.05f * fullControlsAlpha
 
-        // --- Shared Coordinate Target Positions (2 / 4 / 8 / 16 / 32 dp Grid) ---
-        val topHandleBottomY = statusTopPadding + 8.dp + 4.dp
-        val heroTopY = topHandleBottomY + 32.dp
-        val bottomNavSafePad = navBottomPadding + 16.dp
-        val bottomSafeEdge = totalHeight - navBottomPadding - 12.dp
-        val queueHandleRowHeight = 20.dp
-        val utilitiesHeight = 48.dp
-        val transportHeight = 72.dp
-        val scrubberHeight = 64.dp
-        val queueHandleY0 = bottomSafeEdge - queueHandleRowHeight
-        val utilitiesY0 = queueHandleY0 - 4.dp - utilitiesHeight
-        val transportY0 = utilitiesY0 - 24.dp - transportHeight
-        val scrubberY0 = transportY0 - 26.dp - scrubberHeight
-        val expandedTitleRowHeight = 52.dp
-        val expandedTitleY = (scrubberY0 - 24.dp - expandedTitleRowHeight)
-            .coerceAtLeast(heroTopY + 160.dp + 24.dp)
-
-        val availableHeroVertical = (expandedTitleY - heroTopY - 28.dp).coerceAtLeast(160.dp)
-        val heroTargetSize = minOf(totalWidth - 48.dp, availableHeroVertical)
-        val heroTargetX = (totalWidth - heroTargetSize) / 2f
-        val heroTargetY = heroTopY + ((availableHeroVertical - heroTargetSize) / 2f).coerceAtLeast(0.dp)
-
-        val lyricsCoverSize = ThemeTokens.DockedLyricsCoverSize // 44.dp
-        val lyricsCoverX = 24.dp
-        val lyricsCoverY = topHandleBottomY + 8.dp
-
-        // Compact Header Coordinates (q = 1f when Queue is pulled up)
-        val compactRowTopY = topHandleBottomY + 12.dp
-        val compactCoverSize = 52.dp
-        val compactCoverX = 20.dp
-        val compactCoverY = compactRowTopY
-        val compactCoverRadius = 10.dp
-        val compactScrubberTopY = compactRowTopY + compactCoverSize + 8.dp
-        val compactHeaderBottomY = compactScrubberTopY + scrubberHeight + 8.dp
-
+        // --- Cover Art Interpolated Coordinates (Mini -> Hero/Lyrics -> Peek -> Expanded) ---
         val heroOrLyricsCoverSize = lerp(heroTargetSize, lyricsCoverSize, lyricsFraction)
         val heroOrLyricsCoverX = lerp(heroTargetX, lyricsCoverX, lyricsFraction)
         val heroOrLyricsCoverY = lerp(heroTargetY, lyricsCoverY, lyricsFraction)
         val heroOrLyricsCoverRadius = lerp(18.dp, 8.dp, lyricsFraction)
 
-        val expandedCoverSize = lerp(heroOrLyricsCoverSize, compactCoverSize, q)
-        val expandedCoverX = lerp(heroOrLyricsCoverX, compactCoverX, q)
-        val expandedCoverY = lerp(heroOrLyricsCoverY, compactCoverY, q)
-        val expandedCoverRadius = lerp(heroOrLyricsCoverRadius, compactCoverRadius, q)
+        val peekCoverWidth = totalWidth
+        val peekCoverHeight = peekSheetTopY + 20.dp
+        val peekCoverX = 0.dp
+        val peekCoverY = 0.dp
+        val peekCoverRadius = 0.dp
 
-        // Cover Art Interpolated Coordinates (0f Mini 48.dp -> 1f Hero/Lyrics/CompactQueue)
+        val expandedCoverWidth = lerp(lerp(heroOrLyricsCoverSize, peekCoverWidth, pPeek), compactCoverSize, pExpand)
+        val expandedCoverHeight = lerp(lerp(heroOrLyricsCoverSize, peekCoverHeight, pPeek), compactCoverSize, pExpand)
+        val expandedCoverX = lerp(lerp(heroOrLyricsCoverX, peekCoverX, pPeek), compactCoverX, pExpand)
+        val expandedCoverY = lerp(lerp(heroOrLyricsCoverY, peekCoverY, pPeek), compactCoverY, pExpand)
+        val expandedCoverRadius = lerp(lerp(heroOrLyricsCoverRadius, peekCoverRadius, pPeek), compactCoverRadius, pExpand)
+
         val miniCoverSize = 48.dp
         val miniCoverX = 16.dp
         val miniCoverY = (ThemeTokens.MiniPlayerHeight - miniCoverSize) / 2f
-        val coverSize = lerp(miniCoverSize, expandedCoverSize, progress)
+        val coverWidth = lerp(miniCoverSize, expandedCoverWidth, progress)
+        val coverHeight = lerp(miniCoverSize, expandedCoverHeight, progress)
         val coverX = lerp(miniCoverX, expandedCoverX, progress)
         val coverY = lerp(miniCoverY, expandedCoverY, progress)
         val coverCornerRadius = lerp(8.dp, expandedCoverRadius, progress)
 
-        // Title & Artist/Album Interpolated Coordinates
+        // --- Title & Artist/Album Interpolated Coordinates ---
         val miniTitleX = miniCoverX + miniCoverSize + 12.dp // 76.dp
         val miniTitleY = (ThemeTokens.MiniPlayerHeight - 42.dp) / 2f
         val miniTitleWidth = (totalWidth - miniTitleX - 110.dp).coerceAtLeast(96.dp)
@@ -427,22 +471,38 @@ fun MorphingPlayerSheet(
         val lyricsRightReserve = if (state.lyrics?.isSynced == true) 112.dp else 56.dp
         val lyricsTitleWidth = (totalWidth - lyricsTitleX - 24.dp - lyricsRightReserve).coerceAtLeast(100.dp)
 
+        val peekTitleX = 20.dp
+        val peekTitleWidth = (totalWidth - 40.dp - 44.dp - 8.dp).coerceAtLeast(140.dp)
+
         val compactTitleX = compactCoverX + compactCoverSize + 12.dp
         val compactTitleY = compactRowTopY + 4.dp
-        val compactTitleWidth = (totalWidth - compactTitleX - 152.dp).coerceAtLeast(88.dp)
+        val compactTitleWidth = (totalWidth - compactTitleX - 116.dp).coerceAtLeast(100.dp)
 
-        val expandedFinalTitleX = lerp(lerp(heroTitleX, lyricsTitleX, lyricsFraction), compactTitleX, q)
-        val expandedFinalTitleY = lerp(lerp(expandedTitleY, lyricsTitleY, lyricsFraction), compactTitleY, q)
-        val expandedFinalTitleWidth = lerp(lerp(heroTitleWidth, lyricsTitleWidth, lyricsFraction), compactTitleWidth, q)
-        val expandedFinalTitleBoxHeight = lerp(lerp(expandedTitleRowHeight, 44.dp, lyricsFraction), 44.dp, q)
+        val heroOrLyricsTitleX = lerp(heroTitleX, lyricsTitleX, lyricsFraction)
+        val heroOrLyricsTitleY = lerp(expandedTitleY, lyricsTitleY, lyricsFraction)
+        val heroOrLyricsTitleWidth = lerp(heroTitleWidth, lyricsTitleWidth, lyricsFraction)
+        val heroOrLyricsTitleHeight = lerp(expandedTitleRowHeight, 44.dp, lyricsFraction)
+
+        val expandedFinalTitleX = lerp(lerp(heroOrLyricsTitleX, peekTitleX, pPeek), compactTitleX, pExpand)
+        val expandedFinalTitleY = lerp(lerp(heroOrLyricsTitleY, peekTitleY, pPeek), compactTitleY, pExpand)
+        val expandedFinalTitleWidth = lerp(lerp(heroOrLyricsTitleWidth, peekTitleWidth, pPeek), compactTitleWidth, pExpand)
+        val expandedFinalTitleBoxHeight = lerp(lerp(heroOrLyricsTitleHeight, expandedTitleRowHeight, pPeek), 44.dp, pExpand)
 
         val titleX = lerp(miniTitleX, expandedFinalTitleX, progress)
         val titleY = lerp(miniTitleY, expandedFinalTitleY, progress)
         val titleWidth = lerp(miniTitleWidth, expandedFinalTitleWidth, progress)
         val titleBoxHeight = lerp(42.dp, expandedFinalTitleBoxHeight, progress)
 
-        val titleFontSp = lerpFloat(14.5f, lerpFloat(lerpFloat(22f, 16f, lyricsFraction), 15.5f, q), progress)
-        val subtitleFontSp = lerpFloat(12f, lerpFloat(lerpFloat(16f, 13f, lyricsFraction), 12.5f, q), progress)
+        val titleFontSp = lerpFloat(
+            14.5f,
+            lerpFloat(lerpFloat(lerpFloat(22f, 16f, lyricsFraction), 19f, pPeek), 15.5f, pExpand),
+            progress,
+        )
+        val subtitleFontSp = lerpFloat(
+            12f,
+            lerpFloat(lerpFloat(lerpFloat(16f, 13f, lyricsFraction), 13.5f, pPeek), 12.5f, pExpand),
+            progress,
+        )
 
         val isFavorite = activeTrack.id in state.favoriteTrackIds
         val swipeDeltaDp = with(density) { (animatedMiniSwipe * (1f - progress)).toDp() }
@@ -543,17 +603,48 @@ fun MorphingPlayerSheet(
             }
         }
 
-        val verticalDragState = rememberDraggableState { delta ->
-            anchoredState.dispatchRawDelta(delta)
+        var dragRouteToQueue by remember { mutableStateOf(false) }
+        var dragStartedOnCollapsedPlayer by remember { mutableStateOf(false) }
+
+        val unifiedVerticalDragState = rememberDraggableState { delta ->
+            val playerOff = anchoredState.offset
+            val queueOff = queueAnchoredState.offset
+            val isQueueCurrentlyOpen = !queueOff.isNaN() && queueOff < collapsedQueueOffsetPx - 0.5f
+
+            when {
+                dragStartedOnCollapsedPlayer -> {
+                    anchoredState.dispatchRawDelta(delta)
+                }
+                dragRouteToQueue || isQueueCurrentlyOpen -> {
+                    dragRouteToQueue = true
+                    if (state.isLyricsExpanded && delta < -0.5f) {
+                        callbacks.onCloseLyrics()
+                    }
+                    queueAnchoredState.dispatchRawDelta(delta)
+                }
+                !playerOff.isNaN() && playerOff <= 0.5f && delta < 0f -> {
+                    dragRouteToQueue = true
+                    if (state.isLyricsExpanded) {
+                        callbacks.onCloseLyrics()
+                    }
+                    queueAnchoredState.dispatchRawDelta(delta)
+                }
+                else -> {
+                    anchoredState.dispatchRawDelta(delta)
+                }
+            }
         }
         val queueVerticalDragState = rememberDraggableState { delta ->
             queueAnchoredState.dispatchRawDelta(delta)
         }
-        val queueNestedScroll = remember(queueAnchoredState, queueDragRangePx) {
+        val queueNestedScroll = remember(queueAnchoredState, collapsedQueueOffsetPx, peekQueueOffsetPx) {
+            var didDragSheetInScroll = false
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     val deltaY = available.y
-                    return if (deltaY < 0f && !queueAnchoredState.offset.isNaN() && queueAnchoredState.offset > 0.5f) {
+                    val off = queueAnchoredState.offset
+                    return if (deltaY < 0f && !off.isNaN() && off > 0.5f) {
+                        didDragSheetInScroll = true
                         val consumed = queueAnchoredState.dispatchRawDelta(deltaY)
                         Offset(0f, consumed)
                     } else {
@@ -567,7 +658,9 @@ fun MorphingPlayerSheet(
                     source: NestedScrollSource,
                 ): Offset {
                     val deltaY = available.y
-                    return if (deltaY > 0f) {
+                    val off = queueAnchoredState.offset
+                    return if (deltaY > 0f && !off.isNaN() && off < collapsedQueueOffsetPx - 0.5f) {
+                        didDragSheetInScroll = true
                         val handled = queueAnchoredState.dispatchRawDelta(deltaY)
                         Offset(0f, handled)
                     } else {
@@ -577,7 +670,12 @@ fun MorphingPlayerSheet(
 
                 override suspend fun onPreFling(available: Velocity): Velocity {
                     val off = queueAnchoredState.offset
-                    return if (!off.isNaN() && off > 0.5f) {
+                    val isBetweenAnchors = !off.isNaN() &&
+                        off > 0.5f &&
+                        off < collapsedQueueOffsetPx - 0.5f &&
+                        abs(off - peekQueueOffsetPx) > 1.5f
+                    return if (didDragSheetInScroll || isBetweenAnchors) {
+                        didDragSheetInScroll = false
                         queueAnchoredState.settle(
                             available.y.coerceIn(-MAX_CLAMPED_FLICK_VELOCITY, MAX_CLAMPED_FLICK_VELOCITY)
                         )
@@ -589,12 +687,18 @@ fun MorphingPlayerSheet(
 
                 override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                     val off = queueAnchoredState.offset
-                    if (!off.isNaN() && off > 0.5f) {
+                    val isBetweenAnchors = !off.isNaN() &&
+                        off > 0.5f &&
+                        off < collapsedQueueOffsetPx - 0.5f &&
+                        abs(off - peekQueueOffsetPx) > 1.5f
+                    if (didDragSheetInScroll || isBetweenAnchors) {
+                        didDragSheetInScroll = false
                         queueAnchoredState.settle(
                             available.y.coerceIn(-MAX_CLAMPED_FLICK_VELOCITY, MAX_CLAMPED_FLICK_VELOCITY)
                         )
                         return available
                     }
+                    didDragSheetInScroll = false
                     return Velocity.Zero
                 }
             }
@@ -610,15 +714,29 @@ fun MorphingPlayerSheet(
                 .clip(RectangleShape)
                 .draggable(
                     orientation = Orientation.Vertical,
-                    state = verticalDragState,
-                    enabled = effectiveQueueProgress <= 0.02f,
+                    state = unifiedVerticalDragState,
+                    onDragStarted = {
+                        val playerOff = anchoredState.offset
+                        val queueOff = queueAnchoredState.offset
+                        dragStartedOnCollapsedPlayer = !playerOff.isNaN() && playerOff > 2f
+                        dragRouteToQueue = !dragStartedOnCollapsedPlayer &&
+                            !queueOff.isNaN() &&
+                            queueOff < collapsedQueueOffsetPx - 0.5f
+                    },
                     onDragStopped = { velocity ->
                         val clampedVelocity = velocity.coerceIn(
                             -MAX_CLAMPED_FLICK_VELOCITY,
                             MAX_CLAMPED_FLICK_VELOCITY,
                         )
+                        val wasQueueDrag = dragRouteToQueue
+                        dragRouteToQueue = false
+                        dragStartedOnCollapsedPlayer = false
                         scope.launch {
-                            anchoredState.settle(clampedVelocity)
+                            if (wasQueueDrag) {
+                                queueAnchoredState.settle(clampedVelocity)
+                            } else {
+                                anchoredState.settle(clampedVelocity)
+                            }
                         }
                     },
                 )
@@ -772,7 +890,204 @@ fun MorphingPlayerSheet(
                 }
             }
 
-            // Layer 3: Full-Screen Chrome, Morphed Compact Header Controls & Drag-Up Queue Body
+            // Layer 3: Foreground Cover Art (Mini -> Hero -> Edge-to-Edge Peek -> Compact Expanded)
+            val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded && pPeek < 0.25f
+            var visualizerUserHidden by remember(activeTrack.id) { mutableStateOf(false) }
+            var isVisualizerDelayElapsed by remember(activeTrack.id) { mutableStateOf(false) }
+
+            LaunchedEffect(
+                activeTrack.id,
+                state.isPlaying,
+                state.coverVisualizerEnabled,
+                visualizerUserHidden,
+                state.isLyricsExpanded,
+            ) {
+                isVisualizerDelayElapsed = false
+                if (state.coverVisualizerEnabled &&
+                    state.isPlaying &&
+                    !visualizerUserHidden &&
+                    !state.isLyricsExpanded
+                ) {
+                    delay(3_500L)
+                    isVisualizerDelayElapsed = true
+                }
+            }
+
+            val showCoverVisualizer = isVisualizerDelayElapsed &&
+                state.coverVisualizerEnabled &&
+                state.isPlaying &&
+                !visualizerUserHidden &&
+                isHeroDoubleTapEnabled
+
+            val visualizerOverlayAlpha by animateFloatAsState(
+                targetValue = if (showCoverVisualizer) 1f else 0f,
+                animationSpec = tween(durationMillis = 600),
+                label = "cover_visualizer_overlay_alpha",
+            )
+            val effectiveVisualizerAlpha = visualizerOverlayAlpha *
+                ((progress - 0.55f) / 0.30f).coerceIn(0f, 1f) *
+                (1f - lyricsFraction).coerceIn(0f, 1f) *
+                (1f - pPeek * 3f).coerceIn(0f, 1f)
+            val coverVignetteAlpha = progress *
+                (1f - lyricsFraction).coerceIn(0f, 1f) *
+                (1f - pExpand * 2.5f).coerceIn(0f, 1f)
+
+            val transitionState = state.trackTransitionState ?: TrackTransitionState(
+                track = activeTrack,
+                sequenceId = state.trackTransitionSequence,
+                direction = state.trackTransitionDirection,
+            )
+
+            Box(
+                modifier = Modifier
+                    .offset(x = coverX + swipeDeltaDp, y = coverY)
+                    .size(width = coverWidth, height = coverHeight)
+                    .then(
+                        if (progress > 0.25f && !state.isLyricsExpanded && pPeek < 0.7f) {
+                            Modifier.shadow(
+                                elevation = (24f * progress * (1f - pPeek)).dp,
+                                shape = RoundedCornerShape(coverCornerRadius),
+                                ambientColor = Color.Black.copy(alpha = 0.55f),
+                                spotColor = Color.Black.copy(alpha = 0.65f),
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clip(RoundedCornerShape(coverCornerRadius))
+                    .then(
+                        if (isHeroDoubleTapEnabled) {
+                            Modifier.pointerInput(
+                                activeTrack.id,
+                                isHeroDoubleTapEnabled,
+                                state.coverVisualizerEnabled,
+                                state.isPlaying,
+                            ) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (state.coverVisualizerEnabled && state.isPlaying) {
+                                            visualizerUserHidden = !visualizerUserHidden
+                                        }
+                                    },
+                                    onDoubleTap = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        if (!isFavorite) {
+                                            callbacks.onAddFavorite(activeTrack.id)
+                                        }
+                                        coverHeartBurstTrigger++
+                                        titleHeartBurstTrigger++
+                                    },
+                                )
+                            }
+                        } else if (progress > 0.85f && pExpand > 0.5f) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                scope.launch {
+                                    queueAnchoredState.animateTo(QueueSheetAnchor.Collapsed)
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    ),
+            ) {
+                AnimatedContent(
+                    targetState = transitionState,
+                    contentKey = { "${it.track.id}_${it.sequenceId}" },
+                    transitionSpec = {
+                        val dir = if (targetState.direction >= 0) 1 else -1
+                        (slideInHorizontally(
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
+                        ) { fullWidth -> dir * fullWidth } + fadeIn(tween(240)))
+                            .togetherWith(
+                                slideOutHorizontally(
+                                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
+                                ) { fullWidth -> -dir * fullWidth } +
+                                    scaleOut(targetScale = 0.88f, animationSpec = tween(220)) +
+                                    fadeOut(tween(200))
+                            )
+                            .using(SizeTransform(clip = true))
+                    },
+                    label = "hero_cover_directional_transition",
+                ) { renderedTransition ->
+                    CrispForegroundCoverArt(
+                        track = renderedTransition.track,
+                        displaySize = minOf(coverWidth, coverHeight),
+                        cornerRadius = coverCornerRadius,
+                    )
+                }
+
+                // Subtle Hero vignette -> stronger readability vignette over full-bleed Peek cover art
+                if (coverVignetteAlpha > 0.01f) {
+                    val topVignetteAlpha = lerpFloat(0.28f, 0.52f, pPeek)
+                    val bottomVignetteAlpha = lerpFloat(0.36f, 0.88f, pPeek)
+                    val bottomVignetteFrac = lerpFloat(0.34f, 0.66f, pPeek)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = coverVignetteAlpha },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(coverHeight * 0.28f)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Black.copy(alpha = topVignetteAlpha),
+                                            Color.Transparent,
+                                        )
+                                    )
+                                ),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(coverHeight * bottomVignetteFrac)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = bottomVignetteAlpha),
+                                        )
+                                    )
+                                ),
+                        )
+                    }
+                }
+
+                // Auto-dimming scrim + centered mirrored audio visualizer after 3.5s continuous play
+                if (effectiveVisualizerAlpha > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = effectiveVisualizerAlpha },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.54f)),
+                        )
+                        CoverArtVisualizer(
+                            style = state.visualizerStyle,
+                            isActive = showCoverVisualizer,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+
+                // Floating Heart Burst Overlay when Hero Cover Art is Double-Tapped
+                HeroCoverHeartBurstOverlay(
+                    triggerCount = coverHeartBurstTrigger,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            // Layer 4: Full-Screen Lyrics, Now Playing Chrome, Scrubber & Prev Transport
             if (fullControlsAlpha > 0.01f) {
                 Box(
                     modifier = Modifier
@@ -781,40 +1096,6 @@ fun MorphingPlayerSheet(
                             alpha = fullControlsAlpha
                         },
                 ) {
-                    // Compact Header OLED backdrop + downward drag area when queue is expanded
-                    if (q > 0.01f) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(compactHeaderBottomY)
-                                .background(ThemeTokens.OledBlack.copy(alpha = (q * 0.96f).coerceIn(0f, 1f)))
-                                .draggable(
-                                    orientation = Orientation.Vertical,
-                                    state = queueVerticalDragState,
-                                    enabled = q > 0.05f,
-                                    onDragStopped = { velocity ->
-                                        val clamped = velocity.coerceIn(
-                                            -MAX_CLAMPED_FLICK_VELOCITY,
-                                            MAX_CLAMPED_FLICK_VELOCITY,
-                                        )
-                                        scope.launch { queueAnchoredState.settle(clamped) }
-                                    },
-                                ),
-                        )
-                    }
-
-                    // Subtle Top Drag-Handle Pill (32dp x 4dp, 8dp below statusBarsPadding)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = statusTopPadding + 8.dp)
-                            .width(32.dp)
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.36f))
-                            .testTag("player_drag_handle"),
-                    )
-
                     // Lyrics Mode -> Offset Chip (when synced) + Search Lyrics Icon in Top-Right Docked Header
                     if (state.isLyricsExpanded && q < 0.25f) {
                         Row(
@@ -939,7 +1220,7 @@ fun MorphingPlayerSheet(
                         )
                     }
 
-                    // --- Fading-out Now Playing elements (Heart, Shuffle, Repeat, Utilities, Queue Drag Handle) ---
+                    // --- Fading-out Now Playing elements (Shuffle, Repeat, Utilities, Queue Drag Handle) ---
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -948,32 +1229,8 @@ fun MorphingPlayerSheet(
                                 scaleY = fullControlsScale
                             },
                     ) {
-                        val fadeOutControlAlpha = (1f - q * 2.5f).coerceIn(0f, 1f)
+                        val fadeOutControlAlpha = (1f - pPeek * 2.4f).coerceIn(0f, 1f)
                         val centerY0 = transportY0 + transportHeight / 2f
-
-                        if (!state.isLyricsExpanded && fadeOutControlAlpha > 0.01f) {
-                            Box(
-                                modifier = Modifier
-                                    .offset(
-                                        x = totalWidth - 24.dp - 40.dp,
-                                        y = expandedTitleY + 6.dp,
-                                    )
-                                    .graphicsLayer { alpha = fadeOutControlAlpha * (1f - lyricsFraction) },
-                            ) {
-                                AnimatedFavoriteHeartButton(
-                                    isFavorite = isFavorite,
-                                    burstTrigger = titleHeartBurstTrigger,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (!isFavorite) {
-                                            titleHeartBurstTrigger++
-                                        }
-                                        callbacks.onToggleFavorite(activeTrack.id)
-                                    },
-                                    modifier = Modifier.testTag("full_player_favorite_button"),
-                                )
-                            }
-                        }
 
                         if (fadeOutControlAlpha > 0.01f) {
                             val repeatActive = state.repeatMode != RepeatModeState.OFF
@@ -1019,7 +1276,7 @@ fun MorphingPlayerSheet(
                                 )
                             }
 
-                            // 3 Equal 48dp Icon-Only Utility Touch Targets: [Lyrics] | [Sleep Timer] | [Queue]
+                            // 3 Bottom Utility Slots: [Lyrics] | [Queue songs text pill] | [Sleep Timer]
                             val sleepActive = state.sleepTimerOption != SleepTimerOption.OFF
                             Row(
                                 modifier = Modifier
@@ -1055,6 +1312,41 @@ fun MorphingPlayerSheet(
                                 }
 
                                 Box(
+                                    modifier = Modifier.weight(1.25f),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.10f))
+                                            .border(
+                                                width = 0.6.dp,
+                                                color = Color.White.copy(alpha = 0.16f),
+                                                shape = CircleShape,
+                                            )
+                                            .tactilePress {
+                                                if (state.isLyricsExpanded) callbacks.onCloseLyrics()
+                                                scope.launch {
+                                                    queueAnchoredState.animateTo(QueueSheetAnchor.Peek)
+                                                }
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                                            .testTag("queue_trigger_button"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "Queue songs",
+                                            color = ThemeTokens.TextPrimary.copy(alpha = 0.92f),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+
+                                Box(
                                     modifier = Modifier.weight(1f),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1075,32 +1367,6 @@ fun MorphingPlayerSheet(
                                             contentDescription = "Sleep timer",
                                             tint = if (sleepActive) ThemeTokens.CrimsonAccent else ThemeTokens.TextPrimary.copy(alpha = 0.85f),
                                             modifier = Modifier.size(22.dp),
-                                        )
-                                    }
-                                }
-
-                                Box(
-                                    modifier = Modifier.weight(1f),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .tactilePress {
-                                                if (state.isLyricsExpanded) callbacks.onCloseLyrics()
-                                                scope.launch {
-                                                    queueAnchoredState.animateTo(QueueSheetAnchor.Expanded)
-                                                }
-                                            }
-                                            .testTag("queue_trigger_button"),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                                            contentDescription = "Playing queue",
-                                            tint = ThemeTokens.TextPrimary.copy(alpha = 0.85f),
-                                            modifier = Modifier.size(24.dp),
                                         )
                                     }
                                 }
@@ -1131,7 +1397,7 @@ fun MorphingPlayerSheet(
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         if (state.isLyricsExpanded) callbacks.onCloseLyrics()
                                         scope.launch {
-                                            queueAnchoredState.animateTo(QueueSheetAnchor.Expanded)
+                                            queueAnchoredState.animateTo(QueueSheetAnchor.Peek)
                                         }
                                     }
                                     .testTag("queue_drag_handle"),
@@ -1146,65 +1412,44 @@ fun MorphingPlayerSheet(
                                 )
                             }
                         }
+                    }
 
-                        // --- Sliding Queue Body Container (rises smoothly up to compactHeaderBottomY) ---
-                        if (q > 0.005f) {
-                            val sheetTopY = lerp(totalHeight, compactHeaderBottomY, q)
-                            val sheetTopRadius = lerp(24.dp, 0.dp, q)
-                            Box(
-                                modifier = Modifier
-                                    .offset {
-                                        IntOffset(0, with(density) { sheetTopY.roundToPx() })
+                    // Favorite Heart (visible in Hero & Peek, fades out cleanly into Expanded)
+                    val heartAlpha = (1f - lyricsFraction).coerceIn(0f, 1f) * (1f - pExpand * 2.5f).coerceIn(0f, 1f)
+                    if (!state.isLyricsExpanded && heartAlpha > 0.01f) {
+                        val heartX = lerp(totalWidth - 24.dp - 40.dp, totalWidth - 20.dp - 40.dp, pPeek)
+                        val heartY = lerp(expandedTitleY + 6.dp, peekTitleY + 6.dp, pPeek)
+                        Box(
+                            modifier = Modifier
+                                .offset(x = heartX, y = heartY)
+                                .graphicsLayer { alpha = heartAlpha },
+                        ) {
+                            AnimatedFavoriteHeartButton(
+                                isFavorite = isFavorite,
+                                burstTrigger = titleHeartBurstTrigger,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (!isFavorite) {
+                                        titleHeartBurstTrigger++
                                     }
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(topStart = sheetTopRadius, topEnd = sheetTopRadius))
-                                    .background(ThemeTokens.OledBlack.copy(alpha = (0.98f * q).coerceIn(0f, 1f))),
-                            ) {
-                                QueueAndModesSheet(
-                                    state = state,
-                                    callbacks = callbacks,
-                                    onDismiss = {
-                                        scope.launch {
-                                            queueAnchoredState.animateTo(QueueSheetAnchor.Collapsed)
-                                        }
-                                    },
-                                    nestedScrollConnection = queueNestedScroll,
-                                    headerDragModifier = Modifier.draggable(
-                                        orientation = Orientation.Vertical,
-                                        state = queueVerticalDragState,
-                                        onDragStopped = { velocity ->
-                                            val clamped = velocity.coerceIn(
-                                                -MAX_CLAMPED_FLICK_VELOCITY,
-                                                MAX_CLAMPED_FLICK_VELOCITY,
-                                            )
-                                            scope.launch { queueAnchoredState.settle(clamped) }
-                                        },
-                                    ),
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-                        }
-
-                        // Subtle seam divider below compact header when Queue is open
-                        if (q > 0.02f) {
-                            HorizontalDivider(
-                                modifier = Modifier
-                                    .offset(x = 0.dp, y = compactHeaderBottomY)
-                                    .graphicsLayer { alpha = q * 0.9f },
-                                thickness = ThemeTokens.DividerThickness,
-                                color = ThemeTokens.HairlineDivider,
+                                    callbacks.onToggleFavorite(activeTrack.id)
+                                },
+                                modifier = Modifier.testTag("full_player_favorite_button"),
                             )
                         }
+                    }
 
-                        // --- Continuously Morphing Scrubber & Prev/PlayPause/Next Transport ---
-                        val scrubberX = lerp(24.dp, 20.dp, q)
-                        val scrubberWidth = (totalWidth - lerp(48.dp, 40.dp, q)).coerceAtLeast(120.dp)
-                        val scrubberY = lerp(scrubberY0, compactScrubberTopY, q)
-
+                    // --- Morphing Scrubber (visible in Hero, Lyrics, and Peek; fades smoothly into Expanded) ---
+                    val scrubberAlpha = (1f - pExpand * 2.5f).coerceIn(0f, 1f)
+                    val scrubberX = lerp(24.dp, 20.dp, pPeek)
+                    val scrubberWidth = (totalWidth - lerp(48.dp, 40.dp, pPeek)).coerceAtLeast(120.dp)
+                    val scrubberY = lerp(scrubberY0, peekScrubberY, pPeek) - (20.dp * pExpand)
+                    if (scrubberAlpha > 0.02f) {
                         Box(
                             modifier = Modifier
                                 .offset(x = scrubberX, y = scrubberY)
-                                .width(scrubberWidth),
+                                .width(scrubberWidth)
+                                .graphicsLayer { alpha = scrubberAlpha },
                         ) {
                             FrameSyncedScrubber(
                                 durationMs = effectiveDurationMs,
@@ -1217,35 +1462,30 @@ fun MorphingPlayerSheet(
                                 onSeekTo = callbacks::onSeekTo,
                             )
                         }
+                    }
 
-                        val usableW0 = (totalWidth - 48.dp).coerceAtLeast(264.dp)
-                        val gap0 = (usableW0 - 264.dp) / 4f
-                        val prevCenterX0 = 24.dp + 48.dp + gap0 + 24.dp
-                        val playCenterX0 = totalWidth / 2f
-                        val nextCenterX0 = totalWidth - 24.dp - 48.dp - gap0 - 24.dp
+                    // Previous button (visible in Hero & Peek; fades out cleanly into Expanded compact header)
+                    val centerY0 = transportY0 + transportHeight / 2f
+                    val usableW0 = (totalWidth - 48.dp).coerceAtLeast(264.dp)
+                    val gap0 = (usableW0 - 264.dp) / 4f
+                    val prevCenterX0 = 24.dp + 48.dp + gap0 + 24.dp
+                    val peekCenterY = peekTransportY + peekTransportHeight / 2f
+                    val peekPrevCenterX = totalWidth / 2f - 78.dp
+                    val prevCenterX = lerp(prevCenterX0, peekPrevCenterX, pPeek)
+                    val prevCenterY = lerp(centerY0, peekCenterY, pPeek) - (18.dp * pExpand)
+                    val prevAlpha = (1f - pExpand * 2.5f).coerceIn(0f, 1f)
+                    val prevBoxSize = lerp(48.dp, 44.dp, pPeek)
+                    val prevIconSize = lerp(38.dp, 30.dp, pPeek)
 
-                        val compactCenterY = compactRowTopY + compactCoverSize / 2f
-                        val prevCenterX1 = totalWidth - 126.dp
-                        val playCenterX1 = totalWidth - 82.dp
-                        val nextCenterX1 = totalWidth - 38.dp
-
-                        val prevCenterX = lerp(prevCenterX0, prevCenterX1, q)
-                        val playCenterX = lerp(playCenterX0, playCenterX1, q)
-                        val nextCenterX = lerp(nextCenterX0, nextCenterX1, q)
-                        val transportCenterY = lerp(centerY0, compactCenterY, q)
-
-                        val prevNextBoxSize = lerp(48.dp, 44.dp, q)
-                        val prevNextIconSize = lerp(38.dp, 26.dp, q)
-                        val playBoxSize = lerp(72.dp, 44.dp, q)
-                        val playIconSize = lerp(36.dp, 22.dp, q)
-
+                    if (prevAlpha > 0.02f) {
                         Box(
                             modifier = Modifier
                                 .offset(
-                                    x = prevCenterX - prevNextBoxSize / 2f,
-                                    y = transportCenterY - prevNextBoxSize / 2f,
+                                    x = prevCenterX - prevBoxSize / 2f,
+                                    y = prevCenterY - prevBoxSize / 2f,
                                 )
-                                .size(prevNextBoxSize)
+                                .size(prevBoxSize)
+                                .graphicsLayer { alpha = prevAlpha }
                                 .tactilePress { callbacks.onSkipPrevious() }
                                 .testTag("full_prev_button"),
                             contentAlignment = Alignment.Center,
@@ -1254,286 +1494,197 @@ fun MorphingPlayerSheet(
                                 imageVector = Icons.Rounded.SkipPrevious,
                                 contentDescription = "Previous",
                                 tint = ThemeTokens.TextPrimary,
-                                modifier = Modifier.size(prevNextIconSize),
+                                modifier = Modifier.size(prevIconSize),
                             )
                         }
+                    }
 
-                        val playPauseInteraction = remember { MutableInteractionSource() }
-                        val isPlayPausePressed by playPauseInteraction.collectIsPressedAsState()
-                        val playPauseScale by animateFloatAsState(
-                            targetValue = if (isPlayPausePressed) 0.92f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
-                            label = "play_pause_press_scale",
-                        )
-                        val playPauseGlowAlpha by animateFloatAsState(
-                            targetValue = if (isPlayPausePressed) 0.42f else 0f,
-                            animationSpec = tween(durationMillis = if (isPlayPausePressed) 90 else 260),
-                            label = "play_pause_glow_alpha",
-                        )
-                        val playPauseGlowRadiusScale by animateFloatAsState(
-                            targetValue = if (isPlayPausePressed) 1.24f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
-                            label = "play_pause_glow_radius",
+                    // Layer 5: Sliding 3-State Queue Body Container (distinct gray surface + transparent compact drag-down zone)
+                    if (q > 0.005f) {
+                        val visibleSheetHeight = (totalHeight - sheetTopY).coerceAtLeast(0.dp)
+                        val sheetTopRadius = lerp(24.dp, 18.dp, pExpand)
+                        val queueContainerAlpha = (pPeek / 0.22f).coerceIn(0f, 1f)
+
+                        // Transparent compact header drag-down area above the Queue sheet
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(sheetTopY.coerceAtLeast(1.dp))
+                                .draggable(
+                                    orientation = Orientation.Vertical,
+                                    state = queueVerticalDragState,
+                                    enabled = q > 0.05f,
+                                    onDragStopped = { velocity ->
+                                        val clamped = velocity.coerceIn(
+                                            -MAX_CLAMPED_FLICK_VELOCITY,
+                                            MAX_CLAMPED_FLICK_VELOCITY,
+                                        )
+                                        scope.launch { queueAnchoredState.settle(clamped) }
+                                    },
+                                ),
                         )
 
                         Box(
                             modifier = Modifier
-                                .offset(
-                                    x = playCenterX - playBoxSize / 2f,
-                                    y = transportCenterY - playBoxSize / 2f,
-                                )
-                                .size(playBoxSize)
-                                .drawBehind {
-                                    if (playPauseGlowAlpha > 0.01f) {
-                                        val ringRadius = (size.minDimension / 2f) * playPauseGlowRadiusScale
-                                        drawCircle(
-                                            brush = Brush.radialGradient(
-                                                colors = listOf(
-                                                    Color.White.copy(alpha = playPauseGlowAlpha),
-                                                    Color.White.copy(alpha = playPauseGlowAlpha * 0.35f),
-                                                    Color.Transparent,
-                                                ),
-                                                center = center,
-                                                radius = ringRadius,
-                                            ),
-                                            radius = ringRadius,
-                                            center = center,
-                                        )
+                                .offset {
+                                    IntOffset(0, with(density) { sheetTopY.roundToPx() })
+                                }
+                                .fillMaxWidth()
+                                .height(visibleSheetHeight)
+                                .graphicsLayer { alpha = queueContainerAlpha }
+                                .clip(RoundedCornerShape(topStart = sheetTopRadius, topEnd = sheetTopRadius))
+                                .background(ThemeTokens.ElevatedSurface)
+                                .border(
+                                    width = 0.6.dp,
+                                    color = Color.White.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(topStart = sheetTopRadius, topEnd = sheetTopRadius),
+                                ),
+                        ) {
+                            QueueAndModesSheet(
+                                state = state,
+                                callbacks = callbacks,
+                                onDismiss = {
+                                    scope.launch {
+                                        queueAnchoredState.animateTo(QueueSheetAnchor.Collapsed)
                                     }
-                                }
-                                .graphicsLayer {
-                                    scaleX = playPauseScale
-                                    scaleY = playPauseScale
-                                }
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.16f))
-                                .clickable(
-                                    interactionSource = playPauseInteraction,
-                                    indication = null,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        callbacks.onTogglePlayPause()
+                                },
+                                nestedScrollConnection = queueNestedScroll,
+                                headerDragModifier = Modifier.draggable(
+                                    orientation = Orientation.Vertical,
+                                    state = queueVerticalDragState,
+                                    onDragStopped = { velocity ->
+                                        val clamped = velocity.coerceIn(
+                                            -MAX_CLAMPED_FLICK_VELOCITY,
+                                            MAX_CLAMPED_FLICK_VELOCITY,
+                                        )
+                                        scope.launch { queueAnchoredState.settle(clamped) }
                                     },
-                                )
-                                .testTag("full_play_pause_button"),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            MorphingPlayPauseIcon(
-                                isPlaying = state.isPlaying,
-                                color = ThemeTokens.TextPrimary,
-                                contentDescription = if (state.isPlaying) "Pause" else "Play",
-                                modifier = Modifier.size(playIconSize),
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .offset(
-                                    x = nextCenterX - prevNextBoxSize / 2f,
-                                    y = transportCenterY - prevNextBoxSize / 2f,
-                                )
-                                .size(prevNextBoxSize)
-                                .tactilePress { callbacks.onSkipNext() }
-                                .testTag("full_next_button"),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SkipNext,
-                                contentDescription = "Next",
-                                tint = ThemeTokens.TextPrimary,
-                                modifier = Modifier.size(prevNextIconSize),
+                                ),
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                     }
-                }
-            }
 
-            // Layer 4: Centered Unblurred Foreground Cover Art with Auto-Dim Visualizer, Shadow, Vignette & Double-Tap Heart Burst
-            val isHeroDoubleTapEnabled = progress > 0.72f && !state.isLyricsExpanded && q < 0.25f
-            var visualizerUserHidden by remember(activeTrack.id) { mutableStateOf(false) }
-            var isVisualizerDelayElapsed by remember(activeTrack.id) { mutableStateOf(false) }
+                    // Layer 6A: Continuously Morphing Play/Pause & Next Transport (Hero -> Peek -> Expanded Compact Header)
+                    val playCenterX0 = totalWidth / 2f
+                    val nextCenterX0 = totalWidth - 24.dp - 48.dp - gap0 - 24.dp
+                    val peekPlayCenterX = totalWidth / 2f
+                    val peekNextCenterX = totalWidth / 2f + 78.dp
+                    val compactCenterY = compactRowTopY + compactCoverSize / 2f
+                    val compactPlayCenterX = totalWidth - 78.dp
+                    val compactNextCenterX = totalWidth - 34.dp
 
-            LaunchedEffect(
-                activeTrack.id,
-                state.isPlaying,
-                state.coverVisualizerEnabled,
-                visualizerUserHidden,
-                state.isLyricsExpanded,
-            ) {
-                isVisualizerDelayElapsed = false
-                if (state.coverVisualizerEnabled &&
-                    state.isPlaying &&
-                    !visualizerUserHidden &&
-                    !state.isLyricsExpanded
-                ) {
-                    delay(3_500L)
-                    isVisualizerDelayElapsed = true
-                }
-            }
+                    val playCenterX = lerp(lerp(playCenterX0, peekPlayCenterX, pPeek), compactPlayCenterX, pExpand)
+                    val nextCenterX = lerp(lerp(nextCenterX0, peekNextCenterX, pPeek), compactNextCenterX, pExpand)
+                    val transportCenterY = lerp(lerp(centerY0, peekCenterY, pPeek), compactCenterY, pExpand)
 
-            val showCoverVisualizer = isVisualizerDelayElapsed &&
-                state.coverVisualizerEnabled &&
-                state.isPlaying &&
-                !visualizerUserHidden &&
-                isHeroDoubleTapEnabled
+                    val playBoxSize = lerp(lerp(72.dp, 56.dp, pPeek), 44.dp, pExpand)
+                    val playIconSize = lerp(lerp(36.dp, 28.dp, pPeek), 22.dp, pExpand)
+                    val nextBoxSize = lerp(48.dp, 44.dp, pPeek)
+                    val nextIconSize = lerp(lerp(38.dp, 30.dp, pPeek), 24.dp, pExpand)
 
-            val visualizerOverlayAlpha by animateFloatAsState(
-                targetValue = if (showCoverVisualizer) 1f else 0f,
-                animationSpec = tween(durationMillis = 600),
-                label = "cover_visualizer_overlay_alpha",
-            )
-            val effectiveVisualizerAlpha = visualizerOverlayAlpha *
-                ((progress - 0.55f) / 0.30f).coerceIn(0f, 1f) *
-                (1f - lyricsFraction).coerceIn(0f, 1f) *
-                (1f - q * 3f).coerceIn(0f, 1f)
-            val coverVignetteAlpha = progress *
-                (1f - lyricsFraction).coerceIn(0f, 1f) *
-                (1f - q * 2.5f).coerceIn(0f, 1f)
-
-            val transitionState = state.trackTransitionState ?: TrackTransitionState(
-                track = activeTrack,
-                sequenceId = state.trackTransitionSequence,
-                direction = state.trackTransitionDirection,
-            )
-
-            Box(
-                modifier = Modifier
-                    .offset(x = coverX + swipeDeltaDp, y = coverY)
-                    .size(coverSize)
-                    .then(
-                        if (progress > 0.25f && !state.isLyricsExpanded && q < 0.7f) {
-                            Modifier.shadow(
-                                elevation = (24f * progress * (1f - q)).dp,
-                                shape = RoundedCornerShape(coverCornerRadius),
-                                ambientColor = Color.Black.copy(alpha = 0.55f),
-                                spotColor = Color.Black.copy(alpha = 0.65f),
-                            )
-                        } else {
-                            Modifier
-                        }
+                    val playPauseInteraction = remember { MutableInteractionSource() }
+                    val isPlayPausePressed by playPauseInteraction.collectIsPressedAsState()
+                    val playPauseScale by animateFloatAsState(
+                        targetValue = if (isPlayPausePressed) 0.92f else 1.0f,
+                        animationSpec = spring(dampingRatio = 0.65f, stiffness = 520f),
+                        label = "play_pause_press_scale",
                     )
-                    .clip(RoundedCornerShape(coverCornerRadius))
-                    .then(
-                        if (isHeroDoubleTapEnabled) {
-                            Modifier.pointerInput(
-                                activeTrack.id,
-                                isHeroDoubleTapEnabled,
-                                state.coverVisualizerEnabled,
-                                state.isPlaying,
-                            ) {
-                                detectTapGestures(
-                                    onTap = {
-                                        if (state.coverVisualizerEnabled && state.isPlaying) {
-                                            visualizerUserHidden = !visualizerUserHidden
-                                        }
-                                    },
-                                    onDoubleTap = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        if (!isFavorite) {
-                                            callbacks.onAddFavorite(activeTrack.id)
-                                        }
-                                        coverHeartBurstTrigger++
-                                        titleHeartBurstTrigger++
-                                    },
-                                )
+                    val playPauseGlowAlpha by animateFloatAsState(
+                        targetValue = if (isPlayPausePressed) 0.42f else 0f,
+                        animationSpec = tween(durationMillis = if (isPlayPausePressed) 90 else 260),
+                        label = "play_pause_glow_alpha",
+                    )
+                    val playPauseGlowRadiusScale by animateFloatAsState(
+                        targetValue = if (isPlayPausePressed) 1.24f else 1.0f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
+                        label = "play_pause_glow_radius",
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .offset(
+                                x = playCenterX - playBoxSize / 2f,
+                                y = transportCenterY - playBoxSize / 2f,
+                            )
+                            .size(playBoxSize)
+                            .drawBehind {
+                                if (playPauseGlowAlpha > 0.01f) {
+                                    val ringRadius = (size.minDimension / 2f) * playPauseGlowRadiusScale
+                                    drawCircle(
+                                        brush = Brush.radialGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = playPauseGlowAlpha),
+                                                Color.White.copy(alpha = playPauseGlowAlpha * 0.35f),
+                                                Color.Transparent,
+                                            ),
+                                            center = center,
+                                            radius = ringRadius,
+                                        ),
+                                        radius = ringRadius,
+                                        center = center,
+                                    )
+                                }
                             }
-                        } else {
-                            Modifier
-                        }
-                    ),
-            ) {
-                AnimatedContent(
-                    targetState = transitionState,
-                    contentKey = { "${it.track.id}_${it.sequenceId}" },
-                    transitionSpec = {
-                        val dir = if (targetState.direction >= 0) 1 else -1
-                        (slideInHorizontally(
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
-                        ) { fullWidth -> dir * fullWidth } + fadeIn(tween(240)))
-                            .togetherWith(
-                                slideOutHorizontally(
-                                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 280f)
-                                ) { fullWidth -> -dir * fullWidth } +
-                                    scaleOut(targetScale = 0.88f, animationSpec = tween(220)) +
-                                    fadeOut(tween(200))
+                            .graphicsLayer {
+                                scaleX = playPauseScale
+                                scaleY = playPauseScale
+                            }
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .clickable(
+                                interactionSource = playPauseInteraction,
+                                indication = null,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    callbacks.onTogglePlayPause()
+                                },
                             )
-                            .using(SizeTransform(clip = true))
-                    },
-                    label = "hero_cover_directional_transition",
-                ) { renderedTransition ->
-                    CrispForegroundCoverArt(
-                        track = renderedTransition.track,
-                        displaySize = coverSize,
-                        cornerRadius = coverCornerRadius,
+                            .testTag("full_play_pause_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MorphingPlayPauseIcon(
+                            isPlaying = state.isPlaying,
+                            color = ThemeTokens.TextPrimary,
+                            contentDescription = if (state.isPlaying) "Pause" else "Play",
+                            modifier = Modifier.size(playIconSize),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .offset(
+                                x = nextCenterX - nextBoxSize / 2f,
+                                y = transportCenterY - nextBoxSize / 2f,
+                            )
+                            .size(nextBoxSize)
+                            .tactilePress { callbacks.onSkipNext() }
+                            .testTag("full_next_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipNext,
+                            contentDescription = "Next",
+                            tint = ThemeTokens.TextPrimary,
+                            modifier = Modifier.size(nextIconSize),
+                        )
+                    }
+
+                    // Top Drag-Handle Pill (32dp x 4dp, 8dp below statusBarsPadding)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = statusTopPadding + 8.dp)
+                            .width(32.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.36f))
+                            .testTag("player_drag_handle"),
                     )
                 }
-
-                // Subtle top & bottom dark vignette gradients over Foreground Cover Art
-                if (coverVignetteAlpha > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { alpha = coverVignetteAlpha },
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .height(coverSize * 0.28f)
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Black.copy(alpha = 0.28f),
-                                            Color.Transparent,
-                                        )
-                                    )
-                                ),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .height(coverSize * 0.34f)
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Transparent,
-                                            Color.Black.copy(alpha = 0.36f),
-                                        )
-                                    )
-                                ),
-                        )
-                    }
-                }
-
-                // Auto-dimming scrim + centered mirrored audio visualizer after 3.5s continuous play
-                if (effectiveVisualizerAlpha > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { alpha = effectiveVisualizerAlpha },
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color.Black.copy(alpha = 0.54f)),
-                        )
-                        CoverArtVisualizer(
-                            style = state.visualizerStyle,
-                            isActive = showCoverVisualizer,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                }
-
-                // Floating Heart Burst Overlay when Hero Cover Art is Double-Tapped
-                HeroCoverHeartBurstOverlay(
-                    triggerCount = coverHeartBurstTrigger,
-                    modifier = Modifier.fillMaxSize(),
-                )
             }
 
-            // Layer 5: SINGLE Shared Title & Interactive Artist / Album Block with Sequential Fade (150ms out -> 220ms in)
+            // Layer 6B: SINGLE Shared Title & Interactive Artist / Album Block with Sequential Fade
             Box(
                 modifier = Modifier
                     .offset(x = titleX + swipeDeltaDp, y = titleY)
@@ -1554,7 +1705,7 @@ fun MorphingPlayerSheet(
                     label = "track_title_sequential_fade",
                 ) { renderedTransition ->
                     val renderedTrack = renderedTransition.track
-                    val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded && q < 0.35f
+                    val isTitleInteractive = progress > 0.55f && !state.isLyricsExpanded && pExpand < 0.35f
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(if (isTitleInteractive) 4.dp else 2.dp),
@@ -1563,7 +1714,7 @@ fun MorphingPlayerSheet(
                             text = renderedTrack.title,
                             color = ThemeTokens.TextPrimary,
                             fontSize = titleFontSp.sp,
-                            lineHeight = if (isTitleInteractive) 26.sp else 18.sp,
+                            lineHeight = if (isTitleInteractive) 24.sp else 18.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

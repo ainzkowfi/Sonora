@@ -50,6 +50,7 @@ data class MediaLibraryScanResult(
     val folders: List<AudioFolder>,
     val allScannedTracks: List<AudioTrack>,
     val allDeviceFolders: List<AudioFolder>,
+    val querySucceeded: Boolean = true,
 )
 
 object MediaStoreScanner {
@@ -99,14 +100,20 @@ object MediaStoreScanner {
 
         val scanned = mutableListOf<AudioTrack>()
         val noMediaFolderCache = HashMap<String, Boolean>()
+        var querySucceeded = false
 
-        context.contentResolver.query(
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            selectionArgs,
-            sortOrder,
-        )?.use { cursor ->
+        val cursor = runCatching {
+            context.contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                sortOrder,
+            )
+        }.getOrNull()
+
+        cursor?.use { cursor ->
+            querySucceeded = true
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
             val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
             val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
@@ -185,6 +192,7 @@ object MediaStoreScanner {
             folders = visibleFolders,
             allScannedTracks = sortedAll,
             allDeviceFolders = allDeviceFolders,
+            querySucceeded = querySucceeded,
         )
     }
 
@@ -552,7 +560,11 @@ object MediaStoreScanner {
         )
     }
 
-    fun normalizeFolderPath(path: String): String = path.trimEnd('/')
+    fun normalizeFolderPath(path: String): String {
+        val trimmed = path.trim().replace('\\', '/')
+        val stripped = trimmed.trimEnd('/')
+        return if (stripped.isEmpty() && trimmed.startsWith("/")) "/" else stripped
+    }
 
     fun isFolderExcluded(folderPath: String, normalizedExcluded: Set<String>): Boolean {
         if (normalizedExcluded.isEmpty()) return false
